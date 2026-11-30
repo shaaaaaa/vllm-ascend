@@ -120,6 +120,10 @@ class RetrievalEdge:
         self.done.record(self.stream)
         main.wait_event(self.done)
 
+    @property
+    def pending_capture_launch(self):
+        return self.pending_join
+
     def launch(self, selected, counts, slots, destinations) -> None:
         """Capture the entire copy train once, after SFA has produced its inputs."""
         self.bind_payload((selected, counts, slots), destinations)
@@ -365,14 +369,15 @@ class SharedRetrievalOverlap:
         if main_gate and low_priority:
             raise ValueError("Set VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY=0 when using the main-path gate")
         self.stream = None
-        self.probe = None
         self.pairs: dict[str, tuple[str, tuple]] = {}
         self.incoming: dict[Any, dict[str, RetrievalEdge]] = {}
         self.outgoing: dict[Any, dict[str, RetrievalEdge]] = {}
         self.indexer_groups: dict[Any, dict[str, SharedPrefetchGroup]] = {}
         self.failed = False
 
-    def configure(self, impls, groups, kv_caches) -> None:
+    def configure(self, impls, groups, kv_caches, *, dcp_group=None) -> None:
+        # Keep dcp_group accepted for existing callers. Synthetic collective
+        # qualification lives in tests; startup prepares only the real edges.
         if self.stream is not None or self.incoming:
             raise RuntimeError("cannot replace overlap layout after capture setup")
         by_name = dict(impls)
@@ -429,9 +434,6 @@ class SharedRetrievalOverlap:
                     if self.stream is None:
                         device = destinations[0].device
                         self.stream = torch.npu.Stream(device=device)
-                        self.probe = CaptureProbe(self.stream, device, main_gate=self.main_gate)
-                        self.probe.verify()
-                        self.probe = None
                     if self.main_gate and gate is None:
                         gate = CopyGate(destinations[0].device)
                         gate.local_tp4 = self.local_tp4
@@ -504,7 +506,6 @@ class SharedRetrievalOverlap:
         self.incoming.clear()
         self.outgoing.clear()
         self.indexer_groups.clear()
-        self.probe = None
         self.stream = None
         self.failed = False
         # Layer cache references remain valid across graph-only recapture. KV

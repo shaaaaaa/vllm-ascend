@@ -87,11 +87,13 @@ if(SOC_VERSION MATCHES "ascend950")
     list(REMOVE_ITEM VLLM_ASCEND_CUSTOM_OP ${VLLM_ASCEND_CUSTOM_OP_EXCLUDE_ASCEND950})
 endif()
 
-# Compile the qualified exact algorithms alongside the untouched baseline.
+# Compile the exact and opt-in membership algorithms alongside the baseline.
 # Generate explicit entrypoints: the AscendC scanner must see kernel definitions.
 if(NOT SOC_VERSION MATCHES "ascend310p.*")
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/resident_exact.cmake)
-    list(APPEND VLLM_ASCEND_CUSTOM_OP ${RESIDENT_EXACT_SOURCE})
+    list(APPEND VLLM_ASCEND_CUSTOM_OP ${RESIDENT_EXACT_SOURCE} ${RESIDENT_MEMBERSHIP_SOURCE}
+        ${RESIDENT_DCP_SOURCE} ${RESIDENT_DCP_FREE_SLOTS_SOURCE})
+    set_property(SOURCE csrc/torch_binding.cpp APPEND PROPERTY COMPILE_DEFINITIONS VLLM_ASCEND_HAS_DCP_FREE_SLOTS)
 endif()
 
 ascendc_library(vllm_ascend_kernels SHARED
@@ -124,6 +126,10 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
+
+if(SOC_VERSION MATCHES "^(ascend910_93|ascend910b).*")
+  include(${CMAKE_CURRENT_SOURCE_DIR}/csrc/sparse_prefill_native/CMakeLists.txt)
+endif()
 
 target_link_directories(
   vllm_ascend_C

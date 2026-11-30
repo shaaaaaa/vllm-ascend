@@ -188,7 +188,7 @@ def test_shared_experts_apply_one_tp_reduction_after_the_optional_gate(decoder, 
     scope = dict(
         torch=torch,
         F=torch.nn.functional,
-        _EXTRA_CTX=NS(moe_comm_type="mc2"),
+        _EXTRA_CTX=NS(moe_comm_type="mc2", flash_comm_v1_enabled=False),
         MoECommType=NS(ALLTOALL="alltoall", MC2="mc2", FUSED_MC2="fused"),
         shared_expert_dp_enabled=lambda: False,
         npu_stream_switch=lambda *args, **kwargs: nullcontext(),
@@ -205,6 +205,12 @@ def test_shared_experts_apply_one_tp_reduction_after_the_optional_gate(decoder, 
         scope,
         class_name="AscendSharedFusedMoE",
     )
+    definitions(
+        ROOT / "vllm_ascend/ops/fused_moe/fused_moe.py",
+        {"_prepare_shared_expert_input", "_finalize_shared_expert_output"}, scope, class_name="AscendFusedMoE",
+    )
+    ctx._prepare_shared_expert_input = lambda x: scope["_prepare_shared_expert_input"](ctx, x)
+    ctx._finalize_shared_expert_output = lambda x: scope["_finalize_shared_expert_output"](ctx, x)
     ctx._shared_experts_part2 = lambda *args, **kwargs: scope["_shared_experts_part2"](ctx, *args, **kwargs)
     evts = NS(before_routed_experts=NS(recorded=True), before_dispatch=None, before_combine=None)
     out = scope["_forward_shared_experts"](ctx, hidden, evts)

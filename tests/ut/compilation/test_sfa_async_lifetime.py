@@ -50,11 +50,13 @@ def asynchronous(graph_module, monkeypatch):
             self.lock = threading.Lock()
             self.meta = SimpleNamespace(ref_count=1, pin_count=0, address=0)
             self.freed = False
+            self.valid = True
             self.parent_allocator = SimpleNamespace(free=self.free)
 
         def free(self, obj):
             assert obj is self and not self.freed
             self.freed = True
+            self.valid = False
 
         def is_valid(self):
             return not self.freed
@@ -306,13 +308,16 @@ def test_shutdown_sync_failure_keeps_all_owners(asynchronous, monkeypatch):
     assert not owner.freed and a.graph.source_bindings
 
 
-def test_worker_cleanup_executes_real_graph_release_before_base(asynchronous):
+def test_worker_cleanup_executes_real_graph_release_before_base(asynchronous, monkeypatch):
     a = asynchronous
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/worker.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "NPUWorker")
     cls.body = [node for node in cls.body if getattr(node, "name", "") in ("release_sfa_graph_resources", "shutdown")]
     calls = []
+    selected_kv = ModuleType("vllm_ascend.core.selected_kv")
+    selected_kv.close_selected_kv_worker = lambda _: calls.append("selected_kv")
+    monkeypatch.setitem(sys.modules, selected_kv.__name__, selected_kv)
     namespace = {"WorkerBase": type("Base", (), {"shutdown": lambda self: calls.append("base")})}
     exec(compile(ast.Module(body=[cls], type_ignores=[]), str(path), "exec"), namespace)
     instance = object.__new__(namespace["NPUWorker"])
@@ -321,7 +326,7 @@ def test_worker_cleanup_executes_real_graph_release_before_base(asynchronous):
     a.bind(a.source(owner))
     owner.ref_count_down()
     instance.shutdown()
-    assert owner.freed and calls == ["base"]
+    assert owner.freed and calls == ["selected_kv", "base"]
     torch.npu.synchronize.assert_called_once()
 
 

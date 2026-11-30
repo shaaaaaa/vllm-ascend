@@ -89,12 +89,13 @@ def handoff():
         register=Mock(),
     )
     impl = SimpleNamespace(
+        dsa_cp_decoder=False,
         _staged_sfa_capture_state=state,
         _staged_sfa_bridge_buffers=bridge,
         _cross_layer_kv_cache=Mock(return_value=(state.runtime[1], None, False)),
         _cross_layer_ineligible_reason=Mock(return_value=None),
         _cross_layer_pre_compute=Mock(return_value=bridge),
-        _copy_to_staged_sfa_bridge=lambda *args: bridge,
+        _copy_to_staged_sfa_bridge=lambda *args, **kwargs: bridge,
         index_topk=4,
         skip_topk=False,
         has_indexer=True,
@@ -116,8 +117,8 @@ def handoff():
     def retrieve(next_layer=""):
         namespace["cross_layer_lmcache_retrieve"](impl, "layer", next_layer, *bridge[3:], metadata, context)
 
-    def pre():
-        return namespace["cross_layer_graph_pre"](impl, "layer", bridge[0], (), metadata, False, bridge[0])
+    def pre(**kwargs):
+        return namespace["cross_layer_graph_pre"](impl, "layer", bridge[0], (), metadata, False, bridge[0], **kwargs)
 
     return SimpleNamespace(**locals())
 
@@ -244,7 +245,7 @@ def test_indexer_launches_from_its_fixed_bridge_before_own_retrieval(handoff, fu
     h.impl.skip_topk = consumer
     h.impl._shared_retrieval_edges = lambda: ({}, {})
     h.impl._cross_layer_pre_compute.side_effect = lambda *a, **kw: h.operations.append("index plan") or h.bridge
-    h.impl._copy_to_staged_sfa_bridge = lambda *a: h.operations.append("publish bridge") or h.bridge
+    h.impl._copy_to_staged_sfa_bridge = lambda *a, **kw: h.operations.append("publish bridge") or h.bridge
     group = SimpleNamespace(
         copy_plan=None, launch=Mock(side_effect=lambda *a, **kw: h.operations.append("queue consumers"))
     )
@@ -263,21 +264,31 @@ def test_indexer_launches_from_its_fixed_bridge_before_own_retrieval(handoff, fu
         group.launch.assert_not_called()
 
 
-def test_indexer_replaces_only_counts_publication_with_the_device_plan(handoff):
+@pytest.mark.parametrize("copy_bridge", [True, False])
+def test_indexer_replaces_only_counts_publication_with_the_device_plan(handoff, copy_bridge):
     h = handoff
     h.context.sfa_full_graph_active = True
     h.impl._shared_retrieval_edges = lambda: ({}, {})
     counts = torch.tensor([[1, -1], [0, -1]], dtype=torch.int32)[:, 0]
-    raw = (*h.bridge[:4], counts, h.bridge[5])
+    selected, slots = h.bridge[3].clone(), h.bridge[5].clone()
+    raw = (*h.bridge[:3], selected, counts, slots)
+    h.metadata.sfa_dcp = object()
+    h.impl._ensure_staged_sfa_bridge_buffers = Mock(return_value=h.bridge)
     h.impl._cross_layer_pre_compute.return_value = raw
     h.impl._copy_to_staged_sfa_bridge = Mock(return_value=h.bridge)
     group = SimpleNamespace(copy_plan=torch.empty(18), capacity=2, launch=Mock())
     h.impl._retrieval_overlap = SimpleNamespace(
         multi_layer=True, indexer_groups={h.context.staged_sfa_graph_key: {"layer": group}}
     )
-    h.pre()
-    assert h.impl._copy_to_staged_sfa_bridge.call_args.args[1:] == (raw, True)
-    group.launch.assert_called_once_with(*h.bridge[3:], producer_counts=counts)
+    outputs = h.pre(copy_bridge=copy_bridge)
+    if copy_bridge:
+        h.impl._copy_to_staged_sfa_bridge.assert_called_once_with(h.bridge[0], raw, defer_counts=True, copy_payload=True)
+        group.launch.assert_called_once_with(*h.bridge[3:], producer_counts=counts)
+    else:
+        h.impl._copy_to_staged_sfa_bridge.assert_not_called()
+        assert outputs[3] is selected and outputs[4] is counts and outputs[5] is slots
+        group.launch.assert_called_once_with(selected, h.bridge[4], slots, producer_counts=counts)
+    assert counts.data_ptr() != h.bridge[4].data_ptr()
 
 
 def test_native_fallback_does_not_touch_staged_event(handoff):
