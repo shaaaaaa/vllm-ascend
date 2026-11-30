@@ -4235,7 +4235,7 @@ class AscendSFAImpl(MLAAttentionImpl):
 
             attn_output = execute_sfa_dcp(
                 ql_nope, q_pe, kv_cache, topk_indices, dcp.counts, block_table,
-                actual_seq_lengths_query, dcp.local_seq_lens, self.scale, get_dcp_group(), prefetch=launch,
+                actual_seq_lengths_query, dcp.local_seq_lens, self.scale, get_dcp_group(), prefetch=prefetch,
                 **({"query_gather": query_gather} if query_gather is not None else {}),
                 **({"prefetch_after_pack": True}
                    if launch is not None and getattr(self, "_dcp_prefetch_after_pack", False) else {}),

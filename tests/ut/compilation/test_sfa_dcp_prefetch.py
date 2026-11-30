@@ -3,8 +3,10 @@
 
 import sys
 import weakref
+from contextlib import nullcontext
 from types import ModuleType
 from types import SimpleNamespace as NS
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -117,6 +119,50 @@ def test_merge_releases_copy_after_pack_before_exchange_wait(runtime, failure):
         assert log[-1] == ("wait", "main") and not edge.pending_capture_launch
     assert log.count("wait") == int(failure not in ("pack", "submit"))
     assert ("combine" in log) == (failure in (None, "combine"))
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("exchange_fails", [False, True])
+def test_grouped_gate_admits_only_the_exchange(runtime, gated, exchange_fails):
+    module, log = runtime
+    gate = module.CopyGate("cpu")
+    gate.pending = 3
+    pack, combine = MagicMock(), MagicMock()
+
+    def pack_launch(partial, maximum, total, send, *args):
+        assert not gate.open
+        send.fill_(7)
+        log.append("pack")
+
+    def collective(recv, send, *, group):
+        assert group == "dcp" and gate.open == gated
+        log.append("exchange")
+        if exchange_fails:
+            raise RuntimeError("exchange failed")
+        recv.copy_(send)
+
+    def combine_launch(recv, output, *args):
+        assert not gate.open and recv.eq(7).all()
+        log.append("combine")
+        output.fill_(7)
+
+    pack.__getitem__.return_value = pack_launch
+    combine.__getitem__.return_value = combine_launch
+    merge = extract(OPS, "merge_sfa_dcp", {
+        "torch": torch, "nullcontext": nullcontext,
+        "dist": NS(get_world_size=lambda _: 4, all_to_all_single=collective),
+        "init_device_properties_triton": lambda: None, "get_vectorcore_num": lambda: 40,
+        "_pack": pack, "_combine": combine,
+    })
+    partial = torch.zeros(2, 8, 512, dtype=torch.bfloat16)
+    stats = torch.ones(2, 8)
+    with pytest.raises(RuntimeError, match="exchange failed") if exchange_fails else nullcontext():
+        result = merge(partial, stats, stats, "dcp", queued_gate=gate if gated else None)
+        assert result.eq(7).all()
+    expected = ["pack", ("gate", True), "exchange", ("gate", False)] if gated else ["pack", "exchange"]
+    assert log == expected + ([] if exchange_fails else ["combine"])
+    assert not gate.open and gate.pending == 3
+    assert gate.counts["dcp_all_to_all"] == int(gated)
 
 
 @pytest.mark.parametrize("enabled", [False, True])

@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Head-parallel exchange for counted, rank-local SFA."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import get_element, get_vectorcore_num, init_device_properties_triton
+
+if TYPE_CHECKING:
+    from vllm_ascend.compilation.sfa_retrieval_overlap import CopyGate
 
 
 @triton.jit(do_not_specialize=["rows", "actual_rows"])
@@ -186,10 +190,14 @@ def execute_sfa_dcp(
         query, rope, kv_cache[0], kv_cache[1], topk, counts,
         block_table[:requests], query_ends[:requests], local_seq_lens, scale,
     )
-    if prefetch is not None and prefetch_after_pack:
-        return merge_sfa_dcp(*partial, group.device_group, prefetch=prefetch)
     if prefetch is not None:
         edge, selected, miss_counts, slots, destinations = prefetch
+        if getattr(edge, "from_indexer", False):
+            # All consumer copies are already on the FIFO. Admit that FIFO
+            # during the exchange without submitting any layer a second time.
+            return merge_sfa_dcp(*partial, group.device_group, queued_gate=edge.gate)
+        if prefetch_after_pack:
+            return merge_sfa_dcp(*partial, group.device_group, prefetch=prefetch)
         edge.launch(selected, miss_counts, slots, destinations)
     return merge_sfa_dcp(*partial, group.device_group)
 
@@ -254,7 +262,7 @@ def merge_sfa_dcp(
     maximum: torch.Tensor,
     total: torch.Tensor,
     group: dist.ProcessGroup,
-    *, prefetch: tuple | None = None,
+    *, prefetch: tuple | None = None, queued_gate: "CopyGate | None" = None,
 ) -> torch.Tensor:
     """Exchange only the partials needed by each TP head owner."""
     rows, heads, value_dim = partial.shape
@@ -279,7 +287,10 @@ def merge_sfa_dcp(
     cores = get_vectorcore_num()
     _pack[(min(rows * heads, cores),)](partial, maximum, total, send, rows, heads, local_heads, value_dim)
     if prefetch is None:
-        dist.all_to_all_single(recv, send, group=group)
+        # The collective orders its completion on the calling stream. Gate
+        # close then drains any admitted slice before _combine uses the AIVs.
+        with queued_gate.window("dcp_all_to_all") if queued_gate is not None else nullcontext():
+            dist.all_to_all_single(recv, send, group=group)
     else:
         # Submit before recording the copy-stream start, but do not join yet:
         # RetrievalEdge's event must depend on _pack, not all-to-all completion.

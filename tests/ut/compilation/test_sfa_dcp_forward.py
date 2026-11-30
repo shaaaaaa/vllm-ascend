@@ -328,7 +328,7 @@ def test_native_dcp_mixed_rows_reuse_one_shared_plan_and_copy_each_layer(monkeyp
     assert trace == ["prepare", "plan", "load:producer", "attention", "load:consumer", "attention"]
 
 
-@pytest.mark.parametrize("schedule", ["ordinary", "adjacent", "gated_adjacent", "gated_from_indexer"])
+@pytest.mark.parametrize("schedule", ["ordinary", "adjacent", "gated_adjacent", "from_indexer", "gated_from_indexer"])
 def test_native_dcp_attention_gathers_heads_then_merges_local_outputs(monkeypatch, schedule, gather_queries):
     query, rope = torch.ones((3, 2, 512), dtype=torch.bfloat16), torch.ones((3, 2, 64), dtype=torch.bfloat16)
     kv = (torch.empty(1), torch.empty(2))
@@ -349,8 +349,9 @@ def test_native_dcp_attention_gathers_heads_then_merges_local_outputs(monkeypatc
         sequence.append("local")
         return nope, pe, counts
 
-    def merge(partial, maximum, total, group):
+    def merge(partial, maximum, total, group, *, queued_gate=None):
         assert group == "dcp" and total is counts
+        assert queued_gate is (edge.gate if schedule == "gated_from_indexer" else None)
         sequence.append("merge")
         return partial[:, :2]
 
@@ -372,7 +373,7 @@ def test_native_dcp_attention_gathers_heads_then_merges_local_outputs(monkeypatc
         projection = Mock(side_effect=lambda values: (values,))
         v_up = Mock(side_effect=lambda values, **kwargs: values)
         owner = SimpleNamespace(scale=0.25, _v_up_proj=v_up, dsa_cp_decoder=False, o_proj=projection)
-        queued = schedule == "gated_from_indexer"
+        queued = schedule in {"from_indexer", "gated_from_indexer"}
         gated = schedule in {"gated_adjacent", "gated_from_indexer"}
         edge = SimpleNamespace(launch=lambda *args: sequence.append("prefetch"),
                                gate=object() if gated else None, from_indexer=queued, pending_join=queued)

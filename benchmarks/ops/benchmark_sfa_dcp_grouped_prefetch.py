@@ -17,7 +17,7 @@ import torch.distributed as dist
 from benchmark_sfa_dcp_query_first import QueryFirstPipeline
 from benchmark_sfa_target_preparation import BLOCK, LATENT, QUERY_ROWS, ROPE, TOPK, Pipeline, Sources
 
-MODES = ("serial", "adjacent", "grouped_gate")
+MODES = ("serial", "adjacent", "grouped_no_a2a_window", "grouped_gate")
 CORES, PIECES = 20, 16
 LAYERS = ("indexer", "A", "B", "C")
 
@@ -65,7 +65,7 @@ def slowest_rank_report(rank_samples):
         + " ".join(f"{mode}={statistics.median(times[mode]):.3f}" for mode in MODES),
         flush=True,
     )
-    for baseline in ("serial", "adjacent"):
+    for baseline in ("serial", "adjacent", "grouped_no_a2a_window"):
         diffs = [old - new for old, new in zip(times[baseline], times["grouped_gate"], strict=True)]
         faster, slower = sum(d > 0 for d in diffs), sum(d < 0 for d in diffs)
         n = faster + slower
@@ -133,7 +133,7 @@ class GroupPipeline(QueryFirstPipeline):
         from vllm_ascend.ops.triton.sfa_dcp import execute_sfa_dcp
         from vllm_ascend.patch.worker.patch_unquantized_gemm import sfa_router_gemm
 
-        grouped = mode == "grouped_gate"
+        grouped = mode in ("grouped_gate", "grouped_no_a2a_window")
         edges = self.prefetch.edges if grouped else (self.adjacent if mode == "adjacent" else ())
         router_edges = {str(i): edge for i, edge in enumerate(edges)} if grouped else {}
         context = SimpleNamespace(sfa_copy_gate=self.gate if grouped else None, sfa_router_copy_edges=router_edges)
@@ -162,7 +162,7 @@ class GroupPipeline(QueryFirstPipeline):
                 if incoming is None:
                     self.transfers[layer].load(selected, counts, slots, max_aiv_cores=CORES)
                 prefetch = None
-                if mode == "adjacent" and outgoing is not None:
+                if mode in ("adjacent", "grouped_gate") and outgoing is not None:
                     prefetch = (outgoing, selected, counts, slots, outgoing.destinations)
                 attention = execute_sfa_dcp(
                     q,
@@ -202,9 +202,12 @@ class GroupPipeline(QueryFirstPipeline):
         prior = self.gate.counts.copy()
         with torch.npu.graph(graph):
             results, payload = self.forward_group(mode, frame, reference_hidden=reference_hidden)
-        if mode == "grouped_gate":
-            self.captured_windows = dict(self.gate.counts - prior)
-            assert all(self.captured_windows[name] == 3 for name in ("vup", "router", "drain"))
+        if mode in ("grouped_no_a2a_window", "grouped_gate"):
+            windows = self.gate.counts - prior
+            assert all(windows[name] == 3 for name in ("vup", "router", "drain"))
+            assert windows["dcp_all_to_all"] == (3 if mode == "grouped_gate" else 0)
+            if mode == "grouped_gate":
+                self.captured_windows = dict(windows)
         return graph, results, payload
 
 
@@ -408,7 +411,12 @@ def run_group_latency(root, control):
         rendezvous = torch.zeros(1, device=device)
         # Each arm occupies each position equally often. Restore the same
         # resident/copy state for every measured replay, including the last pair.
-        orders = list(itertools.permutations(MODES)) * 2
+        # In four rotations every arm precedes every other arm once, and
+        # occurs once in each position. Three blocks give 12 paired replays.
+        orders = [
+            tuple(MODES[(start + offset) % 4] for offset in (0, 1, 3, 2))
+            for start in range(4)
+        ] * 3
         random.Random(19).shuffle(orders)
         for order in orders:
             for mode in order:
