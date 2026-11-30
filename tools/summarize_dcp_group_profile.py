@@ -7,9 +7,12 @@ import bisect
 import json
 import re
 import statistics
+import subprocess
 from collections import Counter, defaultdict
+from itertools import chain
 from math import ceil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from analyze_decode_layer_gaps import CONTROL, Task, Timeline, is_copy, ns
 from summarize_prefill_profile import complete_events
@@ -49,10 +52,59 @@ def trace_id(value):
         return -1
 
 
-def trace_ranges(path, schedule):
+def native_timelines(directory, rank, stamp):
+    if stamp is None:
+        root = directory / "raw" / f"rank{rank}"
+        captures = list(root.glob("*_ascend_pt"))
+    else:
+        root = directory.parent / "export_only_prof_dir"
+        captures = [p for p in root.glob(f"*_{stamp}*_ascend_pt") if (p / f"profiler_info_{rank}.json").is_file()]
+    if len(captures) != 1:
+        raise ValueError(f"rank{rank}: expected one raw capture under {root} (stamp={stamp}), found {len(captures)}")
+    profiles = [p for p in captures[0].glob("PROF_*") if p.is_dir()]
+    if len(profiles) != 1:
+        raise ValueError(f"rank{rank}: expected one PROF_* under {captures[0]}, found {len(profiles)}")
+    profile = profiles[0]
+    output = profile / "mindstudio_profiler_output"
+
+    def files():
+        return sorted(p for p in output.glob("msprof_*.json") if re.fullmatch(r"msprof_(?:slice_)?\d+.*\.json", p.name))
+
+    paths = files()
+    if not paths:
+        log = directory / f"rank{rank}.msprof.log"
+        print(f"[DCP_DETAIL] exporting {profile}; log={log}", flush=True)
+        with log.open("w") as stream:
+            status = subprocess.run(
+                ["msprof", "--export=on", f"--output={profile.resolve()}"], stdout=stream, stderr=subprocess.STDOUT
+            )
+        paths = files()
+        if status.returncode or not paths:
+            raise ValueError(f"rank{rank}: msprof rc={status.returncode}, {len(paths)} timeline files; see {log}")
+    return paths
+
+
+def record_marker(markers, event):
+    match = re.fullmatch(r"DCP_DETAIL/(\d+)/([^/]+)", str(event.get("name", "")))
+    if match and event.get("ph") == "X":
+        lo = ns(event["ts"])
+        markers[int(match[1]), match[2]] = (lo, lo + ns(event.get("dur", 0)))
+
+
+def trace_ranges(path, schedule, *, native=(), wall_ranges=None):
     hardware, comm, markers = defaultdict(list), defaultdict(list), {}
+    if native and path.is_file():
+        # The old framework exporter writes CPU ranges before it appends CANN.
+        # Recover only complete labels from that prefix. All device tasks still
+        # come from strictly parsed native files.
+        try:
+            for event in complete_events(path):
+                record_marker(markers, event)
+        except ValueError as exc:
+            if "Incomplete trace event" not in str(exc):
+                print(f"[DCP_DETAIL] {path.name}: CPU markers unavailable ({exc})", flush=True)
     labels = {}
-    for event in complete_events(path):
+    for event in chain.from_iterable(complete_events(p) for p in (native or [path])):
         name, pid = str(event.get("name", "")), str(event.get("pid"))
         args = event.get("args") or {}
         if event.get("ph") == "M" and name == "process_name":
@@ -62,8 +114,7 @@ def trace_ranges(path, schedule):
         start = ns(event["ts"])
         stop = start + ns(event.get("dur", 0))
         if name.startswith("DCP_DETAIL/"):
-            _, pair, mode = name.split("/")
-            markers[int(pair), mode] = (start, stop)
+            record_marker(markers, event)
         process = labels.get(pid, "")
         named_comm = collective(name)
         physical = process == "ascend hardware" or "Physic Stream Id" in args or "Task Type" in args
@@ -93,9 +144,16 @@ def trace_ranges(path, schedule):
         raise ValueError(f"expected one hardware copy device in {path.name}, found {owners}")
     tasks = sorted(hardware[owners[0]])
     launches = sorted({t.start for t in tasks if t.kind == "MODEL_EXECUTE"})
+    copy_starts = [t.start for t in tasks if is_copy(t)]
+    windows = {(pair, mode): (lo, hi) for pair, mode, lo, hi in (wall_ranges or [])}
     for index, (pair, mode) in enumerate(schedule):
         bounds = markers.get((pair, mode))
         method = "CPU record_function enclosing synchronized target"
+        if not bounds:
+            bounds = windows.get((pair, mode))
+            method = "host wall clock enclosing synchronized target"
+        if bounds and bisect.bisect_left(copy_starts, bounds[0]) == bisect.bisect_left(copy_starts, bounds[1]):
+            bounds = None
         if not bounds:
             # Each target has exactly one prime replay. MODEL_EXECUTE duration
             # is submission time; the NEXT launch bounds this target instead.
@@ -233,15 +291,25 @@ def show(value):
     return "-" if value is None else f"{value:.2f}"
 
 
-def summarize(directory):
+def summarize(directory, *, raw_stamp=None):
     directory = Path(directory)
+    if raw_stamp is not None and not re.fullmatch(r"\d{14,17}", raw_stamp):
+        raise ValueError("--raw-stamp expects 14 to 17 timestamp digits from the *_ascend_pt directory name")
     meta = json.loads((directory / "capture.json").read_text())
-    ranks, issues = [], Counter()
+    ranks, inputs, issues = [], {}, Counter()
     for rank, labels in enumerate(meta["windows_by_rank"]):
         data = {}
         path = directory / f"rank{rank}.trace.json"
         try:
-            for pair, mode, method, rows, comm in trace_ranges(path, meta["schedule"]):
+            native = []
+            if raw_stamp or (directory / "raw").is_dir():
+                native = native_timelines(directory, rank, raw_stamp)
+            inputs[rank] = [str(p.resolve()) for p in (native or [path])]
+            ranges_file = directory / f"rank{rank}.ranges.json"
+            wall_ranges = json.loads(ranges_file.read_text()) if ranges_file.is_file() else []
+            print(f"[DCP_DETAIL] reading rank{rank} from {inputs[rank][0]} ({len(inputs[rank])} file(s))", flush=True)
+            targets = trace_ranges(path, meta["schedule"], native=native, wall_ranges=wall_ranges)
+            for pair, mode, method, rows, comm in targets:
                 try:
                     sample = replay_stats(rows, comm, mode, meta["pieces"][mode], labels.get(mode, []))
                 except (ValueError, IndexError) as exc:
@@ -264,7 +332,7 @@ def summarize(directory):
                     issues[f"rank{rank}:{mode}: {note}"] += 1
                 data[pair, mode] = sample
         except (ValueError, OSError) as exc:
-            issues[str(exc)] += 1
+            issues[f"rank{rank}: {exc}"] += 1
         for (pair, mode), sample in data.items():
             if not sample["windows"]:
                 continue
@@ -415,6 +483,7 @@ def summarize(directory):
     result = dict(
         units="timing fields in microseconds except capture.rank_samples_ms",
         capture=meta,
+        timeline_inputs=inputs,
         scope="one indexer plus A/B/C, four ranks, no expert FFN",
         ledger="only main-stream spans are additive; positive saved = baseline minus candidate",
         coverage="timeline intersection is descriptive. Net = matched serial foreground span + "
@@ -432,17 +501,23 @@ def summarize(directory):
         operators=op_stats,
         replays=[s for rank in ranks for s in rank.values()],
     )
-    out = directory / "summary.json"
-    out.write_text(json.dumps(result, separators=(",", ":"), allow_nan=False))
+    decoded = len(result["replays"])
+    expected = len(meta["schedule"]) * len(ranks)
+    out = directory / ("summary.json" if decoded == expected else "summary.partial.json")
+    with TemporaryDirectory(dir=directory) as staging:
+        tmp = Path(staging) / out.name
+        with tmp.open("w") as stream:
+            json.dump(result, stream, separators=(",", ":"), allow_nan=False)
+        tmp.replace(out)
     print(
-        f"[DCP_DETAIL] {len(result['replays'])}/{len(meta['schedule']) * len(ranks)} target rank-replays; "
+        f"[DCP_DETAIL] {decoded}/{expected} target rank-replays; "
         f"{len(issues)} distinct unavailable-field diagnostics; report={out.resolve()}",
         flush=True,
     )
     for issue, count in issues.items():
         print(f"[DCP_DETAIL] unavailable ({count}): {issue}")
-    if not result["replays"]:
-        raise ValueError(f"no device replay decoded; raw traces retained in {directory}")
+    if decoded != expected:
+        raise ValueError(f"decoded {decoded}/{expected} target rank-replays; partial diagnostics in {out}")
     return result
 
 
@@ -705,4 +780,9 @@ def replay_stats(rows, logical, mode, pieces, labels):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="dcp-prefetch-detail-* capture directory")
-    summarize(parser.parse_args().directory)
+    parser.add_argument("--raw-stamp", help="legacy export_only_prof_dir capture timestamp, e.g. 20261130122005")
+    args = parser.parse_args()
+    try:
+        summarize(args.directory, raw_stamp=args.raw_stamp)
+    except (ValueError, OSError) as exc:
+        parser.exit(1, f"[DCP_DETAIL] {exc}\n")

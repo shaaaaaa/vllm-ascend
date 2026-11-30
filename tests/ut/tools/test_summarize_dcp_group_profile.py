@@ -99,6 +99,43 @@ def test_trace_labels_late_metadata_and_unlabelled_prime_fallback(report, tmp_pa
     assert all(len(r[3]) == 1 and list(r[4]) == ["4"] for r in results)
 
 
+def test_native_export_selects_rank_and_timestamp_and_reuses_files(report, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    directory = tmp_path / "detail"
+    directory.mkdir()
+    root = tmp_path / "export_only_prof_dir"
+    profiles = []
+    for rank, pid, stamp in ((1, 9, "20261130122005831"), (0, 40, "20261130122005828"), (0, 41, "20261130123000000")):
+        capture = root / f"2-72_{pid}_{stamp}_ascend_pt"
+        profile = capture / "PROF_123"
+        profile.mkdir(parents=True)
+        (capture / f"profiler_info_{rank}.json").write_text("{}")
+        profiles.append(profile)
+    calls = []
+
+    def export(command, *, stdout, stderr):
+        calls.append(command)
+        assert command == ["msprof", "--export=on", f"--output={profiles[1].resolve()}"]
+        output = profiles[1] / "mindstudio_profiler_output"
+        output.mkdir()
+        for filename in ("msprof_123.json", "msprof_slice_123_1.json", "msprof_invalid.json"):
+            (output / filename).write_text("[]")
+        print("export OK", file=stdout)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(report.subprocess, "run", export)
+    paths = report.native_timelines(directory, 0, "20261130122005")
+    assert [p.name for p in paths] == ["msprof_123.json", "msprof_slice_123_1.json"]
+    assert report.native_timelines(directory, 0, "20261130122005") == paths and len(calls) == 1
+    assert "export OK" in (directory / "rank0.msprof.log").read_text()
+    with pytest.raises(ValueError, match="found 0"):
+        report.native_timelines(directory, 2, "20261130122005")
+    (profiles[0].parent / "profiler_info_0.json").touch()
+    with pytest.raises(ValueError, match="found 2"):
+        report.native_timelines(directory, 0, "20261130122005")
+
+
 def test_critical_rank_can_change_between_arms(report):
     def sample(span, rank):
         ledger = dict.fromkeys(report.LEDGER, 0)
@@ -126,6 +163,66 @@ def test_control_orders_balance_predecessors_and_positions(monkeypatch):
         pairs = Counter((a, b) for order in orders for a, b in zip(order, order[1:]))
         assert len(pairs) == len(modes) * (len(modes) - 1)
         assert set(pairs.values()) == {12 // len(modes)}
+
+
+def test_profile_only_requires_matching_workload_and_complete_saved_samples(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "benchmarks/ops"))
+    from benchmark_sfa_dcp_grouped_prefetch import prior_timings
+
+    workload = dict(tp=4, unprofiled_pairs=12, modes=["serial"], windows_by_rank=[[(0, "drain")]] * 4)
+    prior = json.loads(json.dumps(workload))
+    prior["rank_samples_ms"] = [{"serial": [3.0] * 12} for _ in range(4)]
+    assert prior_timings(prior, workload) == prior["rank_samples_ms"]
+    with pytest.raises(ValueError, match="windows_by_rank"):
+        prior_timings(prior, {**workload, "windows_by_rank": [[], [], [], []]})
+    prior["rank_samples_ms"].pop()
+    with pytest.raises(ValueError, match="incomplete"):
+        prior_timings(prior, workload)
+
+
+def test_capture_persists_raw_and_brackets_only_the_target_on_cpu(tmp_path, monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from itertools import count
+    from types import SimpleNamespace as NS
+
+    monkeypatch.syspath_prepend(str(ROOT / "benchmarks/ops"))
+    import benchmark_sfa_dcp_grouped_prefetch as bench
+
+    events = []
+
+    def handler(directory, worker_name, analyse_flag):
+        assert worker_name == "rank2" and analyse_flag is False
+        (Path(directory) / "rank2_123_ascend_pt" / "PROF_123").mkdir(parents=True)
+        return object()
+
+    profiler = NS(
+        ProfilerActivity=NS(CPU=1, NPU=2),
+        ProfilerLevel=NS(Level1=1),
+        ExportType=NS(Text=1),
+        _ExperimentalConfig=lambda **kw: kw,
+        tensorboard_trace_handler=handler,
+        profile=lambda **kw: nullcontext(),
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", NS(profiler=profiler))
+    monkeypatch.setattr(bench.torch, "npu", NS(synchronize=lambda: events.append("sync")), raising=False)
+    monkeypatch.setattr(bench.dist, "get_rank", lambda: 2)
+    monkeypatch.setattr(bench.dist, "barrier", lambda **kw: events.append("barrier"))
+    monkeypatch.setattr(bench.dist, "all_reduce", lambda value: events.append("allreduce"))
+    monkeypatch.setattr(bench, "agree_on_error", lambda error, _: pytest.fail(error) if error else None)
+    ticks = count(100)
+
+    def stamp():
+        events.append("stamp")
+        return next(ticks)
+
+    monkeypatch.setattr(bench, "time", NS(time_ns=stamp))
+    pipe = NS(device="cpu", reset=lambda: events.append("reset"))
+    prime = NS(replay=lambda: events.append("prime"))
+    graphs = {"serial": NS(replay=lambda: events.append("target"))}
+    bench.profile_breakdown(tmp_path, pipe, prime, graphs, [(0, "serial")], object())
+    assert events == ["reset", "prime", "sync", "barrier", "allreduce", "sync", "stamp", "target", "sync", "stamp"]
+    assert json.loads((tmp_path / "rank2.ranges.json").read_text()) == [[0, "serial", 100, 101]]
 
 
 def test_full_report_writes_all_arms_and_reconciles_unprofiled_bridge(report, tmp_path, monkeypatch):
@@ -211,6 +308,34 @@ def test_full_report_writes_all_arms_and_reconciles_unprofiled_bridge(report, tm
     assert result["contrasts"]["adjacent"]["profile_paired_saved_us"]["n"] == 1
     assert len(result["relative_collective_arrival"]) == len(MODES) * 4
     assert sum(v["mean"] for v in result["bridge_unprofiled_added_us"].values()) == pytest.approx(2000)
+    # Recover the same four-rank report with native shards. Two former exports
+    # end mid-object; two new captures have only synchronized host ranges.
+    device = [e for e in events if not e["name"].startswith("DCP_DETAIL/")]
+    markers = [e for e in events if e["name"].startswith("DCP_DETAIL/")]
+    for rank in range(4):
+        output = tmp_path / "raw" / f"rank{rank}" / "worker_ascend_pt" / "PROF_123" / "mindstudio_profiler_output"
+        output.mkdir(parents=True)
+        for i, shard in enumerate((device[::2], device[1::2])):
+            (output / f"msprof_slice_123_{i}.json").write_text(json.dumps(shard))
+        path = tmp_path / f"rank{rank}.trace.json"
+        if rank < 2:
+            path.write_text(json.dumps(markers)[:-1] + ',{"name":')
+        else:
+            path.unlink()
+            ranges = [(0, m, i * 1000000, i * 1000000 + 490000) for i, m in enumerate(modes)]
+            (tmp_path / f"rank{rank}.ranges.json").write_text(json.dumps(ranges))
+    recovered = report.summarize(tmp_path)
+    assert recovered["layers"] == result["layers"]
+    assert recovered["contrasts"] == result["contrasts"]
+    assert len(recovered["timeline_inputs"][0]) == 2
+    assert "wall clock" in next(s for s in recovered["replays"] if s["rank"] == 2)["target_selection"]
+    # A broken native shard is a partial recovery. Preserve the last full report.
+    old_report = (tmp_path / "summary.json").read_bytes()
+    (output / "msprof_slice_123_1.json").write_text('[{"ph":')
+    with pytest.raises(ValueError, match="30/40"):
+        report.summarize(tmp_path)
+    assert (tmp_path / "summary.json").read_bytes() == old_report
+    assert (tmp_path / "summary.partial.json").is_file()
 
 
 def test_copy_controls_freeze_target_and_replay_all_three_layers(monkeypatch):

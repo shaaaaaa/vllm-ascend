@@ -7,6 +7,7 @@ import math
 import os
 import random
 import statistics
+import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import mkdtemp
@@ -426,6 +427,9 @@ def profile_breakdown(directory, pipe, prime, graphs, schedule, control):
 
     rank = dist.get_rank()
     rendezvous = torch.zeros(1, device=pipe.device)
+    raw = directory / "raw" / f"rank{rank}"
+    raw.mkdir(parents=True)
+    ranges = []
     # All ranks issue exactly the same HCCL graph sequence. Only the target
     # replay is labelled; reset and the serial prime lie outside its range.
     with torch_npu.profiler.profile(
@@ -433,25 +437,72 @@ def profile_breakdown(directory, pipe, prime, graphs, schedule, control):
         experimental_config=torch_npu.profiler._ExperimentalConfig(
             profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
             export_type=torch_npu.profiler.ExportType.Text),
-    ) as prof:
+        on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(
+            str(raw), worker_name=f"rank{rank}", analyse_flag=False),
+    ):
         for pair, mode in schedule:
             pipe.reset()
             prime.replay()
             torch.npu.synchronize()
             dist.barrier(group=control)
             dist.all_reduce(rendezvous)
+            torch.npu.synchronize()
             with torch.autograd.profiler.record_function(f"DCP_DETAIL/{pair}/{mode}"):
+                lo = time.time_ns()
                 graphs[mode].replay()
                 torch.npu.synchronize()
+                ranges.append((pair, mode, lo, time.time_ns()))
     error = None
     try:
-        prof.export_chrome_trace(str(directory / f"rank{rank}.trace.json"))
+        (directory / f"rank{rank}.ranges.json").write_text(json.dumps(ranges))
+        profiles = list(raw.glob("*_ascend_pt/PROF_*"))
+        if len(profiles) != 1:
+            raise ValueError(f"expected one persisted PROF_* under {raw}, found {len(profiles)}")
     except Exception as exc:
-        error = f"rank={rank} trace export failed: {exc}"
+        error = f"rank={rank} raw capture failed: {exc}"
     agree_on_error(error, control)
 
 
-def run_group_latency(root, control):
+def measure_graphs(pipe, prime, graphs, control):
+    samples = {mode: [] for mode in graphs}
+    start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
+    start.record()
+    end.record()
+    end.synchronize()
+    rendezvous = torch.zeros(1, device=pipe.device)
+    for order in balanced_orders(MODES) + balanced_orders(COPY_MODES):
+        for mode in order:
+            pipe.reset()
+            prime.replay()
+            torch.npu.synchronize()
+            dist.barrier(group=control)
+            dist.all_reduce(rendezvous)
+            start.record()
+            graphs[mode].replay()
+            end.record()
+            end.synchronize()
+            elapsed = start.elapsed_time(end)
+            assert math.isfinite(elapsed) and elapsed > 0
+            samples[mode].append(elapsed)
+    gathered = [None] * 4
+    dist.all_gather_object(gathered, samples, group=control)
+    return gathered
+
+
+def prior_timings(prior, manifest):
+    # JSON normalizes the captured (layer, window) tuples to lists.
+    for key, value in json.loads(json.dumps(manifest)).items():
+        if key != "rank_samples_ms" and prior.get(key) != value:
+            raise ValueError(f"profile-only replay differs from the saved workload: {key}")
+    samples = prior["rank_samples_ms"]
+    if len(samples) != manifest["tp"] or any(
+        len(rank.get(m, [])) != manifest["unprofiled_pairs"] for rank in samples for m in manifest["modes"]
+    ):
+        raise ValueError("incomplete saved unprofiled samples")
+    return samples
+
+
+def run_group_latency(root, control, profile_from=None):
     from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
 
     from vllm_ascend.utils import create_hccl_pg_options
@@ -528,33 +579,10 @@ def run_group_latency(root, control):
 
         graphs = {mode: arm[0] for mode, arm in arms.items()}
         graphs.update(capture_copy_controls(pipe, arms["grouped_gate"], prime, list(map(len, expected)), control))
-        samples = {mode: [] for mode in graphs}
-        start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
-        start.record()
-        end.record()
-        end.synchronize()
-        rendezvous = torch.zeros(1, device=device)
-        # Each arm occupies each position equally often. Restore the same
-        # resident/copy state for every measured replay, including the last pair.
-        for order in balanced_orders(MODES) + balanced_orders(COPY_MODES):
-            for mode in order:
-                pipe.reset()
-                prime.replay()
-                torch.npu.synchronize()
-                dist.barrier(group=control)
-                dist.all_reduce(rendezvous)
-                start.record()
-                graphs[mode].replay()
-                end.record()
-                end.synchronize()
-                elapsed = start.elapsed_time(end)
-                assert math.isfinite(elapsed) and elapsed > 0
-                samples[mode].append(elapsed)
-        gathered = [None] * 4
-        dist.all_gather_object(gathered, samples, group=control)
-        if rank == 0:
+        gathered = measure_graphs(pipe, prime, graphs, control) if profile_from is None else None
+        if rank == 0 and gathered is not None:
             slowest_rank_report(gathered)
-            copy_times = {m: [1000 * max(r[m][i] for r in gathered) for i in range(len(samples[m]))]
+            copy_times = {m: [1000 * max(r[m][i] for r in gathered) for i in range(len(gathered[0][m]))]
                           for m in COPY_MODES}
             print("[DCP_COPY_ONLY] median_us_per_ABC " + " ".join(
                 f"{m}={statistics.median(times):.2f}" for m, times in copy_times.items()), flush=True)
@@ -595,6 +623,13 @@ def run_group_latency(root, control):
             random.Random(471 + pair).shuffle(order)
             schedule.extend((pair, mode) for mode in order)
         manifest["schedule"] = schedule
+        if profile_from is not None:
+            source = Path(profile_from).resolve() / "capture.json"
+            previous = json.loads(source.read_text())
+            manifest["rank_samples_ms"] = prior_timings(previous, manifest)
+            manifest["unprofiled_source"] = previous.get("unprofiled_source", str(source))
+            if rank == 0:
+                print(f"[DCP_DETAIL] reusing unprofiled samples from {manifest['unprofiled_source']}", flush=True)
         if rank == 0:
             (directory / "capture.json").write_text(json.dumps(manifest, indent=2))
             print(f"[DCP_DETAIL] unprofiled samples saved; profiling four replays per mode: {directory}", flush=True)
