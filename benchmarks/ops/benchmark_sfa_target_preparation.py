@@ -57,14 +57,14 @@ def make_inputs(requests, steps, history, live, overlap, layout, padding=0, seed
     return frames, rows, ends
 
 
-def source_values(tokens, lane):
-    return ((tokens + lane * 7) % 127).float() / 8
+def source_values(tokens, lane, layer=0):
+    return ((tokens + lane * 7 + layer * 31) % 127).float() / 8
 
 
 class Sources:
     """Own registered host pages until every graph referencing them is gone."""
 
-    def __init__(self, root, requests, history, device):
+    def __init__(self, root, requests, history, device, *, layer_id=0):
         sys.path.insert(0, str(root / "benchmark/v1/kv_transfer"))
         import lmcache_ascend.c_ops  # noqa: F401 -- require real host registration, never a CUDA fallback
         from lmcache.v1.gpu_connector.sparse import PreparedSparseSource, PreparedSparseSourceLayer
@@ -84,7 +84,7 @@ class Sources:
                     if obj is None or obj.tensor is None:
                         raise RuntimeError("registered host allocation failed")
                     self.owners.append(obj)
-                    values = source_values(torch.arange(start, start + count), lane)
+                    values = source_values(torch.arange(start, start + count), lane, layer_id)
                     obj.tensor[: count * LATENT].view(count, LATENT).copy_(values[:, None].expand(-1, LATENT))
                     obj.tensor[count * LATENT :].view(count, ROPE).copy_((values + 32)[:, None].expand(-1, ROPE))
                     chunks.append(obj.tensor)
@@ -299,7 +299,7 @@ class Pipeline:
             result += [selected[lane, :count], slots[lane, :count]]
         return result
 
-    def check_transfer(self, *, caches=None):
+    def check_transfer(self, *, caches=None, source_layer=0):
         bridge = getattr(self, "current_outputs", self.bridge)
         selected, counts, slots = (value.cpu() for value in bridge[3:])
         caches = [cache.view(-1, cache.shape[-1]) for cache in (self.caches if caches is None else caches)]
@@ -312,7 +312,7 @@ class Pipeline:
             assert bool((tokens // BLOCK % self.args.dcp_size == self.args.rank).all())
             assert bool(((destinations >= 0) & (destinations < caches[0].shape[0])).all())
             for plane, cache in enumerate(caches):
-                expected = (source_values(tokens, lane) + plane * 32).to(cache.dtype)
+                expected = (source_values(tokens, lane, source_layer) + plane * 32).to(cache.dtype)
                 actual = cache.index_select(0, bridge[-1][lane, :count]).cpu()
                 torch.testing.assert_close(actual, expected[:, None].expand(-1, cache.shape[-1]), rtol=0, atol=0)
         return counts.tolist()

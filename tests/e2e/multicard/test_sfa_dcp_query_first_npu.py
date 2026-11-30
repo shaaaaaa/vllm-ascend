@@ -55,6 +55,27 @@ def test_window_gated_dcp_query_first_replay(query_first_world, monkeypatch):
     _check_replay(query_first_world, monkeypatch, True, "mixed", 1, "query-first", True, gated=True)
 
 
+@torch.inference_mode()
+def test_dcp4_grouped_window_latency(query_first_world, monkeypatch):
+    world, control, root = query_first_world
+    if world != 4:
+        pytest.skip("this comparison uses four TP/DCP ranks")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "benchmarks/ops"))
+    import torch_npu
+    from benchmark_sfa_dcp_grouped_prefetch import run_group_latency
+
+    threads = torch.get_num_threads()
+    internal_format = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT")
+    try:
+        torch.set_num_threads(1)
+        torch.npu.config.allow_internal_format = True
+        run_group_latency(root, control)
+    finally:
+        torch.set_num_threads(threads)
+        if internal_format in (b"enable", b"disable"):
+            torch.npu.config.allow_internal_format = internal_format == b"enable"
+
+
 def _check_replay(query_first_world, monkeypatch, overlap_retrieval, layout, padding, comparison, query_first,
                   *, gated=False):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "benchmarks/ops"))
