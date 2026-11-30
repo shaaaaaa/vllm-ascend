@@ -61,6 +61,7 @@ def test_dcp4_grouped_window_latency(query_first_world, monkeypatch):
     if world != 4:
         pytest.skip("this comparison uses four TP/DCP ranks")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "benchmarks/ops"))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools"))
     import torch_npu
     from benchmark_sfa_dcp_grouped_prefetch import run_group_latency
 

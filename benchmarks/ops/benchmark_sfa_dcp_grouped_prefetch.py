@@ -7,8 +7,9 @@ import math
 import os
 import random
 import statistics
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
+from tempfile import mkdtemp
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -17,7 +18,8 @@ import torch.distributed as dist
 from benchmark_sfa_dcp_query_first import QueryFirstPipeline
 from benchmark_sfa_target_preparation import BLOCK, LATENT, QUERY_ROWS, ROPE, TOPK, Pipeline, Sources
 
-MODES = ("serial", "adjacent", "grouped_no_a2a_window", "grouped_gate")
+MODES = ("serial", "adjacent", "grouped_no_a2a_window", "grouped_gate", "adjacent_16", "grouped_gate_1")
+COPY_MODES = ("copy_1", "copy_16", "copy_16_token", "copy_16_plan_token")
 CORES, PIECES = 20, 16
 LAYERS = ("indexer", "A", "B", "C")
 
@@ -65,8 +67,11 @@ def slowest_rank_report(rank_samples):
         + " ".join(f"{mode}={statistics.median(times[mode]):.3f}" for mode in MODES),
         flush=True,
     )
-    for baseline in ("serial", "adjacent", "grouped_no_a2a_window"):
-        diffs = [old - new for old, new in zip(times[baseline], times["grouped_gate"], strict=True)]
+    for candidate, baseline in (
+        ("grouped_gate", "serial"), ("grouped_gate", "adjacent"), ("grouped_gate", "grouped_no_a2a_window"),
+        ("adjacent_16", "adjacent"), ("grouped_gate", "grouped_gate_1"),
+    ):
+        diffs = [old - new for old, new in zip(times[baseline], times[candidate], strict=True)]
         faster, slower = sum(d > 0 for d in diffs), sum(d < 0 for d in diffs)
         n = faster + slower
         # Two-sided exact sign test. Direction refers to whole-group latency.
@@ -74,7 +79,7 @@ def slowest_rank_report(rank_samples):
         verdict = "mixed" if p >= 0.05 else ("faster" if faster > slower else "slower")
         pct = statistics.median(100 * delta / old for delta, old in zip(diffs, times[baseline], strict=True))
         print(
-            f"[DCP_PREFETCH] grouped_gate_vs_{baseline} verdict={verdict} "
+            f"[DCP_PREFETCH] {candidate}_vs_{baseline} verdict={verdict} "
             f"paired_saved_ms={statistics.median(diffs):+.3f} paired_saved_pct={pct:+.2f} "
             f"faster_pairs={faster}/{pairs} sign_p={p:.4f}",
             flush=True,
@@ -108,12 +113,27 @@ class GroupPipeline(QueryFirstPipeline):
         for layer, transfer in enumerate(self.transfers):
             transfer.bind_batch(sources[layer].sources, 0)
         side = torch.npu.Stream(device=self.device)
-        self.gate = CopyGate(self.device)
-        self.adjacent, grouped = [], []
-        for transfer, dest in zip(self.transfers[1:], self.layer_caches[1:], strict=True):
-            self.adjacent.append(RetrievalEdge(side, transfer, dest, max_aiv_cores=CORES))
-            grouped.append(RetrievalEdge(side, transfer, dest, max_aiv_cores=CORES, pieces=PIECES, gate=self.gate))
-        self.prefetch = SharedPrefetchGroup(tuple(grouped), self.workspace.miss_tokens.shape[1])
+        class BenchmarkGate(CopyGate):
+            @contextmanager
+            def window(self, *kernels):
+                # Capture-time labels only. Consecutive kernels sharing a
+                # grant generate one entry and no extra device instructions.
+                self.order.append((self.layer, "+".join(kernels)))
+                with super().window(*kernels):
+                    yield
+
+        self.gate = BenchmarkGate(self.device)
+        self.gate.order = []
+        self.window_order = {}
+
+        def edges(pieces, gate=None):
+            return tuple(RetrievalEdge(side, transfer, dest, max_aiv_cores=CORES, pieces=pieces, gate=gate)
+                         for transfer, dest in zip(self.transfers[1:], self.layer_caches[1:], strict=True))
+
+        self.adjacent = edges(1)
+        self.adjacent_16 = edges(PIECES)
+        self.prefetch = SharedPrefetchGroup(edges(PIECES, self.gate), self.workspace.miss_tokens.shape[1])
+        self.prefetch_one = SharedPrefetchGroup(edges(1, self.gate), self.workspace.miss_tokens.shape[1])
         assert self.prefetch.copy_plan is not None
         for impl in self.projectors:
             impl.qkv = QuantizedProjection(impl.qkv, "qkv")
@@ -133,14 +153,17 @@ class GroupPipeline(QueryFirstPipeline):
         from vllm_ascend.ops.triton.sfa_dcp import execute_sfa_dcp
         from vllm_ascend.patch.worker.patch_unquantized_gemm import sfa_router_gemm
 
-        grouped = mode in ("grouped_gate", "grouped_no_a2a_window")
-        edges = self.prefetch.edges if grouped else (self.adjacent if mode == "adjacent" else ())
+        grouped = mode in ("grouped_gate", "grouped_no_a2a_window", "grouped_gate_1")
+        group = self.prefetch_one if mode == "grouped_gate_1" else self.prefetch
+        adjacent = {"adjacent": self.adjacent, "adjacent_16": self.adjacent_16}
+        edges = group.edges if grouped else adjacent.get(mode, ())
         router_edges = {str(i): edge for i, edge in enumerate(edges)} if grouped else {}
         context = SimpleNamespace(sfa_copy_gate=self.gate if grouped else None, sfa_router_copy_edges=router_edges)
         hidden, cos, sin, current_slots = self.frame_inputs[frame[0].data_ptr()]
         results = []
         with override_forward_context(context):
             for layer, impl in enumerate(self.projectors):
+                self.gate.layer = layer
                 incoming = edges[layer - 1] if layer and edges else None
                 outgoing = edges[layer] if layer < len(edges) else None
                 if grouped and incoming is not None and qkv_grant_fits(current_gate(), hidden, impl.qkv.weight):
@@ -158,11 +181,11 @@ class GroupPipeline(QueryFirstPipeline):
                 if layer == 0:
                     _, _, topk, selected, counts, slots = self.prepare(frame)
                     if grouped:
-                        self.prefetch.launch(selected, self.bridge[4], slots, producer_counts=counts)
+                        group.launch(selected, self.bridge[4], slots, producer_counts=counts)
                 if incoming is None:
                     self.transfers[layer].load(selected, counts, slots, max_aiv_cores=CORES)
                 prefetch = None
-                if mode in ("adjacent", "grouped_gate") and outgoing is not None:
+                if mode != "grouped_no_a2a_window" and outgoing is not None:
                     prefetch = (outgoing, selected, counts, slots, outgoing.destinations)
                 attention = execute_sfa_dcp(
                     q,
@@ -200,12 +223,14 @@ class GroupPipeline(QueryFirstPipeline):
         graph = torch.npu.NPUGraph()
         self.graphs.append(graph)
         prior = self.gate.counts.copy()
+        self.gate.order.clear()
         with torch.npu.graph(graph):
             results, payload = self.forward_group(mode, frame, reference_hidden=reference_hidden)
-        if mode in ("grouped_no_a2a_window", "grouped_gate"):
+        self.window_order[mode] = list(self.gate.order)
+        if mode in ("grouped_no_a2a_window", "grouped_gate", "grouped_gate_1"):
             windows = self.gate.counts - prior
             assert all(windows[name] == 3 for name in ("vup", "router", "drain"))
-            assert windows["dcp_all_to_all"] == (3 if mode == "grouped_gate" else 0)
+            assert windows["dcp_all_to_all"] == (0 if mode == "grouped_no_a2a_window" else 3)
             if mode == "grouped_gate":
                 self.captured_windows = dict(windows)
         return graph, results, payload
@@ -328,6 +353,104 @@ def check_replay(pipeline, mode, arm, prime, expected, reference, reference_hidd
         )
 
 
+def capture_copy_controls(pipe, arm, prime, expected, control):
+    from vllm_ascend.compilation.sfa_retrieval_overlap import CopyGate
+
+    pipe.reset()
+    prime.replay()
+    arm[0].replay()
+    # Freeze this rank's real target payload before the next reset/prime.
+    selected, counts, slots = (t.contiguous().clone() for t in arm[2][3:])
+    dense = torch.empty_like(counts)
+    plan = pipe.transfers[1].allocate_copy_plan(PIECES)
+    pipe.transfers[1].publish_copy_plan(counts, dense, plan, selected.size(1), PIECES, CORES)
+    gate = CopyGate(pipe.device)
+    side = pipe.prefetch.edges[0].stream
+    ready, done = (torch.npu.Event(enable_timing=False) for _ in range(2))
+    # Keep all native arguments alive across subsequent captures and replays.
+    pipe.copy_control_inputs = SimpleNamespace(payload=(selected, counts, slots, dense), plan=plan,
+                                               gate=gate, events=(ready, done))
+    graphs = {}
+
+    def enqueue(mode):
+        admitted = mode in ("copy_16_token", "copy_16_plan_token")
+        planned = mode == "copy_16_plan_token"
+        main = torch.npu.current_stream()
+        with gate.window("all_copies") if admitted else nullcontext():
+            ready.record(main)
+            with torch.npu.stream(side):
+                side.wait_event(ready)
+                for transfer in pipe.transfers[1:]:
+                    transfer.load(selected, dense, slots, max_aiv_cores=CORES,
+                                  pieces=1 if mode == "copy_1" else PIECES,
+                                  admission=gate.native if admitted else None,
+                                  copy_plan=plan if planned else None)
+                done.record(side)
+            main.wait_event(done)
+
+    for mode in COPY_MODES:
+        enqueue(mode)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        pipe.graphs.append(graph)
+        with torch.npu.graph(graph):
+            enqueue(mode)
+        pipe.reset()
+        graph.replay()
+        torch.npu.synchronize()
+        error = None
+        try:
+            pipe.current_outputs = (*arm[2][:3], selected, dense, slots)
+            for layer in (1, 2, 3):
+                assert Pipeline.check_transfer(pipe, caches=pipe.layer_caches[layer], source_layer=layer) == expected
+        except Exception as exc:
+            error = f"rank={dist.get_rank()} {mode} KV parity: {exc}"
+        agree_on_error(error, control)
+        graphs[mode] = graph
+    return graphs
+
+
+def balanced_orders(modes, pairs=12):
+    # Even-arm Williams rotations balance position and predecessor. Both
+    # experiments have an even number of arms dividing the 12 pairs.
+    width = len(modes)
+    assert width % 2 == 0 and pairs % width == 0
+    offsets = [0, *(j for i in range(1, width // 2) for j in (i, width - i)), width // 2]
+    orders = [tuple(modes[(start + offset) % width] for offset in offsets) for start in range(width)] * (pairs // width)
+    random.Random(19).shuffle(orders)
+    return orders
+
+
+def profile_breakdown(directory, pipe, prime, graphs, schedule, control):
+    import torch_npu
+
+    rank = dist.get_rank()
+    rendezvous = torch.zeros(1, device=pipe.device)
+    # All ranks issue exactly the same HCCL graph sequence. Only the target
+    # replay is labelled; reset and the serial prime lie outside its range.
+    with torch_npu.profiler.profile(
+        activities=[torch_npu.profiler.ProfilerActivity.CPU, torch_npu.profiler.ProfilerActivity.NPU],
+        experimental_config=torch_npu.profiler._ExperimentalConfig(
+            profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+            export_type=torch_npu.profiler.ExportType.Text),
+    ) as prof:
+        for pair, mode in schedule:
+            pipe.reset()
+            prime.replay()
+            torch.npu.synchronize()
+            dist.barrier(group=control)
+            dist.all_reduce(rendezvous)
+            with torch.autograd.profiler.record_function(f"DCP_DETAIL/{pair}/{mode}"):
+                graphs[mode].replay()
+                torch.npu.synchronize()
+    error = None
+    try:
+        prof.export_chrome_trace(str(directory / f"rank{rank}.trace.json"))
+    except Exception as exc:
+        error = f"rank={rank} trace export failed: {exc}"
+    agree_on_error(error, control)
+
+
 def run_group_latency(root, control):
     from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
 
@@ -403,7 +526,9 @@ def run_group_latency(root, control):
                 flush=True,
             )
 
-        samples = {mode: [] for mode in MODES}
+        graphs = {mode: arm[0] for mode, arm in arms.items()}
+        graphs.update(capture_copy_controls(pipe, arms["grouped_gate"], prime, list(map(len, expected)), control))
+        samples = {mode: [] for mode in graphs}
         start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
         start.record()
         end.record()
@@ -411,14 +536,7 @@ def run_group_latency(root, control):
         rendezvous = torch.zeros(1, device=device)
         # Each arm occupies each position equally often. Restore the same
         # resident/copy state for every measured replay, including the last pair.
-        # In four rotations every arm precedes every other arm once, and
-        # occurs once in each position. Three blocks give 12 paired replays.
-        orders = [
-            tuple(MODES[(start + offset) % 4] for offset in (0, 1, 3, 2))
-            for start in range(4)
-        ] * 3
-        random.Random(19).shuffle(orders)
-        for order in orders:
+        for order in balanced_orders(MODES) + balanced_orders(COPY_MODES):
             for mode in order:
                 pipe.reset()
                 prime.replay()
@@ -426,7 +544,7 @@ def run_group_latency(root, control):
                 dist.barrier(group=control)
                 dist.all_reduce(rendezvous)
                 start.record()
-                arms[mode][0].replay()
+                graphs[mode].replay()
                 end.record()
                 end.synchronize()
                 elapsed = start.elapsed_time(end)
@@ -436,3 +554,53 @@ def run_group_latency(root, control):
         dist.all_gather_object(gathered, samples, group=control)
         if rank == 0:
             slowest_rank_report(gathered)
+            copy_times = {m: [1000 * max(r[m][i] for r in gathered) for i in range(len(samples[m]))]
+                          for m in COPY_MODES}
+            print("[DCP_COPY_ONLY] median_us_per_ABC " + " ".join(
+                f"{m}={statistics.median(times):.2f}" for m, times in copy_times.items()), flush=True)
+            for before, after in zip(COPY_MODES, COPY_MODES[1:]):
+                costs = [a - b for a, b in zip(copy_times[after], copy_times[before], strict=True)]
+                print(f"[DCP_COPY_ONLY] {before}->{after} paired_added_us_per_ABC={statistics.median(costs):+.2f} "
+                      f"slower_pairs={sum(c > 0 for c in costs)}/{len(costs)}", flush=True)
+        folder = [mkdtemp(prefix="dcp-prefetch-detail-", dir=Path.cwd()) if rank == 0 else None]
+        dist.broadcast_object_list(folder, src=0, group=control)
+        directory = Path(folder[0])
+        manifest = dict(rank_samples_ms=gathered, modes=list(graphs), layers=LAYERS, misses_per_rank=local_misses,
+                        pieces={m: PIECES if m in ("adjacent_16", "grouped_gate", "grouped_no_a2a_window",
+                                                   *COPY_MODES[1:]) else 1 for m in graphs},
+                        model_shape=str(config_path) if config_path.is_file() else "GLM reference",
+                        requests=args.requests, query_rows=QUERY_ROWS, history=args.history, core_limit=CORES,
+                        tp=4, dcp=4,
+                        row_bytes=(LATENT + ROPE) * 2, unprofiled_pairs=12, profiled_pairs=4,
+                        copy_reference="Only A/B/C. Same frozen local misses, 20 cores and side-stream fork/join. "
+                                       "copy_16_token adds a single always-open window with one token per slice. "
+                                       "copy_16_plan_token uses the prepublished descriptor (publisher excluded). "
+                                       "The full grouped_gate graph includes the publisher.")
+        gate_orders = [None] * 4
+        dist.all_gather_object(gate_orders, pipe.window_order, group=control)
+        manifest["windows_by_rank"] = gate_orders
+        # Read the published device descriptor after timing. It stores one
+        # request prefix then (begin, end, first_request, last_request) per piece.
+        descriptors = pipe.copy_control_inputs.plan.cpu().tolist()[args.requests:]
+        layouts = [None] * 4
+        dist.all_gather_object(layouts, dict(request_misses=list(map(len, expected)),
+                                             planned_rows=[b - a for a, b in zip(descriptors[::4], descriptors[1::4])]),
+                               group=control)
+        assert all(len(layout["planned_rows"]) == PIECES and sum(layout["planned_rows"]) == local_misses[r]
+                   for r, layout in enumerate(layouts))
+        manifest["rank_layouts"] = layouts
+        schedule = []
+        for pair in range(manifest["profiled_pairs"]):
+            order = list(graphs)
+            random.Random(471 + pair).shuffle(order)
+            schedule.extend((pair, mode) for mode in order)
+        manifest["schedule"] = schedule
+        if rank == 0:
+            (directory / "capture.json").write_text(json.dumps(manifest, indent=2))
+            print(f"[DCP_DETAIL] unprofiled samples saved; profiling four replays per mode: {directory}", flush=True)
+        profile_breakdown(directory, pipe, prime, graphs, schedule, control)
+    # Analyse after collectively releasing graph buffers and the DCP group.
+    if rank == 0:
+        from summarize_dcp_group_profile import summarize
+
+        summarize(directory)
