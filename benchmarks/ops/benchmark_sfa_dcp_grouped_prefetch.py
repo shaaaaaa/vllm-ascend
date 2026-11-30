@@ -10,6 +10,7 @@ import statistics
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -18,6 +19,14 @@ from benchmark_sfa_target_preparation import BLOCK, LATENT, QUERY_ROWS, ROPE, TO
 
 MODES = ("serial", "adjacent", "grouped_gate")
 CORES, PIECES = 20, 16
+LAYERS = ("indexer", "A", "B", "C")
+
+
+class LayerValues(NamedTuple):
+    attention: torch.Tensor
+    projection: torch.Tensor  # TP sum in the timed graph, local contribution in the reference graph.
+    hidden: torch.Tensor
+    router: torch.Tensor
 
 
 def workload_inputs(requests, history, new_per_query=205):
@@ -116,7 +125,7 @@ class GroupPipeline(QueryFirstPipeline):
             torch.randn(args.experts, args.hidden_size, generator=rng).to(self.device) for _ in self.projectors
         ]
 
-    def forward_group(self, mode, frame):
+    def forward_group(self, mode, frame, *, reference_hidden=None):
         from vllm.forward_context import override_forward_context
 
         from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
@@ -170,58 +179,150 @@ class GroupPipeline(QueryFirstPipeline):
                 )
                 values = AscendSFAImpl._v_up_proj(impl, attention, copy_edge=outgoing if grouped else None)
                 projected = impl.o_proj(values)[0]
-                dist.all_reduce(projected)  # The four TP head owners, on the TP communicator.
-                hidden = hidden + projected
+                if reference_hidden is None:
+                    dist.all_reduce(projected)  # The four TP head owners, on the TP communicator.
+                    hidden = hidden + projected
+                else:
+                    # Validate this layer's local O contribution independently.
+                    # Replay the router and the next layer on the observed residual.
+                    hidden = reference_hidden[layer]
                 logits = sfa_router_gemm(hidden.float(), self.router[layer], str(layer))
-                results.extend((attention, hidden, logits))
+                results.append(LayerValues(attention, projected, hidden, logits))
         assert all(not edge.pending_join for edge in edges)
         if grouped:
             assert self.gate.pending == 0 and not self.gate.open
             assert all({"vup", "router"} <= edge.windows_used for edge in edges)
         return results, (q, rope, topk, selected, counts, slots)
 
-    def capture_group(self, mode, frame):
-        self.forward_group(mode, frame)
+    def capture_group(self, mode, frame, *, reference_hidden=None):
+        self.forward_group(mode, frame, reference_hidden=reference_hidden)
         torch.npu.synchronize()
         graph = torch.npu.NPUGraph()
         self.graphs.append(graph)
         prior = self.gate.counts.copy()
         with torch.npu.graph(graph):
-            results, payload = self.forward_group(mode, frame)
+            results, payload = self.forward_group(mode, frame, reference_hidden=reference_hidden)
         if mode == "grouped_gate":
             self.captured_windows = dict(self.gate.counts - prior)
             assert all(self.captured_windows[name] == 3 for name in ("vup", "router", "drain"))
         return graph, results, payload
 
 
-def check_replay(pipeline, arm, prime, expected, golden, control):
+def check_tp4_sum(parts, actual):
+    """Check each reported BF16 sum against the four serial local projections.
+
+    Enumerate the 12 unbalanced and 3 balanced binary addition trees with
+    BF16 or FP32 intermediate accumulation. Final output is always BF16.
+    """
+    assert len(parts) == 4 and actual.dtype == torch.bfloat16
+    assert all(p.dtype == torch.float32 and p.shape == actual.shape for p in parts)
+    assert torch.isfinite(actual).all() and all(torch.isfinite(p).all() for p in parts)
+    fp32_once = (parts[0] + parts[1] + parts[2] + parts[3]).bfloat16()
+    different = actual != fp32_once
+    n = int(different.sum())
+    if n == 0:
+        return 0
+    values = [p[different] for p in parts]
+    target = actual[different]
+    matched = torch.zeros_like(target, dtype=torch.bool)
+
+    def intermediates(x):
+        return (x, x.bfloat16().float())
+
+    for a, b in itertools.combinations(range(4), 2):
+        c, d = [i for i in range(4) if i not in (a, b)]
+        for pair in intermediates(values[a] + values[b]):
+            if a == 0:  # Enumerate each balanced tree once.
+                for other in intermediates(values[c] + values[d]):
+                    matched |= (pair + other).bfloat16() == target
+            for third, last in ((c, d), (d, c)):
+                for triple in intermediates(pair + values[third]):
+                    matched |= (triple + values[last]).bfloat16() == target
+        if matched.all():
+            return n
+    bad = int((~matched).nonzero()[0].item())
+    index = tuple(different.nonzero()[bad].tolist())
+    raise AssertionError(
+        f"TP4 sum has {int((~matched).sum())} unreachable values; "
+        f"first index={index} rank_terms={[float(v[bad]) for v in values]} "
+        f"actual={float(target[bad])}"
+    )
+
+
+class ReplayParityError(AssertionError):
+    """The control group has agreed which rank and stage failed."""
+
+
+def agree_on_error(error, control):
+    errors = [None] * 4
+    dist.all_gather_object(errors, error, group=control)
+    if any(errors):
+        raise ReplayParityError("\n".join(e for e in errors if e))
+
+
+def check_replay(pipeline, mode, arm, prime, expected, reference, reference_hidden, first_hidden, control):
+    from benchmark_sfa_target_preparation import assert_snapshots
+
     graph, results, payload = arm
     pipeline.reset()
     prime.replay()
     graph.replay()
     torch.npu.synchronize()
+    stage = "miss_ids"
     error = None
     try:
         pipeline.current_outputs = payload
         selected = payload[3].cpu()
         counts = [len(tokens) for tokens in expected]
         for lane, tokens in enumerate(expected):
-            assert set(selected[lane, : counts[lane]].tolist()) == tokens
+            assert set(selected[lane, : counts[lane]].tolist()) == tokens, f"lane={lane}"
         for layer, caches in enumerate(pipeline.layer_caches):
+            stage = f"{LAYERS[layer]}.KV"
             assert Pipeline.check_transfer(pipeline, caches=caches, source_layer=layer) == counts
-        snapshot = [value.cpu() for value in results]
-        snapshot.extend(Pipeline.snapshot(pipeline, include_cache=False))
-        if golden is not None:
-            from benchmark_sfa_target_preparation import assert_snapshots
-
-            assert_snapshots(golden, snapshot)
+        stage = "snapshot"
+        actual = [LayerValues(*(t.cpu() for t in layer)) for layer in results]
+        actual_plan = Pipeline.snapshot(pipeline, include_cache=False)
+        for buf, layer in zip(reference_hidden, results, strict=True):
+            buf.copy_(layer.hidden)
     except Exception as exc:
-        error = f"rank {dist.get_rank()}: {type(exc).__name__}: {exc}"
-    errors = [None] * 4
-    dist.all_gather_object(errors, error, group=control)
-    if any(errors):
-        raise AssertionError("\n".join(e for e in errors if e))
-    return snapshot
+        error = f"rank={dist.get_rank()} mode={mode} stage={stage}: {type(exc).__name__}: {exc}"
+    agree_on_error(error, control)
+
+    # The independent, untimed serial graph sees the same input to each layer
+    # as the measured arm. A legal change of TP addition order in one layer
+    # must not alter the reference QKV inputs for all subsequent layers.
+    ref_graph, ref_results, ref_payload = reference
+    pipeline.reset()
+    prime.replay()
+    ref_graph.replay()
+    torch.npu.synchronize()
+    local = torch.stack([v.projection.cpu().float() for v in ref_results])
+    contributions = [torch.empty_like(local) for _ in range(4)]
+    dist.all_gather(contributions, local, group=control)
+    h = first_hidden
+    rounded = []
+    try:
+        for i, (observed, ref) in enumerate(zip(actual, ref_results, strict=True)):
+            stage = f"{LAYERS[i]}.attention"
+            torch.testing.assert_close(observed.attention, ref.attention.cpu(), rtol=0, atol=0)
+            stage = f"{LAYERS[i]}.O_projection_TP_sum"
+            rounded.append(check_tp4_sum([r[i] for r in contributions], observed.projection))
+            stage = f"{LAYERS[i]}.residual"
+            torch.testing.assert_close(observed.hidden, h + observed.projection, rtol=0, atol=0)
+            stage = f"{LAYERS[i]}.router"
+            torch.testing.assert_close(observed.router, ref.router.cpu(), rtol=0, atol=0)
+            h = observed.hidden
+        stage = "planner_and_query"
+        pipeline.current_outputs = ref_payload
+        assert_snapshots(actual_plan, Pipeline.snapshot(pipeline, include_cache=False))
+    except Exception as exc:
+        error = f"rank={dist.get_rank()} mode={mode} stage={stage}: {type(exc).__name__}: {exc}"
+    agree_on_error(error, control)
+    if dist.get_rank() == 0:
+        print(
+            f"[DCP_PREFETCH] mode={mode} parity=pass rank0_TP_sums_differing_from_FP32_once_by_layer={rounded}",
+            flush=True,
+        )
 
 
 def run_group_latency(root, control):
@@ -273,9 +374,18 @@ def run_group_latency(root, control):
         cleanup.callback(pipe.close)
         prime = pipe.capture_group("serial", frames[0])[0]
         arms = {mode: pipe.capture_group(mode, frames[1]) for mode in MODES}
-        golden = check_replay(pipe, arms["serial"], prime, expected, None, control)
-        for mode in MODES[1:]:
-            check_replay(pipe, arms[mode], prime, expected, golden, control)
+        first_hidden = pipe.frame_inputs[frames[1][0].data_ptr()][0]
+        reference_hidden = [first_hidden.clone() for _ in LAYERS]
+        reference = pipe.capture_group("serial", frames[1], reference_hidden=reference_hidden)
+        first_cpu = first_hidden.cpu()
+        failures = []
+        for mode in MODES:
+            try:
+                check_replay(pipe, mode, arms[mode], prime, expected, reference, reference_hidden, first_cpu, control)
+            except ReplayParityError as exc:
+                failures.append(str(exc))
+        if failures:
+            raise ReplayParityError("\n".join(failures))
         local_misses = [None] * 4
         dist.all_gather_object(local_misses, sum(map(len, expected)), group=control)
         assert sum(local_misses) == args.requests * 410
