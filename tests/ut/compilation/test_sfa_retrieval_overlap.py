@@ -815,13 +815,15 @@ def test_main_gate_configuration(runtime, monkeypatch):
     assert not env.VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE
     assert env.VLLM_ASCEND_SFA_PREFETCH_PIECES == 1
     monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_MOE_GATE", "1")
-    assert env.VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE and env.VLLM_ASCEND_SFA_PREFETCH_PIECES == 16
+    assert env.VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE and env.VLLM_ASCEND_SFA_PREFETCH_PIECES == 8
     monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE", "0")
     assert not env.VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE
+    assert env.VLLM_ASCEND_SFA_PREFETCH_PIECES == 1
     monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE", "1")
     assert env.VLLM_ASCEND_SFA_PREFETCH_MOE_GATE
-    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_PIECES", "4")
-    assert env.VLLM_ASCEND_SFA_PREFETCH_PIECES == 4
+    assert env.VLLM_ASCEND_SFA_PREFETCH_PIECES == 8
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_PIECES", "16")
+    assert env.VLLM_ASCEND_SFA_PREFETCH_PIECES == 16
     with pytest.raises(ValueError, match="LOW_PRIORITY=0"):
         module.SharedRetrievalOverlap(4, True, main_gate=True)
     monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE", "2")

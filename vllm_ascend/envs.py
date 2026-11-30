@@ -49,6 +49,10 @@ def _sfa_prefetch_main_gate() -> bool:
     return _strict_binary_env(name)
 
 
+def default_sfa_prefetch_pieces(main_gate: bool) -> int:
+    return 8 if main_gate else 1
+
+
 def _sfa_copy_max_aiv_cores() -> int:
     name = "VLLM_ASCEND_SFA_COPY_MAX_AIV_CORES"
     try:
@@ -222,9 +226,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # D only, non-sensitive. 0 (default) queues one layer ahead. 1 queues
     # all eligible shared consumers at their indexer. Requires overlap and restart.
     "VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER": lambda: _strict_binary_env("VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER"),
-    # Number of pieces in one whole layer transfer, shared across its windows.
+    # Pieces per layer transfer. The gated path defaults to 8, ordinary overlap to 1.
     "VLLM_ASCEND_SFA_PREFETCH_PIECES": lambda: int(
-        os.getenv("VLLM_ASCEND_SFA_PREFETCH_PIECES", "16" if _sfa_prefetch_main_gate() else "1")
+        os.getenv("VLLM_ASCEND_SFA_PREFETCH_PIECES", str(default_sfa_prefetch_pieces(_sfa_prefetch_main_gate())))
     ),
     # D only. Admit the copy FIFO during qualified decoder kernels and small TP collectives.
     "VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE": _sfa_prefetch_main_gate,

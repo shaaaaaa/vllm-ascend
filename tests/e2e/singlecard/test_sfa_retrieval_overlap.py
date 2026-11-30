@@ -279,7 +279,7 @@ def test_shared_indexer_prefetch_joins_only_its_layer(gated):
 
 
 @contextmanager
-def glm_group_workload(request):
+def glm_group_workload(request, *, pieces=None):
     root = Path(os.environ.get("LMCACHE_ASCEND_SOURCE_DIR", str(ROOT.parent / "LMCache-Ascend")))
     from sfa_retrieval_overlap_benchmark import Workload
 
@@ -303,7 +303,7 @@ def glm_group_workload(request):
     if previous_format in (b"enable", b"disable"):
         request.addfinalizer(lambda: setattr(torch.npu.config, "allow_internal_format", previous_format == b"enable"))
     torch.npu.config.allow_internal_format = True
-    w = Workload(root, requests=16, query_rows=2, history=8192, main_gate=True, multi_layer=True)
+    w = Workload(root, requests=16, query_rows=2, history=8192, main_gate=True, pieces=pieces, multi_layer=True)
     try:
         w.use_glm_projections(config, tp=4)
         yield w
@@ -372,7 +372,7 @@ def test_sfa_copy_core_limit(request, monkeypatch):
     limits = (12, 24, 0) if cores.value > 24 else (12, 0)
     variable = "VLLM_ASCEND_SFA_COPY_MAX_AIV_CORES"
     monkeypatch.delenv(variable, raising=False)
-    with glm_group_workload(request) as w:
+    with glm_group_workload(request, pieces=16) as w:
         graphs = {"copy_only": {}, "group_1plus3": {}}
         w.set_payload(1)
         for cap in limits:
@@ -423,7 +423,7 @@ def test_grouped_layer_copy_times_410(request, tmp_path):
     limits = (12, 24, 0)
     orders = list(permutations(limits))
     trace = tmp_path / "grouped-410.json"
-    with glm_group_workload(request) as w:
+    with glm_group_workload(request, pieces=16) as w:
         graphs = {}
         w.set_payload(misses, 43)
         for limit in limits:
@@ -486,7 +486,7 @@ def test_shared_slice_plan_real_io_and_latency(request, tmp_path):
     groups_per_round, reference_ms = 19, 4.207
     trace = tmp_path / "shared-slice-plan.json"
     schedule = []
-    with glm_group_workload(request) as w:
+    with glm_group_workload(request, pieces=16) as w:
         _tag_registered_rows(w)
         w.set_copy_core_limit(20)
         dense = torch.empty_like(w.counts, memory_format=torch.contiguous_format)

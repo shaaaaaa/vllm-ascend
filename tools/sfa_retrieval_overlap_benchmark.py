@@ -86,7 +86,7 @@ class Workload:
                 transfer.bind_batch(self.sources, layer)
                 self.transfers.append(transfer)
             gate = CopyGate(self.device) if main_gate else None
-            copy_pieces = (16 if main_gate else 1) if pieces is None else pieces
+            copy_pieces = envs.default_sfa_prefetch_pieces(main_gate) if pieces is None else pieces
             self.edges = [RetrievalEdge(self.stream, self.transfers[i], self.caches[i], pieces=copy_pieces, gate=gate)
                           for i in range(1, layers)]
             self.group = None
@@ -342,7 +342,7 @@ def main():
     parser.add_argument("--multi-layer", action="store_true", help="Also measure queuing all three consumers together")
     parser.add_argument("--model-config", type=Path, help="Use GLM dimensions and W8A8 dynamic QKV from config.json")
     parser.add_argument("--tp-size", type=int, default=4, help="TP degree for the per-rank V-up projection")
-    parser.add_argument("--pieces", type=int, help="Total pieces per prefetch (gated default 16, ordinary default 1)")
+    parser.add_argument("--pieces", type=int, help="Total pieces per prefetch (gated default 8, ordinary default 1)")
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--repeats", type=int, default=6)
     parser.add_argument("--profile-dir", type=Path)

@@ -67,7 +67,7 @@ a single-consumer Notify.
 In the default one-layer schedule, the graph forks after producer SFA. The transfer submits its entire
 ordered list of K/PE kernels in one native call at capture. Each replay
 balances the current batch's live misses across that list. With the main
-gate enabled, the default is 16 pieces per transfer, configurable with
+gate enabled, the default is 8 pieces per transfer, configurable with
 `VLLM_ASCEND_SFA_PREFETCH_PIECES`. An explicit value of 1 selects one
 indivisible kernel. The default for ordinary overlap is one.
 
