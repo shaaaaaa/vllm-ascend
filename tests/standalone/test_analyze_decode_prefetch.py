@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: Apache-2.0
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+TOOLS = Path(__file__).resolve().parents[2] / "tools"
+sys.path.insert(0, str(TOOLS))
+import analyze_decode_prefetch as a  # noqa: E402
+
+
+def task(lo, hi, stream=0, name="allreduce", op="hccl"):
+    return a.Task(lo * 1000, hi * 1000, stream, 47, 0, op, name, "")
+
+
+def sample(front, copy, gate):
+    key = (0, "allreduce", 1)
+    s = a.Sample(
+        0,
+        200_000,
+        {},
+        {key: front},
+        {1: [copy]},
+        {copy: (1, 0, 1)},
+        {1: 150_000},
+        [gate] if gate else [],
+        None,
+        (),
+        [(0, [1])],
+    )
+    return s
+
+
+def test_shared_grant_net_and_tail():
+    # Baseline reference: 27 us of front, 40 us isolated copy. Joint grant finishes at 40 us.
+    c = task(0, 40, 1, "copy", "copy_piece")
+    on = sample(task(0, 27), c, (0, 0, 27000, 27000, 40000))
+    off = sample(task(50, 77), c, None)
+    out = a.window_report([on], [off])
+    row = out["windows"]["allreduce"]
+    assert row["net_saved_us"]["mean"] == 27
+    assert row["exposed_vs_front_us"]["mean"] == 13
+    assert out["percent"]["matched_grants_net_pct"] == 67.5
+    # Two neighbours share the same grant; their work and tail are accounted for once.
+    off.slots[(0, "second", 1)] = task(77, 80)
+    on.slots[(0, "second", 1)] = task(27, 30)
+    out = a.window_report([on], [off])
+    assert out["counts"]["referenced_windows"] == 1
+    assert out["windows"]["allreduce+second"]["net_saved_us"]["mean"] == 30
+    # An operator stretched through a copy can still hide part of that copy.
+    on.slots = {(0, "allreduce", 1): task(0, 67)}
+    off.slots.pop((0, "second", 1))
+    on.gates = [(0, 0, 67000, 67000, 67000)]
+    assert a.window_report([on], [off])["windows"]["allreduce"]["net_saved_us"]["mean"] == 0
+
+
+def test_fifo_deadlines_and_missing_reference():
+    c = task(0, 40, 1, "copy", "copy_piece")
+    s = sample(task(0, 27), c, (0, 0, 27000, 27000, 40000))
+    s.deadline_groups = [(0, [1, 2, 3])]
+    s.waits = {1: 10, 2: 20, 3: 30}
+    assert a.replay_budget(s, {1: 10, 2: 10, 3: 10}, [(11, 15, 40)]) == 20
+    assert a.replay_budget(s, {1: 10, 2: 10, 3: 10}, [(0, 5, 40)]) == 30
+    assert a.replay_budget(s, {1: 10, 2: None, 3: 10}, []) is None
+    s.waits = {1: 150_000}
+    s.deadline_groups = [(0, [1])]
+    assert a.window_report([s], [])["percent"]["matched_grants_net_pct"] is None
+
+
+def write_trace(path, side, offset=0):
+    events = [{"ph": "M", "pid": 9, "name": "process_name", "args": {"name": "Ascend Hardware"}}]
+
+    def add(name, start, dur, tid, sid, kind="AI_CORE"):
+        events.append(
+            {
+                "ph": "X",
+                "name": name,
+                "pid": 9,
+                "tid": sid,
+                "ts": offset + start,
+                "dur": dur,
+                "args": {"Task Type": kind, "Physic Stream Id": sid, "Model Id": 47, "Task Id": tid},
+            }
+        )
+
+    for i in range(2):
+        offset += 1000
+        add("RmsNorm", 0, 3, 1, 5)
+        add("KvRmsNormRopeCache", 4, 3, 2, 5)
+        if side:
+            add("CAPTURE_RECORD", 8, 1, 3, 5, "CAPTURE_RECORD")
+        add("sfa_copy", 12, 4, 4, 5)
+        add("SparseFlashAttentionDcp", 20, 8, 5, 5)
+        if side:
+            add("MEM_WRITE_VALUE", 30, 0, 7, 5, "MEM_WRITE_VALUE")
+            add("NOTIFY_RECORD", 30, 0, 8, 5, "NOTIFY_RECORD")
+            add("DynamicQuant", 31, 12, 9, 5)
+            add("SfaCopyPiece", 31, 22, 21, 7)
+            add("NOTIFY_RECORD", 53, 0, 22, 7, "NOTIFY_RECORD")
+            add("CAPTURE_RECORD", 53, 0, 23, 7, "CAPTURE_RECORD")
+            add("MEM_WRITE_VALUE", 43, 0, 10, 5, "MEM_WRITE_VALUE")
+            add("NOTIFY_WAIT", 43, 10, 11, 5, "NOTIFY_WAIT")
+        else:
+            add("DynamicQuant", 31, 12, 9, 5)
+        add("AddRmsNormBias", 54, 6, 12, 5)
+        if side:
+            add("MEM_WRITE_VALUE", 60, 0, 13, 5, "MEM_WRITE_VALUE")
+            add("NOTIFY_RECORD", 60, 0, 14, 5, "NOTIFY_RECORD")
+            add("CAPTURE_WAIT", 61, 1, 15, 5, "CAPTURE_WAIT")
+            add("MEM_WRITE_VALUE", 62, 0, 16, 5, "MEM_WRITE_VALUE")
+            add("NOTIFY_WAIT", 62, 0, 17, 5, "NOTIFY_WAIT")
+        else:
+            add("sfa_copy", 61, 22, 14, 5)
+        add("KvRmsNormRopeCache", 85, 3, 18, 5)
+        add("SparseFlashAttentionDcp", 90, 8, 19, 5)
+        add("AddRmsNormBias", 110 if side else 120, 2, 20, 5)
+    path.write_text(json.dumps({"traceEvents": events}))
+
+
+def test_cli_with_client_capture_and_baseline(tmp_path):
+    paths = []
+    for mode in ("on", "off"):
+        client = tmp_path / ("decode-profile-" + mode)
+        client.mkdir()
+        worker = tmp_path / ("dp0_pp0_tp0_dcp0_ep0_rank0_111_" + mode + "_ascend_pt")
+        worker.mkdir()
+        p = worker / "trace_view.json"
+        write_trace(p, mode == "on")
+        (client / "result.json").write_text(
+            json.dumps(
+                {
+                    "traces": [str(p)],
+                    "concurrency": 1,
+                    "measurements": [{"request_seconds": 2.0, "completion_tokens": 128}],
+                }
+            )
+        )
+        paths.append(client)
+    report = tmp_path / "report.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "analyze_decode_prefetch.py"),
+            str(paths[0]),
+            "--baseline",
+            str(paths[1]),
+            "--layers",
+            "2",
+            "--output",
+            str(report),
+        ],
+        check=True,
+    )
+    data = json.loads(report.read_text())
+    key = "47/stream5"
+    graph = data["enabled"]["graphs"][key]
+    assert graph["replays"] == 2
+    assert graph["verified_indexer_group_sizes"] == {"1": 2}
+    assert graph["ms_per_replay"]["close_wait_ms"]["mean"] == 0.010
+    assert graph["ms_per_replay"]["side_x_main_compute_ms"]["mean"] == 0.012
+    assert graph["layers"]["1"]["kv_pending_us"]["mean"] == 0
+    assert data["enabled"]["serving"]["request_tpot_ms"] is None
+    assert data["enabled"]["serving"]["request_e2e_ms"]["mean"] == 2000
+    delta = data["analysis"][key]["comparison"]
+    assert delta["device_saved_ms_per_replay"] == pytest.approx(0.010)
+    assert delta["reconciliation_error_ms"] == pytest.approx(0)
+    assert data["analysis"][key]["window_analysis"]["percent"]["isolated_reference_FIFO_pct"] == pytest.approx(54.545)
+
+
+def test_rank_resolution_and_benchmark(tmp_path):
+    for rank in (0, 10):
+        p = tmp_path / f"x{rank}_ascend_pt"
+        p.mkdir()
+        (p / f"profiler_info_{rank}.json").touch()
+        (p / "trace_view.json").touch()
+    assert a.resolve(tmp_path, 0)[0].parent.name == "x0_ascend_pt"
+    bench = tmp_path / "bench.json"
+    bench.write_text('{"mean_tpot_ms": 12.25}')
+    assert a.serving({}, bench)["request_tpot_ms"]["mean"] == 12.25
+    with pytest.raises(ValueError, match="rank 3"):
+        a.resolve(tmp_path, 3)

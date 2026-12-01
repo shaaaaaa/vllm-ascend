@@ -127,10 +127,10 @@ def device_id(value):
         return -1
 
 
-def device_events(path, wanted, hardware, lanes=None):
+def device_events(path, wanted, hardware, lanes=None, *, source=None):
     """Yield X or matched B/E hardware intervals. Ignore host launches and derived tracks."""
     stacks = defaultdict(list)
-    for e in events(path):
+    for e in events(path) if source is None else source:
         phase = e.get("ph")
         if phase not in ("X", "B", "E", "M"):
             continue
