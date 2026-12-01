@@ -11,7 +11,6 @@ Selects rank 0 by default. No NPU, torch or MindStudio installation is needed.
 import argparse
 import bisect
 import json
-import re
 import statistics
 import sys
 from collections import Counter, defaultdict
@@ -38,9 +37,9 @@ def dist(values):
 
 def rank_of(path):
     for parent in (path, *path.parents):
-        match = re.search(r"(?:^|_)rank(\d+)(?:_|$)", parent.name)
-        if match:
-            return int(match[1])
+        for part in parent.name.split("_"):
+            if part.startswith("rank") and part[4:].isdecimal():
+                return int(part[4:])
         if parent.name.endswith("_ascend_pt"):
             info = list(parent.glob("profiler_info_*.json"))
             if len(info) == 1 and info[0].stem.split("_")[-1].isdigit():
