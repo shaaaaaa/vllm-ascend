@@ -181,3 +181,77 @@ def test_rank_resolution_and_benchmark(tmp_path):
     assert a.serving({}, bench)["request_tpot_ms"]["mean"] == 12.25
     with pytest.raises(ValueError, match="rank 3"):
         a.resolve(tmp_path, 3)
+
+
+@pytest.mark.parametrize("gated", [True, False])
+def test_query_first_pairs_the_post_query_wait(tmp_path, gated):
+    path = tmp_path / "trace_view.json"
+    write_trace(path, True)
+    rows = json.loads(path.read_text())["traceEvents"]
+    result = []
+    for r in rows:
+        if r["ph"] != "X":
+            result.append(r)
+            continue
+        sid, tid = r["tid"], r["args"]["Task Id"]
+        base = r["ts"] // 1000 * 1000
+        if not gated and (r["name"] in {"MEM_WRITE_VALUE", "NOTIFY_WAIT", "NOTIFY_RECORD"}):
+            continue
+        if sid == 7 and tid == 23:
+            r["args"]["Task Id"] = 25  # Export contains extra side instructions before done.
+        if sid == 5 and tid >= 13:
+            r["args"]["Task Id"] += 10
+            if tid <= 17:
+                r["ts"] += 20
+        if sid == 5 and tid == 12:
+            for name, task_id, ts, dur, kind in (
+                ("CAPTURE_WAIT", 13, 60, 1, "CAPTURE_WAIT"),  # unrelated, after the input norm
+                ("QuantBatchMatmul", 15, 62, 3, "AI_CORE"),
+                ("InterleaveRope_bf16", 18, 68, 3, "AI_VECTOR_CORE"),
+                ("pack_sfa_dcp_queries", 19, 72, 1, "AI_VECTOR_CORE"),
+                ("CAPTURE_RECORD", 20, 74, 1, "CAPTURE_RECORD"),  # start Q exchange
+                ("CAPTURE_WAIT", 28 + 1, 89, 1, "CAPTURE_WAIT"),  # Q HCCL join after KV write
+            ):
+                result.append(
+                    {
+                        **r,
+                        "name": name,
+                        "ts": base + ts,
+                        "dur": dur,
+                        "args": {**r["args"], "Task Type": kind, "Task Id": task_id},
+                    }
+                )
+            # Move SFA and tail past the HCCL join's task id.
+        if sid == 5 and tid >= 19:
+            r["args"]["Task Id"] += 1
+        result.append(r)
+    path.write_text(json.dumps(result))
+    graphs, _, _ = a.samples_from(path, 2)
+    for sample in graphs[47, 5]:
+        assert sample.issue is None
+        assert sample.waits[1] - sample.start == 81_000
+        assert sample.layers[1]["kv_pending_us"] == 0
+        assert sample.layers[1]["ready_early_us"] == 28
+
+
+def test_measured_collective_split_at_fifo_deadline():
+    c = task(0, 40, 1, "copy", "copy_piece")
+    s = sample(task(0, 27), c, None)
+    s.deadline_groups = [(0, [1, 2])]
+    s.waits = {1: 10, 2: 30}
+    grant = a.trace.Intervals([(5, 25)])
+    assert a.replay_budget(s, {1: 10, 2: 10}, (), observed=grant) == 15
+
+
+def test_worker_directory_matches_only_its_client_run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    worker = tmp_path / "rank0_14926_20261201105006003_ascend_pt"
+    worker.mkdir()
+    path = worker / "trace_view.json"
+    path.touch()
+    for tag, raw in (("on", worker), ("off", tmp_path / "rank0_other_ascend_pt")):
+        root = tmp_path / f"decode-profile-{tag}"
+        root.mkdir()
+        (root / "result.json").write_text(json.dumps({"run_id": tag, "raw_profiles": [str(raw)]}))
+    assert a.resolve(worker, 0)[1]["run_id"] == "on"
+    assert a.resolve(path, 0)[1]["run_id"] == "on"

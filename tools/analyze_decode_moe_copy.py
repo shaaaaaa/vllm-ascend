@@ -445,6 +445,8 @@ def joins(rep):
         return list(enumerate(ordered, 1)), None
     result = []
     low = 0
+    wait_tasks = sorted(t for (s, t, code) in controls if s == main and code == "wait")
+    gated = any(s != main and code == "give" for s, _, code in controls)
     for layer, sfa in enumerate(rep.sfas):
         before = []
         while low < len(rep.main) and rep.main[low].start < sfa.start:
@@ -461,6 +463,47 @@ def joins(rep):
             return None, "input_norm_anchor_missing"
         if any(r.op in COPY and r.start >= norm.end for r in before):
             continue  # This layer loads its KV directly on the main stream.
+        # DCP query-first issues the query gather after Q RoPE, then joins
+        # retrieval before exec_kv. The gather's own wait is after exec_kv.
+        # Use this order only when both DCP and the reordered Q are visible.
+        kv_op = before[kv[0]]
+        if "dcp" in getattr(sfa, "name", "").lower():
+            rope = next(
+                (
+                    r
+                    for r in reversed(before[: kv[0]])
+                    if r.task > norm.task and "interleaverope" in getattr(r, "name", "").lower().replace("_", "")
+                ),
+                None,
+            )
+            if rope is not None:
+                ids = wait_tasks[
+                    bisect.bisect_right(wait_tasks, rope.task) : bisect.bisect_left(wait_tasks, kv_op.task)
+                ]
+                candidates = [
+                    tid
+                    for tid in ids
+                    if controls[main, tid, "wait"][0] >= rope.end - SKEW_NS
+                    and controls[main, tid, "wait"][1] <= kv_op.start + SKEW_NS
+                ]
+                if gated:
+                    # RetrievalEdge.join() opens a dedicated drain and closes
+                    # it immediately after the done wait on the query-first path.
+                    candidates = [
+                        tid
+                        for tid in candidates
+                        if (main, tid - 2, "write") in controls
+                        and (main, tid - 1, "give") in controls
+                        and (main, tid + 1, "write") in controls
+                        and (main, tid + 2, "take") in controls
+                    ]
+                if len(candidates) != 1:
+                    return None, (
+                        f"dcp_query_first_join_L{layer}: main_wait_tasks={ids[:8]}, "
+                        f"matching_drains={len(candidates)}, gated={gated}"
+                    )
+                result.append((layer, controls[main, candidates[0], "wait"]))
+                continue
         t = norm.task
         # A small input AddRmsNorm has its own grant, which closes before
         # opening the independent FIFO drain for this consumer.
@@ -491,11 +534,26 @@ def pair_copies(rep):
     # A gated piece returns its Notify before the done event. Only the last
     # piece of this consumer emits a completion record on the side FIFO.
     trains, batch = [], []
-    for piece in rep.side:
+    fifo = rep.side[0].stream
+    record_tasks = sorted(t for s, t, k in rep.controls if s == fifo and k == "record")
+    for pos, piece in enumerate(rep.side):
         batch.append(piece)
         s, tid = piece.stream, piece.task
         delta = 2 if (s, tid + 1, "give") in rep.controls else 1
         record = rep.controls.get((s, tid + delta, "record"))
+        if record is None:
+            # Some exports include an intervening hardware instruction, so
+            # the layer completion record need not be copy_task + 1 or + 2.
+            left = bisect.bisect_right(record_tasks, tid + delta - 1)
+            right = (
+                bisect.bisect_left(record_tasks, rep.side[pos + 1].task)
+                if pos + 1 < len(rep.side)
+                else len(record_tasks)
+            )
+            if right == left + 1:
+                record = rep.controls[s, record_tasks[left], "record"]
+            elif right > left + 1:
+                return [], f"ambiguous_side_completion_after_task_{tid}: {record_tasks[left:right][:8]}"
         if record:
             if record[0] + SKEW_NS < piece.end:
                 return [], "done_record_precedes_copy"
@@ -506,7 +564,11 @@ def pair_copies(rep):
             trains.append((batch, record))
             batch = []
     if batch or len(trains) != len(found):
-        return [], "side_completions_and_consumer_waits_disagree"
+        return [], (
+            f"side_completions_and_consumer_waits_disagree: pieces={len(rep.side)}, "
+            f"records={len(record_tasks)}, trains={len(trains)}, consumers={len(found)}, "
+            f"trailing_pieces={len(batch)}"
+        )
     pairs = []
     for (layer, wait), (pieces, done) in zip(found, trains):
         last = pieces[-1].end

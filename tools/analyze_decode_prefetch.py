@@ -47,6 +47,26 @@ def rank_of(path):
     return None
 
 
+def client_metadata(path):
+    # Only use an explicit manifest reference to this worker or this very trace.
+    # Multiple runs can reside under the same D_dp0 directory.
+    destination = path.resolve()
+    worker = next((p for p in destination.parents if p.name.endswith("_ascend_pt")), None)
+    if worker is None:
+        return {}
+    matches = []
+    for manifest in Path.cwd().glob("decode-profile-*/result.json"):
+        try:
+            info = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if any(Path(x).resolve() == destination for x in info.get("traces", [])) or any(
+            Path(x).resolve() == worker for x in info.get("raw_profiles", [])
+        ):
+            matches.append(info)
+    return matches[0] if len(matches) == 1 else {}
+
+
 def resolve(source, rank):
     if source.name == "result.json":
         source = source.parent
@@ -54,7 +74,7 @@ def resolve(source, rank):
         known = rank_of(source)
         if known is not None and known != rank:
             raise ValueError(f"{source} belongs to rank {known}, requested rank {rank}")
-        return source, {}
+        return source, client_metadata(source)
     if not source.is_dir():
         raise ValueError(f"Missing input {source}")
     result_file = source / "result.json"
@@ -70,7 +90,7 @@ def resolve(source, rank):
         hits = list(files)
     if len(hits) != 1:
         raise ValueError(f"{source}: {len(hits)} traces for rank {rank}; pass the individual trace_view.json")
-    return hits[0], meta
+    return hits[0], meta or client_metadata(hits[0])
 
 
 class Task(NamedTuple):
@@ -225,6 +245,7 @@ class Sample:
     deadline_groups: list
     layers: dict = field(default_factory=dict)
     unattributed: tuple = ()
+    long_calls: tuple = ()
 
 
 def make_sample(rep, comm, aux=(), unattributed=()):
@@ -332,6 +353,11 @@ def make_sample(rep, comm, aux=(), unattributed=()):
         opportunity = intersection_ranges(intersection_ranges(open_gate, pending), fg)
         values["admitted_front_with_backlog_ms"] = opportunity.prefix[-1]
         values["admitted_front_with_backlog_but_copy_idle_ms"] = opportunity.prefix[-1] - opportunity.intersect(side)
+    long_calls = tuple(
+        (name, layer, t.start, t.end - t.start, side.overlap(t.start, t.end))
+        for (layer, name, _), t in slots.items()
+        if name in {"allreduce", "dispatch"} and t.end - t.start >= 1_000_000
+    )
     return Sample(
         rep.start,
         rep.end,
@@ -346,6 +372,7 @@ def make_sample(rep, comm, aux=(), unattributed=()):
         groups,
         layers,
         tuple(unattributed),
+        long_calls,
     )
 
 
@@ -411,7 +438,7 @@ class Windows:
         return hi - lo
 
 
-def replay_budget(sample, demand, slots):
+def replay_budget(sample, demand, slots, *, observed=None):
     """Fluid FIFO bound. Each layer expires at its own consumer, even if later grants are idle."""
     if not sample.waits or set(sample.waits) != {k for _, group in sample.deadline_groups for k in group}:
         return None
@@ -422,7 +449,7 @@ def replay_budget(sample, demand, slots):
         remaining = [demand[layer] for layer in group]
         for i, layer in enumerate(group):
             deadline = sample.waits[layer]
-            budget = 0
+            budget = observed.overlap(release, deadline) if observed is not None else 0
             for start, end, amount in slots:
                 if release <= start and end <= deadline:
                     if amount is None:
@@ -478,7 +505,7 @@ def window_report(samples, baseline):
         if not s.gates or s.issue:
             counts["replays_without_verified_grants_or_KV"] += 1
             continue
-        observed_slots, isolated_slots = [], []
+        isolated_slots = []
         measured_net = measured_copy = 0
         for lo, _, shut, _, end in s.gates:
             fs = index.front.during(lo, end)
@@ -499,11 +526,6 @@ def window_report(samples, baseline):
             # Partial external HCCL or a straddling piece has no whole-work comparison.
             if any(t.start < lo or t.end > end for _, t in fs + cs):
                 counts["partial_task_windows"] += 1
-                observed_slots.extend(
-                    (max(lo, a), min(shut, b), min(shut, b) - max(lo, a))
-                    for a, b in zip(fspan.starts, fspan.ends)
-                    if max(lo, a) < min(shut, b)
-                )
                 isolated_slots.extend((a, b, None) for a, b in zip(fspan.starts, fspan.ends))
                 continue
             front, active = front_ref(keys)
@@ -511,7 +533,6 @@ def window_report(samples, baseline):
                 # A grant may include the consumer wait followed by QKV. Timestamp
                 # only the foreground portion, so post-join QKV goes to later layers.
                 first, last = min(t.start for _, t in fs), max(t.end for _, t in fs)
-                observed_slots.append((first, last, fspan.prefix[-1]))
                 isolated_slots.append((first, last, active))
             copy = copy_ref(ids)
             if front is not None and copy is not None and not index.unknown.overlap(lo, end):
@@ -530,7 +551,11 @@ def window_report(samples, baseline):
             runs["matched_windows_net_ms"].append(measured_net / 1e6)
             runs["matched_windows_copy_reference_ms"].append(measured_copy / 1e6)
         demand = {k: whole(s.copy_layers[k]) for k in s.waits}
-        frozen = replay_budget(s, demand, observed_slots)
+        # A DCP collective can cross both grant and consumer boundaries.
+        # Split the measured hardware intervals exactly at each FIFO deadline.
+        admitted = trace.Intervals((give, shut) for _, give, shut, _, _ in s.gates)
+        observed = intersection_ranges(admitted, trace.span(s.slots.values()))
+        frozen = replay_budget(s, demand, (), observed=observed)
         if frozen is not None:
             runs["observed_duration_FIFO_ceiling_ms"].append(frozen / 1e6)
             runs["observed_duration_side_demand_ms"].append(sum(demand.values()) / 1e6)
@@ -658,6 +683,20 @@ def graph_report(samples, cadences):
                 layer_values[layer][k].append(v)
         for (_, name, _), task in s.slots.items():
             ops[name].append((task.end - task.start) / 1000)
+    tails = {}
+    for name in ("allreduce", "dispatch"):
+        calls = [call for s in samples for call in s.long_calls if call[0] == name]
+        if not calls:
+            continue
+        _, layer, ts, duration, concurrent = max(calls, key=lambda c: c[3])
+        tails[name] = {
+            "calls_ge_1ms": len(calls),
+            "long_call_ms_per_replay": sum(c[3] for c in calls) / len(samples) / 1e6,
+            "worst_layer": layer,
+            "worst_start_ns": ts,
+            "worst_ms": duration / 1e6,
+            "side_copy_during_worst_us": concurrent / 1000,
+        }
     return {
         "replays": len(samples),
         "ms_per_replay": {k: dist(v) for k, v in values.items()},
@@ -668,6 +707,7 @@ def graph_report(samples, cadences):
         "verified_indexer_group_sizes": dict(Counter(len(group) for s in samples for _, group in s.deadline_groups)),
         "layers": {k: {m: dist(xs) for m, xs in v.items()} for k, v in layer_values.items()},
         "operator_us": {name: dist(v) for name, v in ops.items()},
+        "long_calls": tails,
     }
 
 
@@ -826,6 +866,12 @@ def show(report):
                 op = data["operator_us"].get(name)
                 if op:
                     print(f"    {name} mean/p95/max {op['mean']:.2f}/{op['p95']:.2f}/{op['max']:.2f} us/call")
+            for name, tail in data["long_calls"].items():
+                print(
+                    f"    {name} >=1 ms: {tail['calls_ge_1ms']} calls, "
+                    f"{tail['long_call_ms_per_replay']:.3f} ms/replay; worst L{tail['worst_layer']} "
+                    f"{tail['worst_ms']:.3f} ms, local side copy during it {tail['side_copy_during_worst_us']:.2f} us"
+                )
             print(
                 f"    open + backlog + foreground={value(avg(ms, 'admitted_front_with_backlog_ms'))} ms/replay; "
                 f"of which copy idle={value(avg(ms, 'admitted_front_with_backlog_but_copy_idle_ms'))} ms/replay"
