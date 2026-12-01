@@ -35,7 +35,7 @@ def service():
         fail_start=False,
         fail_stop=False,
         output_count=None,
-        raw_dir=None,
+        raw_dirs=[],
         role="kv_consumer",
         profiler={"profiler": "torch", "torch_profiler_dir": "/profiles/D0"},
         routes=[],
@@ -112,8 +112,8 @@ def service():
             elif self.path == "/stop_profile":
                 state.events.append("stopped")
                 state.profiling = False
-                if state.raw_dir:
-                    state.raw_dir.mkdir()
+                for path in state.raw_dirs:
+                    path.mkdir()
                 self.reply({"error": "stop failed"} if state.fail_stop else None, 500 if state.fail_stop else 200)
             elif self.path == "/v1/completions":
                 state.completions.append(body)
@@ -283,12 +283,13 @@ def test_preflight_fails_before_start(client_tool, service, tmp_path, setting):
     assert "/start_profile" not in service.calls
 
 
-def test_exports_only_new_profiles_after_stop(client_tool, service, tmp_path, monkeypatch):
+@pytest.mark.parametrize("rank", [None, 0])
+def test_exports_only_new_profiles_after_stop(client_tool, service, tmp_path, monkeypatch, rank):
     profiles = tmp_path / "profiles"
     profiles.mkdir()
-    old = profiles / "old_ascend_pt"
+    old = profiles / "dp0_tp0_rank0_old_ascend_pt"
     old.mkdir()
-    service.raw_dir = profiles / "new_ascend_pt"
+    service.raw_dirs = [profiles / f"dp0_pp0_tp{i}_dcp{i}_ep{i}_rank{i}_1234_20261201_ascend_pt" for i in range(4)]
     exports = []
 
     def export(runs, root, prefix):
@@ -296,14 +297,33 @@ def test_exports_only_new_profiles_after_stop(client_tool, service, tmp_path, mo
         assert not service.profiling
         assert prefix == "[DECODE_PROFILE]"
         exports.extend(runs)
-        return [str(service.raw_dir / "ASCEND_PROFILER_OUTPUT/trace_view.json")]
+        return [str(run / "ASCEND_PROFILER_OUTPUT/trace_view.json") for run in runs]
 
     monkeypatch.setattr(client_tool, "analyse_runs", export)
-    invoke(client_tool, service, tmp_path / "capture", "--profile-dir", str(profiles))
-    assert exports == [service.raw_dir.resolve()]
+    options = [] if rank is None else ["--analyse-rank", str(rank)]
+    invoke(client_tool, service, tmp_path / "capture", "--profile-dir", str(profiles), *options)
+    expected = service.raw_dirs if rank is None else [service.raw_dirs[rank]]
+    assert set(exports) == {p.resolve() for p in expected}
     result = json.loads((tmp_path / "capture/result.json").read_text())
     assert result["status"] == "exported"
-    assert result["raw_profiles"] == [str(service.raw_dir.resolve())]
+    assert result["analyse_rank"] == rank
+    assert result["raw_profiles"] == sorted(str(p.resolve()) for p in service.raw_dirs)
+    assert json.loads((tmp_path / "capture/raw_profiles.json").read_text()) == result["raw_profiles"]
+
+
+def test_analyse_only_selects_exact_rank_or_worker_metadata(client_tool, tmp_path, monkeypatch):
+    first = tmp_path / "dp0_tp1_rank1_111_ascend_pt"
+    other = tmp_path / "dp0_tp10_rank10_112_ascend_pt"
+    generic = tmp_path / "hostname_113_ascend_pt"
+    for worker in (first, other, generic):
+        worker.mkdir()
+    (generic / "profiler_info_1.json").write_text("{}")
+    exports = []
+    monkeypatch.setattr(client_tool, "analyse_runs", lambda runs, *a, **kw: exports.extend(runs))
+    client_tool.main(["--analyse-only", str(tmp_path), "--analyse-rank", "1"])
+    assert set(exports) == {first.resolve(), generic.resolve()}
+    with pytest.raises(ValueError, match="No capture for rank 0"):
+        client_tool.main(["--analyse-only", str(other), "--analyse-rank", "0"])
 
 
 def test_proxy_receives_four_start_targets_and_client_stops_after_decode(client_tool, monkeypatch):

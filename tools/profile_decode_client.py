@@ -12,6 +12,7 @@ exactly 50,000 input tokens and generates 128 output tokens.
 Run inside the D container and pass --profile-dir to export newly created
 captures into MindStudio trace_view.json files. Without a locally accessible
 profile directory, captures remain in each server's configured profiler path.
+Pass --analyse-rank 0 to export only the rank0 worker after capture.
 The D servers need --profiler-config with profiler="torch" enabled.
 The updated P/D proxy returns actual per-request routes for this client. Each
 selected decoder's address and configured server-side profile directory are
@@ -37,6 +38,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 import uuid
@@ -321,6 +323,23 @@ def profile_request(decoders, client, model, prompts, output_tokens, root, repor
                 raise RuntimeError("Profiler stop failed; see result.json for the affected instances")
 
 
+def runs_for_export(runs, rank):
+    if rank is None or not runs:
+        return runs
+    selected = set()
+    for run in runs:
+        match = re.search(r"(?:^|_)rank(\d+)(?:_|$)", run.name)
+        if match:
+            if int(match[1]) == rank:
+                selected.add(run)
+        elif (run / f"profiler_info_{rank}.json").is_file():
+            # Generic torch_npu worker names can omit the distributed rank.
+            selected.add(run)
+    if not selected:
+        raise ValueError(f"No capture for rank {rank} among {len(runs)} worker directories")
+    return selected
+
+
 def capture(args):
     if min(args.prefix_tokens, args.output_tokens, args.concurrency, args.timeout, args.batch_timeout) <= 0:
         raise ValueError("Token counts, concurrency and timeouts must be positive")
@@ -350,6 +369,7 @@ def capture(args):
         "prefix_tokens": args.prefix_tokens,
         "output_tokens": args.output_tokens,
         "profile_dir": str(args.profile_dir) if args.profile_dir else None,
+        "analyse_rank": args.analyse_rank,
         "capture_scope": "After every P request is ready, D-side KV loading and all generation steps",
         "prefill_batch_barrier": True,
         "profile_start_trigger": "proxy_after_prefill",
@@ -415,7 +435,7 @@ def capture(args):
             report["raw_profiles"] = sorted(map(str, runs))
             write_json(root / "raw_profiles.json", report["raw_profiles"])
             write_json(root / "result.json", report)
-            report["traces"] = analyse_runs(runs, root, prefix=PREFIX)
+            report["traces"] = analyse_runs(runs_for_export(runs, args.analyse_rank), root, prefix=PREFIX)
             report["status"] = "exported"
         else:
             print(f"{PREFIX} raw captures saved under each D server's torch_profiler_dir", flush=True)
@@ -450,16 +470,22 @@ def parser():
     cli.add_argument("--output", type=Path, help="New client result directory")
     cli.add_argument("--profile-dir", type=Path, help="Locally visible D profiler root; exports only new captures")
     cli.add_argument("--analyse-only", type=Path, help="Export existing captures inside the Ascend environment")
+    cli.add_argument("--analyse-rank", type=int, help="Export just this worker rank (default: all captured ranks)")
     return cli
 
 
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
+    if args.analyse_rank is not None:
+        if args.analyse_rank < 0:
+            cli.error("--analyse-rank must be nonnegative")
+        if not (args.profile_dir or args.analyse_only):
+            cli.error("--analyse-rank requires --profile-dir or --analyse-only")
     if args.analyse_only:
         directory = args.analyse_only.resolve(strict=True)
         runs = {directory} if directory.name.endswith("_ascend_pt") else profile_runs(directory)
-        analyse_runs(runs, directory, prefix=PREFIX)
+        analyse_runs(runs_for_export(runs, args.analyse_rank), directory, prefix=PREFIX)
         return
     if not args.d_url and not args.target_d_url:
         cli.error("--d-url or --target-d-url is required for capture")
