@@ -246,6 +246,8 @@ class Sample:
     layers: dict = field(default_factory=dict)
     unattributed: tuple = ()
     long_calls: tuple = ()
+    side_tasks: tuple = ()
+    inline_tasks: tuple = ()
 
 
 def make_sample(rep, comm, aux=(), unattributed=()):
@@ -373,6 +375,8 @@ def make_sample(rep, comm, aux=(), unattributed=()):
         layers,
         tuple(unattributed),
         long_calls,
+        tuple(rep.side),
+        tuple(t for t in rep.main if t.op in trace.COPY),
     )
 
 
@@ -588,7 +592,7 @@ def window_report(samples, baseline):
     }
 
 
-def samples_from(path, layers):
+def samples_from(path, layers, *, read_controls=True):
     print(f"[PREFETCH] {path}: reading hardware kernels and HCCL", file=sys.stderr, flush=True)
     devices = read_device(path)
     found = {pid: trace.discover(streams, layers) for pid, (streams, _) in devices.items()}
@@ -597,12 +601,13 @@ def samples_from(path, layers):
         raise ValueError(f"Expected one device with a target SFA graph, found {candidates}")
     pid = candidates[0]
     reps = found[pid]
-    print(
-        f"[PREFETCH] reading device gate and consumer events ({len(reps)} candidate replays)",
-        file=sys.stderr,
-        flush=True,
-    )
-    trace.load_controls(path, {pid: reps})
+    if read_controls:
+        print(
+            f"[PREFETCH] reading device gate and consumer events ({len(reps)} candidate replays)",
+            file=sys.stderr,
+            flush=True,
+        )
+        trace.load_controls(path, {pid: reps})
     comm = devices[pid][1]
     comm_index = Index((0, t) for t in comm)
     streams = devices[pid][0]
