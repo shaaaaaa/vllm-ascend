@@ -529,19 +529,17 @@ def gate_pairs(main, labels):
     # and their last close precedes the final consumer's ungated router.
     first = next(t.stop for t in main if is_copy(t))
     last = max(t.stop for t in main if t.kind not in CONTROL)
-    # Strict serving emits a layer limit, its KV event wait, then zero.
-    # Represent the absent Notify with a zero-duration endpoint, so the
-    # write costs remain in the control ledger and close_wait stays zero.
-    scoped = [
-        (op, cl) for op, wait, cl in zip(main, main[1:], main[2:])
-        if first <= op.start < last and op.kind == cl.kind == "MEM_WRITE_VALUE" and wait.kind in WAITS
-        and op.task + 1 == wait.task == cl.task - 1
-    ]
-    if scoped and all(name == "drain" for _, name in labels):
-        if len(scoped) != len(labels):
-            raise ValueError(f"{len(scoped)} layer-scoped drain triples for {len(labels)} capture labels")
-        return [(layer, name, op, op, cl, cl._replace(start=cl.stop))
-                for (layer, name), (op, cl) in zip(labels, scoped, strict=True)]
+    candidates = [i for i, t in enumerate(main) if first <= t.start < last and t.kind == "MEM_WRITE_VALUE"]
+    if candidates and not any(main[i + 1].kind in ("NOTIFY_RECORD", "NOTIFY_WAIT") for i in candidates):
+        if len(candidates) != 2 * len(labels):
+            raise ValueError(f"{len(candidates)} device writes for {len(labels)} value-gate labels")
+        result = []
+        for (layer, name), a, b in zip(labels, candidates[::2], candidates[1::2], strict=True):
+            op, cl = main[a], main[b]
+            if name == "drain" and (b != a + 2 or main[a + 1].kind not in WAITS or cl.task != op.task + 2):
+                raise ValueError(f"missing layer-scoped KV wait for {LAYERS[layer]}")
+            result.append((layer, name, op, op, cl, cl._replace(start=cl.stop)))
+        return result
     writes = [
         i
         for i, (t, n) in enumerate(zip(main, main[1:]))

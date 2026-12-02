@@ -47,7 +47,7 @@ def muls_add_triton(x: torch.Tensor, y: torch.Tensor, scale: float) -> torch.Ten
     num_programs = min(num_blocks, num_cores)
 
     # Launch the Triton kernel
-    gate = current_gate()
+    gate = current_gate("muls_add")
     with gate.window("muls_add") if gate is not None and num_programs <= gate.free_aiv else nullcontext():
         muls_add_kernel[(num_programs,)](
             x, y, output, scale, n_elements, num_blocks, BLOCK_SIZE=BLOCK_SIZE,

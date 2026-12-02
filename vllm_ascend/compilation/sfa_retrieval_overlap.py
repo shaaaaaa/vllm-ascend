@@ -41,7 +41,7 @@ def _cann_version():
 class CopyGate:
     """One graph-owned word. Zero closes the FIFO; N admits consumers 1 through N."""
 
-    def __init__(self, device, *, compute_windows=()) -> None:
+    def __init__(self, device, *, compute_windows=None) -> None:
         try:
             from lmcache_ascend.c_ops import SparsePrefetchGate
         except ImportError as error:
@@ -51,10 +51,11 @@ class CopyGate:
         self.word = torch.zeros(1, dtype=torch.int64, device=device)
         self.native = SparsePrefetchGate(self.word, 1)
         self.admissions = [self.native]
-        # The profiled GLM compute/collective slots share AIV or HBM with
-        # copy. Serving opens only the required consumer drains. Probes may
-        # explicitly supply synthetic compute slots to exercise early grants.
-        self.compute_windows = frozenset(compute_windows)
+        # These waits have already been recorded on the main stream. Their
+        # capture points are after the routed experts and their TP gather.
+        self.compute_windows = frozenset(
+            ("shared_input_waits", "shared_activation_wait") if compute_windows is None else compute_windows
+        )
         self.group_limit = 1
         self.pending = 0  # Capture-time number of consumers still using this grant.
         self.main_stream = None

@@ -89,6 +89,17 @@ def test_layer_limit_pairs_preserve_write_cost_and_have_zero_notify_wait(report)
     assert report.duration(acquire) == 0
 
 
+def test_value_gate_pairs_include_proactive_event_waits_and_consumer(report):
+    kinds = ["sfa_copy", "MEM_WRITE_VALUE", "CAPTURE_WAIT", "CAPTURE_WAIT", "MEM_WRITE_VALUE",
+             "DynamicQuant", "MEM_WRITE_VALUE", "CAPTURE_WAIT", "MEM_WRITE_VALUE", "MatMul"]
+    rows = [task(report, i, i + 1, 1, i, name,
+                 "KERNEL_AICORE" if name in ("sfa_copy", "DynamicQuant", "MatMul") else name)
+            for i, name in enumerate(kinds)]
+    gates = report.gate_pairs(rows, [(0, "shared_input_waits"), (1, "drain")])
+    assert [(name, op.task, close.task, report.duration(tail)) for _, name, op, _, close, tail in gates] == [
+        ("shared_input_waits", 1, 4, 0), ("drain", 6, 8, 0)]
+
+
 def test_trace_labels_late_metadata_and_unlabelled_prime_fallback(report, tmp_path):
     trace = []
     for i in range(4):

@@ -123,7 +123,7 @@ def test_routed_finalize_gathers_only_when_input_was_split(shared_dp, replace):
         for destination, source in zip(outputs, full.chunk(4)):
             destination.copy_(source)
 
-    namespace = dict(torch=torch, dist=NS(all_gather=gather), current_gate=lambda: None)
+    namespace = dict(torch=torch, dist=NS(all_gather=gather), current_gate=lambda *names: None)
     definitions(PREPARE, ["finalize"], namespace, class_name="PrepareAndFinalizeWithAll2All")
     owner = NS(
         replace_allreduce=replace,
@@ -172,6 +172,7 @@ def test_shared_stream_waits_precede_gather_and_join_precedes_finalize(overlap):
     namespace = dict(
         torch=NS(npu=NS(current_stream=lambda: stream)),
         _EXTRA_CTX=NS(flash_comm_v1_enabled=True, moe_comm_type=COMM.ALLTOALL),
+        nullcontext=nullcontext,
         MoECommType=COMM, shared_expert_dp_enabled=lambda: False,
         shared_experts_calculation_stream=lambda: stream,
         npu_stream_switch=lambda *args, **kwargs: nullcontext(),

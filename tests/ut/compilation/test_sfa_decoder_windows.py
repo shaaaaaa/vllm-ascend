@@ -194,7 +194,8 @@ def test_shared_experts_apply_one_tp_reduction_after_the_optional_gate(decoder, 
     down.reduce_results, down.bias, down.sfa_copy_projection = False, None, "shared_down"
     hidden = torch.ones((28, 128), dtype=torch.bfloat16)
     experts = NS(down_proj=down, act_fn=lambda x: x, expert_gate=(lambda x: (x * 0, None)) if expert_gate else None)
-    ctx = NS(_shared_experts=experts, multistream_overlap_shared_expert=False, _shared_experts_part1=lambda x: x)
+    ctx = NS(_shared_experts=experts, multistream_overlap_shared_expert=False,
+             multistream_overlap_gate=False, _shared_experts_part1=lambda x: x)
 
     def projection(layer, x, *, reduce):
         assert reduce and layer is down
@@ -212,6 +213,7 @@ def test_shared_experts_apply_one_tp_reduction_after_the_optional_gate(decoder, 
         tagged_projection=w.tagged_projection,
         tp_fits=w.tp_fits,
         current_gate=w.current_gate,
+        nullcontext=nullcontext,
         w8a8_projection=projection,
         tensor_model_parallel_all_reduce=w.tensor_model_parallel_all_reduce,
     )
@@ -233,6 +235,48 @@ def test_shared_experts_apply_one_tp_reduction_after_the_optional_gate(decoder, 
     torch.testing.assert_close(out, hidden * (8 if combined else 4))
     assert ("combined", False) in calls if combined else ("reduce", False) in calls
     assert sum(op[0] in {"combined", "reduce"} for op in calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("pending", "flash", "aux", "both_events", "expected"),
+    [(3, False, False, True, (True, True, True)),
+     (2, False, False, True, (True, True, True)),
+     (1, False, False, True, (True, True, True)),
+     (0, False, False, True, (False, False, False)),
+     (3, True, False, True, (False, False, False)),
+     (3, False, True, True, (False, False, False)),
+     (3, False, False, False, (False, False, True))],
+)
+def test_shared_expert_wait_windows_stop_before_quant_and_activation(
+    decoder, monkeypatch, capture_runtime, pending, flash, aux, both_events, expected,  # noqa: F811
+):
+    w, gate, calls, _ = decoder
+    gate.compute_windows = capture_runtime[0].CopyGate("cpu").compute_windows
+    gate.group_limit, gate.pending = 3, pending
+    states = {}
+    monkeypatch.setattr(gate.main_stream, "wait_event", lambda event: states.update({event: gate.open}))
+
+    def foreground(x, name):
+        assert not gate.open, name
+        return x + 1
+
+    ctx = NS(_shared_experts=NS(down_proj=object()), multistream_overlap_shared_expert=False,
+             multistream_overlap_gate=aux, _prepare_shared_expert_input=lambda x: x,
+             _shared_experts_part1=lambda x: foreground(x, "up"),
+             _shared_experts_part2=lambda x, y, tp_reduce: foreground(y, "activation/down"),
+             _finalize_shared_expert_output=lambda x: foreground(x, "reduce"))
+    scope = dict(torch=torch, nullcontext=nullcontext, current_gate=w.current_gate,
+                 _EXTRA_CTX=NS(moe_comm_type="mc2", flash_comm_v1_enabled=flash),
+                 MoECommType=NS(ALLTOALL="alltoall", MC2="mc2", FUSED_MC2="fused"),
+                 shared_expert_dp_enabled=lambda: True, npu_stream_switch=lambda *a, **kw: nullcontext(),
+                 shared_experts_calculation_stream=lambda: None)
+    definitions(ROOT / "vllm_ascend/ops/fused_moe/fused_moe.py", {"_forward_shared_experts"}, scope,
+                class_name="AscendSharedFusedMoE")
+    events = NS(before_routed_experts="routed", before_dispatch="dispatch" if both_events else None,
+                before_combine="combine")
+    assert scope["_forward_shared_experts"](ctx, 17, events) == 20
+    assert tuple(states.get(evt, False) for evt in ("routed", "dispatch", "combine")) == expected
+    assert [entry[1] for entry in calls if entry[0] == "gate"] == [3, 0] * (expected[0] + expected[2])
 
 
 def test_glm_projection_shapes_and_collective_boundary(decoder):
@@ -347,7 +391,8 @@ def test_swiglu_tiling_limit(decoder, rows, width, free, admitted):
     assert seen == [admitted]
 
 
-def test_k_up_materializes_layout_before_opening(decoder):
+@pytest.mark.parametrize("admitted", [False, True])
+def test_k_up_materializes_layout_before_opening(decoder, monkeypatch, admitted):
     w, gate, calls, native = decoder
     scope = dict(torch=torch, torch_npu=native, current_gate=w.current_gate, nullcontext=nullcontext)
     k_up = extract(ROOT / "vllm_ascend/attention/sfa_v1.py", "_q_proj_and_k_up_proj", scope)
@@ -361,18 +406,28 @@ def test_k_up_materializes_layout_before_opening(decoder):
         q_proj=lambda x: (x,),
     )
     reference = k_up(impl, hidden)
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
-        result = k_up(impl, hidden, prefetch_pending=True)
-    assert any(e.key == "aten::contiguous" for e in profile.key_averages())
-    assert calls == [("gate", True), ("gate", False)]
+    if not admitted:
+        gate.compute_windows = frozenset({"shared_input_waits"})
+    original_bmm = torch.bmm
+    def bmm(x, weight):
+        assert x.is_contiguous() == admitted
+        assert gate.open == admitted
+        return original_bmm(x, weight)
+    monkeypatch.setattr(torch, "bmm", bmm)
+    result = k_up(impl, hidden, prefetch_pending=True)
+    assert calls == ([("gate", True), ("gate", False)] if admitted else [])
     torch.testing.assert_close(result, reference)
     assert not gate.open
 
 
-@pytest.mark.parametrize(("local", "aux", "flat"), [(True, False, True), (False, False, False), (True, True, False)])
-def test_post_combine_gathers_exact_tp_shards(decoder, local, aux, flat):
+@pytest.mark.parametrize(("local", "aux", "enabled", "flat"), [
+    (True, False, True, True), (False, False, True, False), (True, True, True, False), (True, False, False, False),
+])
+def test_post_combine_gathers_exact_tp_shards(decoder, local, aux, enabled, flat):
     w, gate, _, _ = decoder
     gate.local_tp4 = local
+    if not enabled:
+        gate.compute_windows = frozenset({"shared_input_waits"})
     seen = []
 
     def gather(output, x, group):

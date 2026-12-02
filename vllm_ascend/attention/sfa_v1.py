@@ -2778,7 +2778,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # Convert from (B, N, P) to (N, B, P)
         q_nope = q_nope.transpose(0, 1)
         # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
-        gate = current_gate() if prefetch_pending else None
+        gate = current_gate("k_up") if prefetch_pending else None
         k_up_window = (gate is not None and q_nope.dtype in (torch.float16, torch.bfloat16)
                        and q_nope.dtype == self.W_UK_T.dtype and q_nope.size(1) <= 64
                        and self.W_UK_T.size(-1) == 512 and self.W_UK_T.is_contiguous()

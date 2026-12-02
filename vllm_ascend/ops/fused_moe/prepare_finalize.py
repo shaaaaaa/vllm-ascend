@@ -200,7 +200,7 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
                 gathered_hidden_states = torch.empty(
                     padded_hidden_states_shape, device=hidden_states.device, dtype=hidden_states.dtype
                 )
-                gate = current_gate()
+                gate = current_gate("tp_allgather")
                 equal_chunks = hidden_states.size(0) * self.tp_size == gathered_hidden_states.size(0)
                 if (self.tp_size == 4 and equal_chunks and hidden_states.is_contiguous()
                         and hidden_states.dtype in (torch.bfloat16, torch.float16)

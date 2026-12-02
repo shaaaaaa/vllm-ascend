@@ -175,6 +175,8 @@ class Workload:
 
     def chain(self, overlap, observe, *, multi_layer=False, after_first_qkv=None, bridge_counts=None):
         edges = self.group.edges if multi_layer else self.edges
+        snapshot_gate = edges[0].gate if after_first_qkv is not None and overlap else None
+        prior = snapshot_gate.counts.copy() if snapshot_gate is not None else None
         for layer, transfer in enumerate(self.transfers):
             qkv = self.qkv_projections[layer]
             if overlap and layer:
@@ -184,7 +186,8 @@ class Workload:
                     from vllm_ascend.compilation.sfa_copy_windows import qkv_grant_fits, w8a8_with_gate
 
                     x, weights = self.glm_qkv
-                    gate = edge.gate if edge.gate.compute_windows and edge.gate.supports_decoder_windows else None
+                    gate = edge.gate if ("qkv" in edge.gate.compute_windows
+                                         and edge.gate.supports_decoder_windows) else None
                     projection = weights[layer]
                     join_projection = multi_layer and qkv_grant_fits(gate, x, projection.weight)
                     if not join_projection and gate is not None:
@@ -210,8 +213,8 @@ class Workload:
             if layer == 1 and after_first_qkv is not None:
                 # Only strict drains permit a future-destination snapshot:
                 # the next layer has never been admitted at this boundary.
-                if not overlap or edges[0].gate is None or edges[0].gate.compute_windows:
-                    raise ValueError("future KV snapshots require strict consumer-only admission")
+                if snapshot_gate is None or (snapshot_gate.counts - prior).keys() - {"drain"}:
+                    raise ValueError("future KV snapshots require consumer-only admission up to the first join")
                 after_first_qkv()
             if observe:
                 # Read at the consumer boundary, not merely after the whole graph.

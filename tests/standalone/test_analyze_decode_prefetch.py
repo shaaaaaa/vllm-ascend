@@ -234,7 +234,8 @@ def test_query_first_pairs_the_post_query_wait(tmp_path, gated):
         assert sample.layers[1]["ready_early_us"] == 28
 
 
-def test_value_only_gate_accounts_copy_as_consumer_wait_and_zero_close_wait(tmp_path):
+@pytest.mark.parametrize("early", [False, True])
+def test_value_only_gate_accounts_copy_as_consumer_wait_and_zero_close_wait(tmp_path, early):
     path = tmp_path / "trace_view.json"
     write_trace(path, True)
     rows = []
@@ -242,6 +243,13 @@ def test_value_only_gate_accounts_copy_as_consumer_wait_and_zero_close_wait(tmp_
         if event["ph"] == "X":
             stream, tid = event["tid"], event["args"]["Task Id"]
             base = event["ts"] // 1000 * 1000
+            if early and stream == 5 and tid == 9:
+                for kind, task_id, start, dur in (
+                    ("MEM_WRITE_VALUE", 6, 29, 1), ("CAPTURE_WAIT", 7, 30, 1),
+                    ("MEM_WRITE_VALUE", 8, 31, 0),
+                ):
+                    rows.append({**event, "name": kind, "ts": base + start, "dur": dur,
+                                 "args": {**event["args"], "Task Type": kind, "Task Id": task_id}})
             if (stream == 5 and tid in (7, 8, 10, 11, 14, 17)) or (stream == 7 and tid == 22):
                 continue
             if stream == 7 and tid == 21:
@@ -261,10 +269,43 @@ def test_value_only_gate_accounts_copy_as_consumer_wait_and_zero_close_wait(tmp_
     path.write_text(json.dumps(rows))
     graphs, _, _ = a.samples_from(path, 2)
     for sample in graphs[47, 5]:
-        assert sample.issue is None and len(sample.gates) == 1
+        assert sample.issue is None and len(sample.gates) == 1 + early
         assert sample.values["close_wait_ms"] == 0
         assert sample.values["side_x_main_compute_ms"] == 0
         assert sample.layers[1]["kv_pending_us"] == 22
+        assert sample.values["early_window_body_ms"] == (0.001 if early else 0)
+        assert sample.values["side_copy_in_early_windows_ms"] == 0
+
+
+def test_value_grant_reports_trailing_copy_beyond_close(tmp_path):
+    path = tmp_path / "trace_view.json"
+    write_trace(path, True)
+    rows = json.loads(path.read_text())["traceEvents"]
+    for e in rows:
+        if e["ph"] != "X":
+            continue
+        args = e["args"]
+        tid, sid, base = args["Task Id"], e["tid"], e["ts"] // 1000 * 1000
+        if sid == 7 and tid == 22:
+            e["name"] = args["Task Type"] = "MEM_WAIT_VALUE"
+            args["Task Id"], e["ts"] = 20, base + 30
+        if sid == 5:
+            if tid == 15:
+                args["Task Id"] = 14
+            elif tid == 16:
+                args["Task Id"] = 15
+            elif tid in (8, 11, 14, 17):
+                e["ph"] = "i"
+            elif tid == 10:
+                e["ts"] = base + 35
+    path.write_text(json.dumps(rows))
+    graphs, _, _ = a.samples_from(path, 2)
+    for s in graphs[47, 5]:
+        assert s.issue is None and len(s.gates) == 2
+        assert s.values["early_window_body_ms"] == 0.005
+        assert s.values["side_copy_in_early_windows_ms"] == 0.004
+        assert s.values["side_outside_grant_x_foreground_ms"] == 0.008
+        assert s.values["close_wait_ms"] == 0
 
 
 def test_measured_collective_split_at_fifo_deadline():

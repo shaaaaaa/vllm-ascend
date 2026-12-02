@@ -173,15 +173,39 @@ def read_device(path):
     return devices
 
 
-def grants(rep):
-    """Match layer-scoped consumer drains or legacy write/Notify windows."""
+def grants(rep, pairs):
+    """Bound value-only windows by the inline producer and its last verified KV join."""
     drains = trace.layer_scoped_drains(rep)
     if drains:
+        # A shared-expert wait can also be bracketed by two writes. Use KV
+        # joins paired to side completions as the anchors, not every such wait.
+        consumer_waits = {wait for _, wait, _, _ in pairs}
+        anchors = {tid for tid, wait in drains.items() if wait in consumer_waits}
+        if not anchors or len(anchors) != len(consumer_waits):
+            return None
+        producers = sorted(t.task for t in rep.main if t.op in trace.COPY)
+        groups = {}
+        for tid in sorted(anchors):
+            i = bisect.bisect_left(producers, tid) - 1
+            if i < 0:
+                return None
+            groups[producers[i]] = tid + 1
+        writes = sorted(t for s, t, k in rep.controls if s == rep.stream and k == "write")
         out = []
-        for task in sorted(drains):
-            opening = rep.controls[rep.stream, task - 1, "write"]
-            closing = rep.controls[rep.stream, task + 1, "write"]
-            out.append((opening[0], opening[1], closing[0], closing[1], closing[1]))
+        matched = set()
+        for producer, last in groups.items():
+            ids = writes[bisect.bisect_right(writes, producer):bisect.bisect_right(writes, last)]
+            if len(ids) % 2:
+                return None
+            for start, stop in zip(ids[::2], ids[1::2]):
+                opening, closing = (rep.controls[rep.stream, t, "write"] for t in (start, stop))
+                if stop == start + 2 and start + 1 in anchors:
+                    matched.add(start + 1)
+                if opening[1] > closing[0]:
+                    return None
+                out.append((opening[0], opening[1], closing[0], closing[1], closing[1]))
+        if matched != anchors:
+            return None
         return out
     pending = None
     out = []
@@ -261,7 +285,7 @@ class Sample:
 def make_sample(rep, comm, aux=(), unattributed=()):
     starts = norm_starts(rep)
     pairs, issue = trace.pair_copies(rep)
-    gs = grants(rep)
+    gs = grants(rep, pairs)
     if gs == [] and any(t.op == "copy_piece" for t in rep.side) and any(k[2] == "give" for k in rep.controls):
         gs = None
     side = trace.span(rep.side)
@@ -325,6 +349,20 @@ def make_sample(rep, comm, aux=(), unattributed=()):
         values["close_with_copy_ms"] = sum(side.overlap(take, end) for _, _, _, take, end in gs)
         values["admitted_foreground_ms"] = sum(fg.overlap(give, shut) for _, give, shut, _, _ in gs)
         values["side_outside_grant_ms"] = side.prefix[-1] - sum(side.overlap(give, end) for _, give, _, _, end in gs)
+        if gs and not issue and trace.layer_scoped_drains(rep):
+            consume = sorted(w[0] for _, w, _, _ in pairs)
+            early = [(give, shut) for _, give, shut, _, _ in gs
+                     if bisect.bisect_left(consume, give) == bisect.bisect_right(consume, shut)]
+            body = trace.Intervals(early)
+            values["early_window_body_ms"] = body.prefix[-1]
+            values["side_copy_in_early_windows_ms"] = body.intersect(side)
+            # Count only physical copy outside all grants that overlaps real
+            # foreground work. The intersection measures exposure, not delay.
+            granted = trace.Intervals((give, end) for _, give, _, _, end in gs)
+            side_with_front = intersection_ranges(side, fg)
+            values["side_outside_grant_x_foreground_ms"] = (
+                side_with_front.prefix[-1] - granted.intersect(side_with_front)
+            )
     for layer, parts in copy_layers.items():
         layers.setdefault(layer, {}).update(
             copy_us=whole(parts) / 1000,
@@ -547,7 +585,7 @@ def window_report(samples, baseline):
                 first, last = min(t.start for _, t in fs), max(t.end for _, t in fs)
                 isolated_slots.append((first, last, active))
             copy = copy_ref(ids)
-            if front is not None and copy is not None and not index.unknown.overlap(lo, end):
+            if keys and front is not None and copy is not None and not index.unknown.overlap(lo, end):
                 net = front + copy - elapsed
                 report["net_saved_us"].append(net / 1000)
                 report["front_alone_us"].append(front / 1000)
@@ -893,6 +931,12 @@ def show(report):
                 print(
                     f"    close wait coincident with copy={value(avg(ms, 'close_with_copy_ms'))}, "
                     f"side copy outside grant including drain={value(avg(ms, 'side_outside_grant_ms'))} ms/replay"
+                )
+            if "early_window_body_ms" in ms:
+                print(
+                    f"    early window body/copy in body={value(avg(ms, 'early_window_body_ms'))}/"
+                    f"{value(avg(ms, 'side_copy_in_early_windows_ms'))} ms/replay, "
+                    f"closed-gate copy x foreground={value(avg(ms, 'side_outside_grant_x_foreground_ms'))} ms/replay"
                 )
     if "serving_gain" in report:
         for k, v in report["serving_gain"].items():

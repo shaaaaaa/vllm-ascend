@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
 
@@ -715,18 +716,29 @@ class AscendSharedFusedMoE(SharedFusedMoE, AscendFusedMoE):
                     and down.tp_size == 4 and down.bias is None
                     and not down._forward_hooks and not down._forward_pre_hooks
                     and tagged_projection(down, hidden_states, None)
-                    and tp_fits(current_gate(), hidden_states.numel() * hidden_states.element_size()))
+                    and tp_fits(current_gate("shared_down"), hidden_states.numel() * hidden_states.element_size()))
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap_shared_expert):
-            # Ensure the shared experts wait for hidden_states to be ready.
-            torch.npu.current_stream().wait_event(fused_moe_evts.before_routed_experts)
-            hidden_states = self._prepare_shared_expert_input(hidden_states)
-            # Execute the gate projection and activation concurrently with the
-            # dispatch communication.
-            maybe_wait_event(fused_moe_evts.before_dispatch)
+            # On the single-stream GLM path these events were recorded earlier
+            # on this same stream. FlashComm can enqueue an AllGather between
+            # the waits, and the multistream paths can still have routed work.
+            wait_gate = None
+            if (_EXTRA_CTX.moe_comm_type == MoECommType.MC2
+                    and not self.multistream_overlap_shared_expert and not self.multistream_overlap_gate
+                    and not _EXTRA_CTX.flash_comm_v1_enabled):
+                wait_gate = current_gate("shared_input_waits", "shared_activation_wait")
+                if wait_gate is not None and not wait_gate.local_tp4:
+                    wait_gate = None
+            both_events = wait_gate is not None and fused_moe_evts.before_dispatch is not None
+            with wait_gate.window("shared_input_waits") if both_events else nullcontext():
+                torch.npu.current_stream().wait_event(fused_moe_evts.before_routed_experts)
+                hidden_states = self._prepare_shared_expert_input(hidden_states)
+                maybe_wait_event(fused_moe_evts.before_dispatch)
             part1_out = self._shared_experts_part1(hidden_states)
-            # Execute the down projection concurrently with the combine
-            # communication.
-            maybe_wait_event(fused_moe_evts.before_combine)
+            # The second, shorter wait is also isolated. The two control
+            # slots together are shorter than one layer's observed KV demand.
+            activation_wait = wait_gate is not None and fused_moe_evts.before_combine is not None
+            with wait_gate.window("shared_activation_wait") if activation_wait else nullcontext():
+                maybe_wait_event(fused_moe_evts.before_combine)
             shared_out = self._shared_experts_part2(hidden_states, part1_out, tp_reduce=combined)
 
         # Make sure the default stream waits for the shared experts stream to

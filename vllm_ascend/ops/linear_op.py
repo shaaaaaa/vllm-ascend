@@ -122,7 +122,7 @@ def sfa_tp_projection(layer, x, bias):
     # Keep AllReduce visible to sequence-parallel compiler passes. Inside an
     # opaque attention/matmul_and_reduce capture the actual collective is already selected.
     if (not torch.compiler.is_compiling() and layer.tp_size == 4 and tagged_projection(layer, x, bias)
-            and current_gate() is not None):
+            and current_gate(layer.sfa_copy_projection, "dynamic_quant") is not None):
         return w8a8_projection(layer, x, reduce=True)
     return None
 

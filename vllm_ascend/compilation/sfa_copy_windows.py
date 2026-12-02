@@ -9,7 +9,7 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
 
-def current_gate():
+def current_gate(*windows):
     if not is_forward_context_available():
         return None
     gate = getattr(get_forward_context(), "sfa_copy_gate", None)
@@ -17,6 +17,7 @@ def current_gate():
         gate is not None
         and gate.pending
         and gate.compute_windows
+        and (not windows or any(name in gate.compute_windows for name in windows))
         and gate.supports_decoder_windows
         and not gate.open
         and torch.npu.current_stream() == gate.main_stream
@@ -114,7 +115,7 @@ def qkv_grant_fits(gate, x, weight):
 
 def join_through_qkv(layer, x):
     # Both entry points order QKV after the layer-scoped KV drain.
-    gate = current_gate()
+    gate = current_gate("qkv")
     return (
         gate is not None
         and type(layer).__name__ in {"DeepSeekV2FusedQkvAProjLinear", "AscendMergedColumnParallelLinear"}
@@ -143,7 +144,7 @@ def swiglu_fits(rows, columns, free_aiv):
 
 
 def sfa_decode_swiglu(x: torch.Tensor) -> torch.Tensor:
-    gate = current_gate()
+    gate = current_gate("swiglu")
     eligible = (
         gate is not None
         and x.dtype == torch.bfloat16
@@ -169,7 +170,7 @@ def sfa_decode_w8a8(
     name: str,
     reduce: bool,
 ) -> torch.Tensor:
-    return w8a8_with_gate(current_gate(), x, weight, scale, token_scale, name, reduce)
+    return w8a8_with_gate(current_gate(name, "dynamic_quant"), x, weight, scale, token_scale, name, reduce)
 
 
 def w8a8_with_gate(gate, x, weight, scale, token_scale, name, reduce):

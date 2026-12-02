@@ -71,7 +71,8 @@ class AscendRMSNorm(RMSNorm):
         import torch_npu
 
         # Leave traced norm/quant patterns available to the fusion pass.
-        gate = None if torch.compiler.is_compiling() else current_gate()
+        norm_window = "add_rms_norm" if residual is not None else "rms_norm"
+        gate = None if torch.compiler.is_compiling() else current_gate(norm_window)
         eligible = (gate is not None and x.ndim == 2 and 0 < x.size(0) <= gate.free_aiv
                     and x.dtype == self.weight.dtype == torch.bfloat16 and 0 < x.size(1) <= 8192 and x.size(1) % 16 == 0
                     and self.weight.shape == (x.size(1),) and self.weight.is_contiguous()

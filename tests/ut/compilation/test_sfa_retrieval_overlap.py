@@ -698,13 +698,16 @@ def test_three_layer_nonblocking_admission_and_consumer_deadlines(runtime):
             assert not gate.open
     assert not log
 
-    gate.compute_windows = frozenset({"test_idle_slot"})
-    with gate.window("test_idle_slot"):
-        log.append(("work", "eligible"))
-    log.append(("work", "next foreground"))
-    assert log == [("gate", 3), ("work", "eligible"), ("gate", 0), ("work", "next foreground")]
-
     for layer, edge in enumerate(batch.edges, 1):
+        log.clear()
+        with gate.window("shared_input_waits"):
+            log.append(("events", "routed+dispatch"))
+        log.append(("work", "DynamicQuant"))
+        with gate.window("shared_activation_wait"):
+            log.append(("event", "combine"))
+        log.append(("work", "SwiGLU"))
+        assert log == [("gate", 3), ("events", "routed+dispatch"), ("gate", 0), ("work", "DynamicQuant"),
+                       ("gate", 3), ("event", "combine"), ("gate", 0), ("work", "SwiGLU")]
         log.clear()
         edge.join(lambda: log.append(("QKV", gate.open)))
         assert log == [("gate", layer), ("wait", "main"), ("gate", 0), ("QKV", False)]
