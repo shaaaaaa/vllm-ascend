@@ -32,6 +32,7 @@ class Workload:
     def __init__(self, root, requests=8, query_rows=2, layers=4, width=4096, history=4097, chunk=1024, *,
                  main_gate=False, pieces=None, multi_layer=False):
         import vllm_ascend.vllm_ascend_C  # noqa: F401
+
         from vllm_ascend import envs
 
         helpers = Path(root) / "benchmark/v1/kv_transfer"
@@ -183,7 +184,7 @@ class Workload:
                     from vllm_ascend.compilation.sfa_copy_windows import qkv_grant_fits, w8a8_with_gate
 
                     x, weights = self.glm_qkv
-                    gate = edge.gate if edge.gate.supports_decoder_windows else None
+                    gate = edge.gate if edge.gate.compute_windows and edge.gate.supports_decoder_windows else None
                     projection = weights[layer]
                     join_projection = multi_layer and qkv_grant_fits(gate, x, projection.weight)
                     if not join_projection and gate is not None:
@@ -207,8 +208,10 @@ class Workload:
                 counts = self.counts if bridge_counts is None else bridge_counts
                 transfer.load(self.selected, counts, self.slots, max_aiv_cores=self.max_aiv_cores)
             if layer == 1 and after_first_qkv is not None:
-                # The gate has taken its token back. Later copies cannot change a
-                # destination while this optional observation reads it.
+                # Only strict drains permit a future-destination snapshot:
+                # the next layer has never been admitted at this boundary.
+                if not overlap or edges[0].gate is None or edges[0].gate.compute_windows:
+                    raise ValueError("future KV snapshots require strict consumer-only admission")
                 after_first_qkv()
             if observe:
                 # Read at the consumer boundary, not merely after the whole graph.
@@ -338,7 +341,7 @@ def main():
     parser.add_argument("--requests", type=int, default=8)
     parser.add_argument("--query-rows", type=int, choices=(1, 2), default=2)
     parser.add_argument("--misses", type=int, default=410)
-    parser.add_argument("--main-gate", action="store_true", help="Open the V-up and FP32 router windows")
+    parser.add_argument("--main-gate", action="store_true", help="Use strict per-layer KV admission")
     parser.add_argument("--multi-layer", action="store_true", help="Also measure queuing all three consumers together")
     parser.add_argument("--model-config", type=Path, help="Use GLM dimensions and W8A8 dynamic QKV from config.json")
     parser.add_argument("--tp-size", type=int, default=4, help="TP degree for the per-rank V-up projection")

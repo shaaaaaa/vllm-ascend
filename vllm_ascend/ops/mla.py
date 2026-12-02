@@ -488,6 +488,10 @@ def sfa_forward_full(
 
     def join_incoming():
         if incoming_edge is not None and incoming_edge.pending_capture_launch:
+            if incoming_edge.gate is not None and pending:
+                # Query-first submits HCCL asynchronously. Order its completion
+                # on the main stream before a required KV drain opens the FIFO.
+                pending[0].wait()
             incoming_edge.join()
 
     def query_ready(query, rope):

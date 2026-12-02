@@ -75,6 +75,20 @@ def test_fifo_polls_graph_epilogue_and_collective_overlap(report):
     assert "alltoall_us" not in partial["layers"]["indexer"]
 
 
+def test_layer_limit_pairs_preserve_write_cost_and_have_zero_notify_wait(report):
+    rows = [
+        task(report, 0, 2, 1, 4, "sfa_copy", "KERNEL_AIVEC"),
+        task(report, 5, 6, 1, 5, "MEM_WRITE_VALUE"),
+        task(report, 6, 20, 1, 6, "CAPTURE_WAIT"),
+        task(report, 20, 21, 1, 7, "MEM_WRITE_VALUE"),
+        task(report, 21, 26, 1, 8, "MatMul", "KERNEL_AICORE"),
+    ]
+    layer, name, opening, visible, closing, acquire = report.gate_pairs(rows, [(1, "drain")])[0]
+    assert (layer, name, visible.stop, closing.start) == (1, "drain", 6000, 20000)
+    assert report.duration(opening) == report.duration(closing) == 1
+    assert report.duration(acquire) == 0
+
+
 def test_trace_labels_late_metadata_and_unlabelled_prime_fallback(report, tmp_path):
     trace = []
     for i in range(4):
@@ -378,7 +392,7 @@ def test_copy_controls_freeze_target_and_replay_all_three_layers(monkeypatch):
     )
     monkeypatch.setattr(torch, "npu", npu, raising=False)
     gate_module = ModuleType("vllm_ascend.compilation.sfa_retrieval_overlap")
-    gate_module.CopyGate = lambda _: NS(window=lambda _: nullcontext(), native=object())
+    gate_module.CopyGate = lambda _, *, compute_windows: NS(window=lambda _: nullcontext(), native=object())
     monkeypatch.setitem(sys.modules, gate_module.__name__, gate_module)
     monkeypatch.setattr(bench, "agree_on_error", lambda error, _: pytest.fail(error) if error else None)
     source = torch.tensor([[0, 0]], dtype=torch.int32)

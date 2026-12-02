@@ -16,6 +16,7 @@ def current_gate():
     if (
         gate is not None
         and gate.pending
+        and gate.compute_windows
         and gate.supports_decoder_windows
         and not gate.open
         and torch.npu.current_stream() == gate.main_stream
@@ -70,7 +71,7 @@ def consecutive_windows(gate):
     with ExitStack() as stack:
 
         def select(name, eligible):
-            if not eligible:
+            if not eligible or name not in gate.compute_windows:
                 stack.close()
             elif gate.open:
                 gate.counts[name] += 1
@@ -112,9 +113,7 @@ def qkv_grant_fits(gate, x, weight):
 
 
 def join_through_qkv(layer, x):
-    # The replicated, bias-free GLM QKV-A is exactly DQ followed by GEMM.
-    # If both fit, avoid reacquiring the FIFO token between this layer's
-    # completion event and QKV-A while the next layers still have work.
+    # Both entry points order QKV after the layer-scoped KV drain.
     gate = current_gate()
     return (
         gate is not None
@@ -210,7 +209,7 @@ def w8a8_with_gate(gate, x, weight, scale, token_scale, name, reduce):
         output = torch_npu.npu_quant_matmul(
             x, weight, scale, pertoken_scale=token_scale, bias=None, output_dtype=torch.bfloat16
         )
-    # Finish the admitted copy piece before launching the dependent HCCL task.
+    # Close admission before submitting the dependent HCCL task.
     if reduce:
         output = tensor_model_parallel_all_reduce(output)
     return output

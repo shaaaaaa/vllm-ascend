@@ -234,6 +234,39 @@ def test_query_first_pairs_the_post_query_wait(tmp_path, gated):
         assert sample.layers[1]["ready_early_us"] == 28
 
 
+def test_value_only_gate_accounts_copy_as_consumer_wait_and_zero_close_wait(tmp_path):
+    path = tmp_path / "trace_view.json"
+    write_trace(path, True)
+    rows = []
+    for event in json.loads(path.read_text())["traceEvents"]:
+        if event["ph"] == "X":
+            stream, tid = event["tid"], event["args"]["Task Id"]
+            base = event["ts"] // 1000 * 1000
+            if (stream == 5 and tid in (7, 8, 10, 11, 14, 17)) or (stream == 7 and tid == 22):
+                continue
+            if stream == 7 and tid == 21:
+                rows.append({**event, "name": "MEM_WAIT_VALUE", "ts": base + 31, "dur": 30,
+                             "args": {**event["args"], "Task Type": "MEM_WAIT_VALUE", "Task Id": 20}})
+                event["ts"] = base + 61
+            if stream == 7 and tid == 23:
+                event["ts"] = base + 83
+                event["args"]["Task Id"] = 22
+            if stream == 5 and tid == 15:
+                event["dur"] = 23
+                event["args"]["Task Id"] = 14
+            if stream == 5 and tid == 16:
+                event["ts"] = base + 84
+                event["args"]["Task Id"] = 15
+        rows.append(event)
+    path.write_text(json.dumps(rows))
+    graphs, _, _ = a.samples_from(path, 2)
+    for sample in graphs[47, 5]:
+        assert sample.issue is None and len(sample.gates) == 1
+        assert sample.values["close_wait_ms"] == 0
+        assert sample.values["side_x_main_compute_ms"] == 0
+        assert sample.layers[1]["kv_pending_us"] == 22
+
+
 def test_measured_collective_split_at_fifo_deadline():
     c = task(0, 40, 1, "copy", "copy_piece")
     s = sample(task(0, 27), c, None)

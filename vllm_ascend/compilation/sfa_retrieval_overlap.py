@@ -39,14 +39,23 @@ def _cann_version():
 
 
 class CopyGate:
-    """One device admission word and one consumable Notify for the graph's copy FIFO."""
+    """One graph-owned word. Zero closes the FIFO; N admits consumers 1 through N."""
 
-    def __init__(self, device) -> None:
+    def __init__(self, device, *, compute_windows=()) -> None:
         try:
             from lmcache_ascend.c_ops import SparsePrefetchGate
         except ImportError as error:
             raise RuntimeError("Rebuild LMCache-Ascend on dev-lmy to use the SFA copy windows") from error
-        self.native = SparsePrefetchGate(torch.zeros(1, dtype=torch.int64, device=device))
+        if not hasattr(SparsePrefetchGate, "set_limit"):
+            raise RuntimeError("Rebuild LMCache-Ascend with layer-scoped SFA copy admission")
+        self.word = torch.zeros(1, dtype=torch.int64, device=device)
+        self.native = SparsePrefetchGate(self.word, 1)
+        self.admissions = [self.native]
+        # The profiled GLM compute/collective slots share AIV or HBM with
+        # copy. Serving opens only the required consumer drains. Probes may
+        # explicitly supply synthetic compute slots to exercise early grants.
+        self.compute_windows = frozenset(compute_windows)
+        self.group_limit = 1
         self.pending = 0  # Capture-time number of consumers still using this grant.
         self.main_stream = None
         self.open = False
@@ -62,18 +71,28 @@ class CopyGate:
     def supports_decoder_windows(self):
         return self.soc == "Ascend910B3" and re.match(r"^8\.5\.1(?:\D|$)", self.cann) is not None
 
+    def prepare_layer(self, layer):
+        # Allocate handles at startup. They share storage and each has a fixed
+        # threshold captured by every piece of its consumer on the side FIFO.
+        while len(self.admissions) < layer:
+            self.admissions.append(type(self.native)(self.word, len(self.admissions) + 1))
+
     @contextmanager
-    def window(self, *kernels):
-        # Closing reacquires the FIFO token before the next protected kernel.
+    def window(self, *kernels, through_layer=None):
+        if through_layer is None and any(name not in self.compute_windows for name in kernels):
+            yield
+            return
         if self.open:
             raise RuntimeError("nested SFA copy admission on the main stream")
-        self.native.set_open(True)
+        self.native.set_limit(through_layer if through_layer is not None else self.group_limit)
         self.open = True
         self.counts.update(kernels)
         try:
             yield
         finally:
-            self.native.set_open(False)
+            # The next FIFO check observes zero. One already-admitted piece
+            # may still run concurrently with the following foreground kernel.
+            self.native.set_limit(0)
             self.open = False
 
 
@@ -109,6 +128,7 @@ class RetrievalEdge:
         self.payload = None
         self.pending_join = False
         self.from_indexer = False
+        self.layer = 1
         self.windows_used: set[str] = set()
         self.window_open = False
         self.start = torch.npu.Event(enable_timing=False)
@@ -159,9 +179,11 @@ class RetrievalEdge:
     def enqueue_on_side(self, copy_plan=None) -> None:
         selected, counts, slots = self.payload
         if self.gate is not None:
-            self.transfer.load(selected, counts, slots, max_aiv_cores=self.max_aiv_cores,
-                               pieces=min(self.pieces, selected.numel()), admission=self.gate.native,
-                               **({"copy_plan": copy_plan} if copy_plan is not None else {}))
+            self.transfer.load(
+                selected, counts, slots, max_aiv_cores=self.max_aiv_cores,
+                pieces=min(self.pieces, selected.numel()), admission=self.gate.admissions[self.layer - 1],
+                **({"copy_plan": copy_plan} if copy_plan is not None else {}),
+            )
         elif self.pieces != 1:
             self.transfer.load(selected, counts, slots, max_aiv_cores=self.max_aiv_cores, pieces=self.pieces)
         elif self.max_aiv_cores:
@@ -173,8 +195,12 @@ class RetrievalEdge:
 
     @contextmanager
     def cube_window(self, name: str):
-        if (self.gate is None or not self.pending_join or self.window_open or name not in {"vup", "router"}
-                or name in self.windows_used or (name == "vup" and "router" in self.windows_used)):
+        if self.gate is None or not self.pending_join or self.window_open or name not in {"vup", "router"}:
+            raise RuntimeError(f"unexpected SFA copy window {name!r} in this capture")
+        if name not in self.gate.compute_windows:
+            yield
+            return
+        if name in self.windows_used or (name == "vup" and "router" in self.windows_used):
             raise RuntimeError(f"unexpected SFA copy window {name!r} in this capture")
         self.windows_used.add(name)
         self.window_open = True
@@ -185,25 +211,22 @@ class RetrievalEdge:
             self.window_open = False
 
     def join(self, qkv_projection=None, *projection_args):
-        """Wait only for this layer. A grouped QKV projection keeps the entire FIFO admitted."""
+        """Drain only through this consumer, then run its optional QKV projection."""
         # Python executes only at capture/warmup, not graph replay. Priming an
         # event outside capture is NOT proof of a record inside this graph.
         if not self.pending_join or self.window_open:
             raise RuntimeError("consumer prefetch wait has no producer launch in this capture")
         self.window_open = True
         try:
-            with self.gate.window("drain") if self.gate is not None else nullcontext():
+            with self.gate.window("drain", through_layer=self.layer) if self.gate is not None else nullcontext():
                 torch.npu.current_stream().wait_event(self.done)
-                if qkv_projection is not None:
-                    if self.gate is not None:
-                        self.windows_used.add("qkv")
-                        self.gate.counts["qkv"] += 1
-                    return qkv_projection(*projection_args)
         finally:
             if self.gate is not None:
                 self.gate.pending -= 1
             self.window_open = False
             self.pending_join = False
+        if qkv_projection is not None:
+            return qkv_projection(*projection_args)
 
 
 def _submit_transfers(edges, copy_plan=None) -> None:
@@ -212,6 +235,7 @@ def _submit_transfers(edges, copy_plan=None) -> None:
     main = torch.npu.current_stream()
     if first.gate is not None:
         first.gate.pending = len(edges)
+        first.gate.group_limit = edges[-1].layer
         first.gate.main_stream = main
         # Zero selects the native automatic grid, which may use all 40 AIVs.
         first.gate.free_aiv = max(0, 40 - max(edge.max_aiv_cores or 40 for edge in edges))
@@ -238,7 +262,7 @@ class SharedPrefetchGroup:
                for edge in edges):
             raise ValueError("shared prefetch requires one stream and one request capacity")
         if any(edge.gate is not edges[0].gate for edge in edges):
-            raise ValueError("all consumers of an indexer must share the copy FIFO's admission token")
+            raise ValueError("all consumers of an indexer must share the copy FIFO's admission word")
         self.copy_plan = None
         self.packed_width = packed_width
         first = edges[0]
@@ -249,8 +273,11 @@ class SharedPrefetchGroup:
             self.pieces = min(first.pieces, self.capacity * packed_width)
             if self.pieces > 1:
                 self.copy_plan = first.transfer.allocate_copy_plan(self.pieces)
-        for edge in edges:
+        for layer, edge in enumerate(edges, 1):
             edge.from_indexer = True
+            edge.layer = layer
+            if edge.gate is not None:
+                edge.gate.prepare_layer(layer)
 
     def launch(self, selected, counts, slots, *, producer_counts=None) -> None:
         payload = (selected[:self.capacity], counts[:self.capacity], slots[:self.capacity])
@@ -296,8 +323,6 @@ class CaptureProbe:
         self.dest = torch.empty_like(self.source)
         self.observed = torch.empty_like(self.source)
         self.before_release = torch.empty_like(self.source) if main_gate else None
-        self.after_close = torch.empty_like(self.source) if main_gate else None
-        self.before_reopen = torch.empty_like(self.source) if main_gate else None
         self.matrix = torch.ones((16, 16), device=device, dtype=torch.float16)
         self.product = torch.empty_like(self.matrix)
         self.payload = (self.source, None, None)
@@ -312,7 +337,8 @@ class CaptureProbe:
             transfer.ptrs[0].fill_(self.source.data_ptr())
             transfer.ptrs[1].fill_(self.pe_source.data_ptr())
             transfer.valid_tokens.fill_(64)
-            self.edge = RetrievalEdge(stream, transfer, planes, pieces=8, gate=CopyGate(device))
+            probe_gate = CopyGate(device, compute_windows=("vup", "router"))
+            self.edge = RetrievalEdge(stream, transfer, planes, pieces=8, gate=probe_gate)
         else:
             self.edge = RetrievalEdge(stream, ProbeCopy(self.dest), (self.dest,))
         self.graph = torch.npu.NPUGraph()
@@ -326,9 +352,7 @@ class CaptureProbe:
                 self.before_release.copy_(self.dest)
                 with self.edge.cube_window("vup"):
                     torch.mm(self.matrix, self.matrix, out=self.product)
-                self.after_close.copy_(self.dest)
                 torch.mm(self.matrix, self.matrix, out=self.product)
-                self.before_reopen.copy_(self.dest)
                 with self.edge.cube_window("router"):
                     torch.mm(self.matrix, self.matrix, out=self.product)
             else:
@@ -349,8 +373,6 @@ class CaptureProbe:
                     raise RuntimeError("shared retrieval multi-stream capture probe copied incorrect PE data")
                 if not torch.equal(self.before_release.cpu(), torch.full(self.source.shape, float(-value))):
                     raise RuntimeError("prefetch wrote the destination before its first window")
-                if not torch.equal(self.after_close.cpu(), self.before_reopen.cpu()):
-                    raise RuntimeError("prefetch wrote the destination inside a protected interval")
         torch.npu.synchronize()
 
 

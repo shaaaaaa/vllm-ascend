@@ -193,8 +193,8 @@ def execute_sfa_dcp(
     if prefetch is not None:
         edge, selected, miss_counts, slots, destinations = prefetch
         if getattr(edge, "from_indexer", False):
-            # All consumer copies are already on the FIFO. Admit that FIFO
-            # during the exchange without submitting any layer a second time.
+            # The group was already submitted by the indexer. The exchange
+            # follows the graph's admission policy.
             return merge_sfa_dcp(*partial, group.device_group, queued_gate=edge.gate)
         if prefetch_after_pack:
             return merge_sfa_dcp(*partial, group.device_group, prefetch=prefetch)
@@ -287,8 +287,7 @@ def merge_sfa_dcp(
     cores = get_vectorcore_num()
     _pack[(min(rows * heads, cores),)](partial, maximum, total, send, rows, heads, local_heads, value_dim)
     if prefetch is None:
-        # The collective orders its completion on the calling stream. Gate
-        # close then drains any admitted slice before _combine uses the AIVs.
+        # The collective orders its completion on the calling stream.
         with queued_gate.window("dcp_all_to_all") if queued_gate is not None else nullcontext():
             dist.all_to_all_single(recv, send, group=group)
     else:

@@ -116,11 +116,12 @@ class GroupPipeline(QueryFirstPipeline):
         side = torch.npu.Stream(device=self.device)
         class BenchmarkGate(CopyGate):
             @contextmanager
-            def window(self, *kernels):
+            def window(self, *kernels, through_layer=None):
                 # Capture-time labels only. Consecutive kernels sharing a
                 # grant generate one entry and no extra device instructions.
-                self.order.append((self.layer, "+".join(kernels)))
-                with super().window(*kernels):
+                if through_layer is not None or all(name in self.compute_windows for name in kernels):
+                    self.order.append((self.layer, "+".join(kernels)))
+                with super().window(*kernels, through_layer=through_layer):
                     yield
 
         self.gate = BenchmarkGate(self.device)
@@ -215,7 +216,7 @@ class GroupPipeline(QueryFirstPipeline):
         assert all(not edge.pending_join for edge in edges)
         if grouped:
             assert self.gate.pending == 0 and not self.gate.open
-            assert all({"vup", "router"} <= edge.windows_used for edge in edges)
+            assert all(not edge.windows_used for edge in edges)
         return results, (q, rope, topk, selected, counts, slots)
 
     def capture_group(self, mode, frame, *, reference_hidden=None):
@@ -230,8 +231,7 @@ class GroupPipeline(QueryFirstPipeline):
         self.window_order[mode] = list(self.gate.order)
         if mode in ("grouped_no_a2a_window", "grouped_gate", "grouped_gate_1"):
             windows = self.gate.counts - prior
-            assert all(windows[name] == 3 for name in ("vup", "router", "drain"))
-            assert windows["dcp_all_to_all"] == (0 if mode == "grouped_no_a2a_window" else 3)
+            assert dict(windows) == {"drain": 3}
             if mode == "grouped_gate":
                 self.captured_windows = dict(windows)
         return graph, results, payload
@@ -365,7 +365,7 @@ def capture_copy_controls(pipe, arm, prime, expected, control):
     dense = torch.empty_like(counts)
     plan = pipe.transfers[1].allocate_copy_plan(PIECES)
     pipe.transfers[1].publish_copy_plan(counts, dense, plan, selected.size(1), PIECES, CORES)
-    gate = CopyGate(pipe.device)
+    gate = CopyGate(pipe.device, compute_windows=("all_copies",))
     side = pipe.prefetch.edges[0].stream
     ready, done = (torch.npu.Event(enable_timing=False) for _ in range(2))
     # Keep all native arguments alive across subsequent captures and replays.

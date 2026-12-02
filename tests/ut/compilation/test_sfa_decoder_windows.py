@@ -18,7 +18,11 @@ ROOT = Path(__file__).resolve().parents[3]
 @pytest.fixture
 def decoder(capture_runtime, monkeypatch):  # noqa: F811
     overlap, calls = capture_runtime
-    gate = overlap.CopyGate("cpu")
+    # These tests explicitly exercise the shape guards for candidate slots.
+    gate = overlap.CopyGate("cpu", compute_windows=(
+        "qkv", "q_b", "o_proj", "shared_up", "shared_down", "dense_up", "dense_down", "dynamic_quant",
+        "rms_norm", "add_rms_norm", "muls_add", "swiglu", "tp_allgather", "k_up",
+    ))
     gate.soc, gate.cann = "Ascend910B3", "8.5.1"
     gate.pending, gate.free_aiv, gate.local_tp4 = 3, 20, True
     gate.main_stream = torch.npu.current_stream()
@@ -49,6 +53,18 @@ def decoder(capture_runtime, monkeypatch):  # noqa: F811
     windows = load_module(ROOT / "vllm_ascend/compilation/sfa_copy_windows.py", "decoder_windows_test", monkeypatch)
     calls.clear()
     return windows, gate, calls, native
+
+
+@pytest.mark.parametrize("name", ["o_proj", "shared_up", "shared_down"])
+def test_strict_default_leaves_projection_and_reduce_closed(decoder, capture_runtime, name):  # noqa: F811
+    windows, _, calls, _ = decoder
+    gate = capture_runtime[0].CopyGate("cpu")
+    gate.pending, gate.free_aiv = 3, 20
+    x = torch.ones((16, 128), dtype=torch.bfloat16)
+    weight = torch.ones((128, 64), dtype=torch.int8)
+    windows.w8a8_with_gate(gate, x, weight, torch.ones(64, dtype=x.dtype), None, name, True)
+    assert calls == [("quant", False), ("matmul", False), ("reduce", False)]
+    assert not gate.counts
 
 
 @pytest.mark.parametrize(

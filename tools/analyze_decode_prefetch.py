@@ -174,7 +174,15 @@ def read_device(path):
 
 
 def grants(rep):
-    """Each native set_open writes one word then records/takes one Notify."""
+    """Match layer-scoped consumer drains or legacy write/Notify windows."""
+    drains = trace.layer_scoped_drains(rep)
+    if drains:
+        out = []
+        for task in sorted(drains):
+            opening = rep.controls[rep.stream, task - 1, "write"]
+            closing = rep.controls[rep.stream, task + 1, "write"]
+            out.append((opening[0], opening[1], closing[0], closing[1], closing[1]))
+        return out
     pending = None
     out = []
     for (s, task, code), write in sorted(rep.controls.items()):

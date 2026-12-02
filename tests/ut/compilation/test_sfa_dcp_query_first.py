@@ -85,9 +85,10 @@ def test_real_precompute_moves_query_and_rope_before_cache_write(query_first):
     [(failure, prefetched) for failure in (None, "before_query", "after_query", "post") for prefetched in (False, True)]
     + [("join", True), ("no pending", True)],
 )
-def test_full_operator_defers_prefetch_and_cleans_up(monkeypatch, failure, prefetched):
+@pytest.mark.parametrize("gated", [False, True])
+def test_full_operator_defers_prefetch_and_cleans_up(monkeypatch, failure, prefetched, gated):
     events = []
-    edge = NS(pending_capture_launch=prefetched and failure != "no pending")
+    edge = NS(pending_capture_launch=prefetched and failure != "no pending", gate=object() if gated else None)
 
     def join():
         assert edge.pending_capture_launch
@@ -98,9 +99,13 @@ def test_full_operator_defers_prefetch_and_cleans_up(monkeypatch, failure, prefe
 
     edge.join = join
     module = ModuleType("vllm_ascend.ops.triton.sfa_dcp")
-    module.start_sfa_dcp_query_gather = lambda *args: events.append("gather") or NS(
-        wait=lambda: events.append("gather_join")
-    )
+    def gather(*args):
+        events.append("gather")
+        def wait():
+            if "gather_join" not in events:
+                events.append("gather_join")
+        return NS(wait=wait)
+    module.start_sfa_dcp_query_gather = gather
     monkeypatch.setitem(sys.modules, module.__name__, module)
     tensor = torch.zeros(1)
 
@@ -151,13 +156,15 @@ def test_full_operator_defers_prefetch_and_cleans_up(monkeypatch, failure, prefe
         assert events == []
         return
     if failure == "join":
-        assert events[-1] == "gather_join"  # a broken prefetch wait cannot leak the query DMA operands
+        assert events.count("gather_join") == 1
+        assert (events.index("gather_join") < events.index("h2d_join")) == gated
         return
     assert not edge.pending_capture_launch
     assert events.count("h2d_join") == int(prefetched)
     assert events.count("gather_join") == int(failure != "before_query")
     if prefetched and failure != "before_query":
         assert events.index("gather") < events.index("h2d_join")
+        assert (events.index("gather_join") < events.index("h2d_join")) == gated
 
 
 @pytest.mark.parametrize(

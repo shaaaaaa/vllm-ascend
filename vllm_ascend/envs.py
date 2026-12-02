@@ -230,7 +230,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_SFA_PREFETCH_PIECES": lambda: int(
         os.getenv("VLLM_ASCEND_SFA_PREFETCH_PIECES", str(default_sfa_prefetch_pieces(_sfa_prefetch_main_gate())))
     ),
-    # D only. Admit the copy FIFO during qualified decoder kernels and small TP collectives.
+    # D only. Admit through the current KV consumer. Strict serving keeps compute and HCCL grants closed.
     "VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE": _sfa_prefetch_main_gate,
     # Compatibility spelling. An explicit MAIN_GATE value takes precedence.
     "VLLM_ASCEND_SFA_PREFETCH_MOE_GATE": _sfa_prefetch_main_gate,

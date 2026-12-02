@@ -7,7 +7,6 @@ import sys
 import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -215,9 +214,14 @@ def capture_runtime(monkeypatch):
                                         NPUGraph=Mock(side_effect=AssertionError("synthetic startup graph"))),
                         raising=False)
     monkeypatch.setitem(sys.modules, "torch_npu", NS(npu_transpose_batchmatmul=Mock()))
-    monkeypatch.setitem(sys.modules, "lmcache_ascend.c_ops", NS(
-        SparsePrefetchGate=lambda word: NS(set_open=lambda value: log.append(("gate", value)))
-    ))
+    class NativeAdmission:
+        def __init__(self, word, layer):
+            self.word, self.layer = word, layer
+
+        def set_limit(self, value):
+            log.append(("gate", value))
+
+    monkeypatch.setitem(sys.modules, "lmcache_ascend.c_ops", NS(SparsePrefetchGate=NativeAdmission))
     module = load_module(ROOT / "vllm_ascend/compilation/sfa_retrieval_overlap.py", "overlap_test", monkeypatch)
     return module, log
 
@@ -316,6 +320,14 @@ def test_shared_prefetch_benchmark_observes_at_first_join(bench, grouped):
     stream, gate = torch.npu.Stream(), bench.CopyGate("cpu")
     w.edges = [bench.RetrievalEdge(stream, w.transfers[i], w.caches[i], pieces=2, gate=gate) for i in range(1, 4)]
     w.group = bench.SharedPrefetchGroup(tuple(w.edges)) if grouped else None
+    # CPU tensors copy immediately. Hold each side transfer until its actual
+    # consumer event so the fixture represents a device FIFO with strict grants.
+    queued = {}
+    for edge in w.edges:
+        def submit(*args, done=edge.done, original=edge.transfer.load, **kwargs):
+            queued[done] = lambda: original(*args, **kwargs)
+        edge.transfer.load = submit
+    torch.npu.current_stream().wait_event = lambda done: queued.pop(done)()
     w.set_copy_core_limit(24)
     early = [tuple(torch.empty_like(t) for t in pair) for pair in w.observed[2:]]
 
@@ -333,7 +345,7 @@ def test_shared_prefetch_benchmark_observes_at_first_join(bench, grouped):
         for layer in range(w.layers):
             w.check_copied_layer(layer, tokens, n)
         ready = [bench.ready_rows(pair, ref) for pair, ref in zip(early, w.observed[2:])]
-        assert ready == [2 * n if grouped else 0] * 2
+        assert ready == [0, 0] and not queued
     early[0][1][0, 0] += 2
     with pytest.raises(AssertionError):
         bench.ready_rows(early[0], w.observed[2])
@@ -473,7 +485,8 @@ def test_indexer_publishes_one_shared_schedule_before_the_fork(runtime):
 
 @pytest.mark.parametrize("defer_counts", [True, False])
 def test_staging_defers_only_the_active_counts_prefix(defer_counts):
-    stage = extract(ROOT / "vllm_ascend/attention/sfa_v1.py", "_copy_to_staged_sfa_bridge", {"torch": torch, "HAS_TRITON": False})
+    stage = extract(ROOT / "vllm_ascend/attention/sfa_v1.py", "_copy_to_staged_sfa_bridge",
+                    {"torch": torch, "HAS_TRITON": False})
     sources = tuple(torch.full((2, 3) if i != 4 else (2,), i, dtype=torch.int32) for i in range(6))
     buffers = tuple(s.new_full((4, *s.shape[1:]), -7) for s in sources)
     obj = NS(_ensure_staged_sfa_bridge_buffers=lambda _: buffers)
@@ -516,6 +529,7 @@ def test_main_gate_captures_one_train_shared_across_windows(runtime, pieces, win
     gates = []
     for name, edge in owner.outgoing[key].items():
         assert edge.gate is not owner.outgoing[other][name].gate
+        edge.gate.compute_windows = frozenset(windows)
         gates.append(edge.gate)
         edge.transfer.load.side_effect = lambda *a, **kw: log.append(("whole train", torch.npu.current_stream().name))
         log.clear()
@@ -542,7 +556,7 @@ def test_main_gate_captures_one_train_shared_across_windows(runtime, pieces, win
 def test_gate_rejects_overlapping_edges_duplicate_and_nested_windows(runtime):
     module, _ = runtime
     data = torch.zeros(8)
-    gate = module.CopyGate(data.device)
+    gate = module.CopyGate(data.device, compute_windows=("vup", "router"))
     edges = [module.RetrievalEdge(torch.npu.Stream(), NS(load=Mock()), (data,), pieces=4, gate=gate) for _ in range(2)]
     first, second = edges
     first.launch(data, data, data, (data,))
@@ -608,21 +622,19 @@ def test_indexer_group_forks_once_and_waits_for_each_consumers_own_kv(runtime, g
         for index, edge in enumerate(batch.edges):
             if gated:
                 transitions = []
-                edge.gate.native.set_open = transitions.append
+                edge.gate.native.set_limit = transitions.append
                 with edge.cube_window("vup"):
-                    assert transitions == [True]
-                assert transitions == [True, False]
-                transitions.clear()
+                    assert not transitions
             main.wait_event.reset_mock()
-            def project(x, completed=edge.done, gated=gated, native_log=transitions if gated else None):
+            def project(x, completed=edge.done, layer=index+1, gated=gated, native_log=transitions if gated else None):
                 main.wait_event.assert_called_once_with(completed)
                 if gated:
-                    assert native_log == [True]
+                    assert native_log == [layer, 0]
                 return x
             assert edge.join(project, counts) is counts
             main.wait_event.assert_called_once_with(edge.done)
             if gated:
-                assert transitions == [True, False] and edge.gate.pending == len(consumers) - index - 1
+                assert transitions == [index + 1, 0] and edge.gate.pending == len(consumers) - index - 1
             assert all(e.pending_join for e in batch.edges[index + 1:])
             for p, plane in enumerate(caches[consumers[index]]):
                 actual = plane.view(-1, plane.shape[-1])[:, 0]
@@ -665,89 +677,38 @@ def test_prepare_initializes_only_unwarmed_kv_before_the_indexer_can_write(runti
         assert torch.all(plane[0] == 7) and torch.all(plane[1] == 0)
 
 
-def test_three_layer_device_commands_allow_futures_to_finish_during_first_qkv(runtime):
-    module, _ = runtime
+def test_three_layer_nonblocking_admission_and_consumer_deadlines(runtime):
+    module, log = runtime
     groups, impls, caches = topology((4,))
     owner = module.SharedRetrievalOverlap(main_gate=True, multi_layer=True, pieces=2)
     owner.configure(tuple(impls.items()), groups, caches)
     owner.prepare(Key(), tuple(impls.items()), groups, 4)
     batch = owner.indexer_groups[Key()]["g0l0"]
-    root, side = [], []
-    for i, edge in enumerate(batch.edges):
-        # Expand the native CANN value/Notify commands in their production order.
-        edge.transfer.load.side_effect = lambda *a, pieces, i=i, **kw: side.extend(
-            [("check", i), ("take", i), ("copy", i), ("give", i)] * pieces
-        )
-        edge.done.record = lambda stream, i=i: side.append(("done", i))
-    event_layers = {e.done: i for i, e in enumerate(batch.edges)}
-    torch.npu.current_stream().wait_event = lambda e: root.append(("join", event_layers[e]))
-    batch.edges[0].gate.native.set_open = lambda value: root.extend(
-        [("open", 0), ("give", 0)] if value else [("close", 0), ("take", 0)]
-    )
     data = torch.ones(2, 2)
     batch.launch(data, data, data)
-    for i, edge in enumerate(batch.edges):
-        root.append(("protected", i))
-        with edge.cube_window("vup"):
-            root.append(("gemm", i))
-        root.append(("protected", i))
-        with edge.cube_window("router"):
-            root.append(("gemm", i))
-        root.append(("protected", i))
-        edge.join(lambda i=i: root.extend([("qkv begin", i), ("qkv end", i)]))
-    root.append(("protected", 3))
-    first_qkv_counts = set()
-    done_pc = {i: pc for pc, (command, i) in enumerate(side) if command == "done"}
-    copy_count = [sum(op == "copy" for op, _ in side[:pc]) for pc in range(len(side) + 1)]
+    gate = batch.edges[0].gate
+    admissions = [edge.transfer.load.call_args.kwargs["admission"] for edge in batch.edges]
+    assert [admission.layer for admission in admissions] == [1, 2, 3]
+    assert all(admission.word is gate.word for admission in admissions)
+    assert all(edge.transfer.load.call_count == 1 for edge in batch.edges)
+    log.clear()
+    for slot in ("vup", "router", "o_proj", "shared_up", "shared_down", "qkv", "q_b", "k_up",
+                 "swiglu", "dynamic_quant", "dcp_all_to_all", "tp_allgather"):
+        with gate.window(slot):
+            assert not gate.open
+    assert not log
 
-    @lru_cache(None)
-    def explore(front, back, words, free_tokens, side_owner, at_qkv_start):
-        if front == len(root) and back == len(side):
-            assert words == free_tokens == 0 and side_owner == at_qkv_start == -1
-            return
-        advanced = False
-        for foreground, queue, pc in ((True, root, front), (False, side, back)):
-            if pc == len(queue):
-                continue
-            op, layer = queue[pc]
-            w, t, holder, qkv_count = words, free_tokens, side_owner, at_qkv_start
-            if op == "open":
-                w = 1
-            elif op == "close":
-                w = 0
-            elif op == "check" and not w:
-                continue
-            elif op == "take":
-                if not t:
-                    continue
-                t = 0
-                if not foreground:
-                    assert holder == -1
-                    holder = layer
-            elif op == "give":
-                assert not t and holder == (-1 if foreground else layer)
-                t = 1
-                if not foreground:
-                    holder = -1
-            elif op == "copy":
-                assert holder == layer
-            elif op == "join" and back <= done_pc[layer]:
-                continue
-            elif op == "protected":
-                assert w == t == 0 and holder == -1
-            elif op == "qkv begin":
-                assert w and back > done_pc[layer]
-                if layer == 0:
-                    qkv_count = copy_count[back]
-            elif op == "qkv end" and layer == 0:
-                first_qkv_counts.add((qkv_count, copy_count[back]))
-                qkv_count = -1
-            advanced = True
-            explore(front + int(foreground), back + int(not foreground), w, t, holder, qkv_count)
-        assert advanced, "device queues deadlocked"
+    gate.compute_windows = frozenset({"test_idle_slot"})
+    with gate.window("test_idle_slot"):
+        log.append(("work", "eligible"))
+    log.append(("work", "next foreground"))
+    assert log == [("gate", 3), ("work", "eligible"), ("gate", 0), ("work", "next foreground")]
 
-    explore(0, 0, 0, 0, -1, -1)
-    assert first_qkv_counts == {(start, end) for start in range(2, 7) for end in range(start, 7)}
+    for layer, edge in enumerate(batch.edges, 1):
+        log.clear()
+        edge.join(lambda: log.append(("QKV", gate.open)))
+        assert log == [("gate", layer), ("wait", "main"), ("gate", 0), ("QKV", False)]
+        assert gate.pending == len(batch.edges) - layer
 
 
 def test_failed_copy_never_submits_a_consumer_wait_on_an_unrecorded_done(runtime):

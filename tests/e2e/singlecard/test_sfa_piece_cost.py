@@ -21,10 +21,14 @@ def close_waits(main, stream, model, low, high):
     tracked = defaultdict(list)
     for t in main:
         if t.stream == stream and t.model in (model, -1, 4294967295) and low <= t.start < high:
-            if t.kind in ("MEM_WRITE_VALUE", "NOTIFY_WAIT"):
+            if t.kind in ("MEM_WRITE_VALUE", "NOTIFY_WAIT", "CAPTURE_WAIT", "EVENT_WAIT"):
                 tracked[t.task, t.kind].append(t)
     durations = []
     for (task, kind), writes in tracked.items():
+        if (kind == "MEM_WRITE_VALUE" and (task - 2, "MEM_WRITE_VALUE") in tracked
+                and any((task - 1, wait) in tracked for wait in ("CAPTURE_WAIT", "EVENT_WAIT"))):
+            durations.append(0)
+            continue
         waits = tracked.get((task + 1, "NOTIFY_WAIT"), ())
         if kind == "MEM_WRITE_VALUE" and len(writes) == 1 and waits:
             start = min(t.start for t in waits)

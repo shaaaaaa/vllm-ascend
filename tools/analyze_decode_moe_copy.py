@@ -38,6 +38,7 @@ CONTROLS = {
     "CAPTURE_RECORD": "record",
     "EVENT_RECORD": "record",
     "MEM_WRITE_VALUE": "write",
+    "MEM_WAIT_VALUE": "check",
     "NOTIFY_WAIT": "take",
     "NOTIFY_RECORD": "give",
 }
@@ -397,7 +398,7 @@ def load_controls(path, by_device):
                 continue
             for stream in {rep.stream} | {k.stream for k in rep.side}:
                 schedules[pid, stream].append(rep)
-                side_kinds = ("CAPTURE_RECORD", "EVENT_RECORD", "NOTIFY_RECORD")
+                side_kinds = ("CAPTURE_RECORD", "EVENT_RECORD", "NOTIFY_RECORD", "MEM_WAIT_VALUE")
                 kinds = CONTROLS if stream == rep.stream else side_kinds
                 lanes[pid, stream].update(kinds)
     starts = {key: [rep.start for rep in val] for key, val in schedules.items()}
@@ -412,7 +413,7 @@ def load_controls(path, by_device):
             continue
         rep = schedules[key][idx]
         code = CONTROLS[kind]
-        if begin >= rep.end or (stream != rep.stream and code not in {"record", "give"}):
+        if begin >= rep.end or (stream != rep.stream and code not in {"record", "give", "check"}):
             continue
         task_id = device_id(a.get("Task Id"))
         if task_id in BAD_ID or end < begin:
@@ -425,10 +426,25 @@ def load_controls(path, by_device):
             rep.controls[address] = (min(previous[0], begin), max(previous[1], end))
 
 
+def layer_scoped_drains(rep):
+    """Match write(limit), wait(done), write(0) on the root of a value-gated copy FIFO."""
+    fifo = {p.stream for p in rep.side}
+    controls = rep.controls
+    if not any(s in fifo and k == "check" for s, _, k in controls):
+        return {}
+    if any((p.stream, p.task + 1, "give") in controls for p in rep.side):
+        return {}  # Legacy per-piece Notify handshake.
+    return {
+        tid: when for (s, tid, k), when in controls.items() if s == rep.stream and k == "wait"
+        and (s, tid - 1, "write") in controls and (s, tid + 1, "write") in controls
+    }
+
+
 def joins(rep):
     """Locate only copy-consumer waits, using the emitted GLM or test graph instructions."""
     main = rep.stream
     controls = rep.controls
+    drains = layer_scoped_drains(rep)
     if rep.mode == "projection_test":
         ordered = sorted(
             (
@@ -436,8 +452,7 @@ def joins(rep):
                 for (s, tid, kind), v in controls.items()
                 if s == main
                 and kind == "wait"
-                and (s, tid - 1, "give") in controls
-                and (s, tid - 2, "write") in controls
+                and (tid in drains or ((s, tid - 1, "give") in controls and (s, tid - 2, "write") in controls))
             )
         )
         if len(ordered) != rep.expected - 1:
@@ -467,6 +482,14 @@ def joins(rep):
         # retrieval before exec_kv. The gather's own wait is after exec_kv.
         # Use this order only when both DCP and the reordered Q are visible.
         kv_op = before[kv[0]]
+        if drains:
+            ids = [tid for tid in wait_tasks[bisect.bisect_right(wait_tasks, norm.task):
+                                             bisect.bisect_left(wait_tasks, kv_op.task)] if tid in drains]
+            if len(ids) > 1:
+                return None, f"layer_scoped_KV_join_L{layer}: {len(ids)} bracketed waits"
+            if ids:
+                result.append((layer, drains[ids[0]]))
+            continue
         if "dcp" in getattr(sfa, "name", "").lower():
             rope = next(
                 (

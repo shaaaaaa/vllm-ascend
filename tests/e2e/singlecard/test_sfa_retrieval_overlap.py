@@ -6,7 +6,7 @@ import json
 import os
 import statistics
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,7 +45,6 @@ def test_native_capture_contract(main_gate):
             if main_gate:
                 assert torch.all(probe.edge.destinations[1].cpu() == -iteration - 1)
                 assert torch.equal(probe.before_release.cpu(), torch.full(probe.source.shape, float(-iteration - 2)))
-                assert torch.equal(probe.after_close.cpu(), probe.before_reopen.cpu())
     finally:
         torch.npu.synchronize()
 
@@ -62,6 +61,7 @@ def test_20_aiv_decoder_projection_capture(rows, monkeypatch, request):
     probe = CaptureProbe(torch.npu.Stream(), device, main_gate=True)
     edge = probe.edge
     gate = edge.gate
+    gate.compute_windows = frozenset()
     if not gate.supports_decoder_windows:
         pytest.skip(f"qualified tiling requires 910B3 / CANN 8.5.1, found {gate.soc} / {gate.cann}")
     monkeypatch.setattr(windows, "is_forward_context_available", lambda: True)
@@ -83,12 +83,11 @@ def test_20_aiv_decoder_projection_capture(rows, monkeypatch, request):
     torch.npu.synchronize()
     with torch.npu.graph(probe.graph):
         edge.launch(*probe.payload, edge.destinations)
-        projected = torch.ops.vllm.sfa_decode_w8a8(x, weight, scale, None, "q_b", False)
+        projected = torch.ops.vllm.sfa_decode_w8a8(x, weight, scale, None, "o_proj", False)
         activated = torch.ops.vllm.sfa_decode_swiglu(projected)
         edge.join()
         probe.observed.copy_(probe.dest)
-    assert gate.counts["q_b"] == gate.counts["swiglu"] == 1
-    assert gate.counts["dynamic_quant"] == int(rows <= 20)
+    assert dict(gate.counts) == {"drain": 1}
     for value in (1, 3, 7):
         x.normal_(mean=value / 8)
         expected = reference()
@@ -110,8 +109,6 @@ def test_dynamic_copy_windows_same_graph():
     probe = CaptureProbe(torch.npu.Stream(), device, main_gate=True)
     ready = torch.ones(1, dtype=torch.int64, device=device)
     router_ready = torch.ones_like(ready)
-    after_vup = torch.empty_like(probe.dest)
-    after_router = torch.empty_like(probe.dest)
     marker_words = probe.dest.view(torch.int64)[0, :, 0, 0]
     marker = 0x3C003C003C003C00  # Four FP16 ones in a K row.
     acl = ctypes.CDLL("libacl_rt.so")
@@ -140,11 +137,9 @@ def test_dynamic_copy_windows_same_graph():
         edge.launch(*probe.payload, edge.destinations)
         with edge.cube_window("vup"):
             wait_value(marker_words[31], marker)
-        after_vup.copy_(probe.dest)
         ready.copy_(router_ready)
         with edge.cube_window("router"):
             wait_value(marker_words[63], marker)
-        after_router.copy_(probe.dest)
         rc = acl.aclrtValueWrite(ready.data_ptr(), 1, 0, torch.npu.current_stream().npu_stream)
         assert rc == 0
         edge.join()
@@ -158,16 +153,59 @@ def test_dynamic_copy_windows_same_graph():
         if not reopen:
             marker_words[63].fill_(marker)
         probe.graph.replay()
-        # Use the last column to count actual copy writes, independent of the test markers.
-        first, second = (int(snapshot[0, :, 0, -1].cpu().sum()) for snapshot in (after_vup, after_router))
-        assert first % 8 == second % 8 == 0
-        if label == "vup":
-            assert 32 <= first <= second == 64
-        else:
-            assert first == 0 and second == (64 if label == "router" else 0)
+        # A wait on row 31 or 63, when not preset, requires multiple real
+        # pieces under this grant. Inspect K/PE only after the consumer join.
         assert torch.all(edge.destinations[0].cpu() == 1)
         assert torch.all(edge.destinations[1].cpu() == 2)
-        print(f"[SFA_COPY_WINDOWS] {label} vup={first // 8} router={(second - first) // 8} tail={(64 - second) // 8}")
+        print(f"[SFA_COPY_WINDOWS] readiness={label} K_PE=pass")
+
+
+def test_nonblocking_close_releases_foreground_in_same_graph():
+    """Make completion of an admitted piece depend on the instruction after close."""
+    from vllm_ascend.compilation.sfa_retrieval_overlap import CaptureProbe
+
+    torch.npu.set_device(0)
+    probe = CaptureProbe(torch.npu.Stream(), torch.device("npu:0"), main_gate=True)
+    edge, real = probe.edge, probe.edge.transfer
+    limit = edge.gate.word
+    admitted = torch.zeros_like(limit)
+    foreground_ran = torch.zeros_like(admitted)
+    acl = ctypes.CDLL("libacl_rt.so")
+    for fn in (acl.aclrtValueWait, acl.aclrtValueWrite):
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+
+    def submit_value(fn, word):
+        assert fn(word.data_ptr(), 1, 0, torch.npu.current_stream().npu_stream) == 0
+
+    class StalledPiece:
+        def load(self, selected, counts, slots, **kwargs):
+            # Split the single piece at the native GEQ check to make the tail
+            # deterministic. It is admitted before close and finishes afterwards.
+            submit_value(acl.aclrtValueWait, limit)
+            submit_value(acl.aclrtValueWrite, admitted)
+            submit_value(acl.aclrtValueWait, foreground_ran)
+            real.load(selected, counts, slots, max_aiv_cores=kwargs["max_aiv_cores"], pieces=1)
+
+    edge.transfer = StalledPiece()
+    torch.npu.synchronize()
+    with torch.npu.graph(probe.graph):
+        edge.launch(*probe.payload, edge.destinations)
+        with edge.cube_window("vup"):
+            submit_value(acl.aclrtValueWait, admitted)
+        submit_value(acl.aclrtValueWrite, foreground_ran)
+        edge.join()
+        probe.observed.copy_(probe.dest)
+    for value in (1, 7, 3):
+        admitted.zero_()
+        foreground_ran.zero_()
+        probe.source.fill_(value)
+        probe.pe_source.fill_(-value)
+        for plane in edge.destinations:
+            plane.zero_()
+        probe.graph.replay()
+        assert torch.all(probe.observed.cpu() == value)
+        assert torch.all(edge.destinations[1].cpu() == -value)
 
 
 @pytest.mark.parametrize("gated", [False, True], ids=["ordinary", "main_gate"])
@@ -215,7 +253,7 @@ def test_shared_indexer_prefetch_joins_only_its_layer(gated):
             if self.layer == 2:
                 signal(all_done)
 
-    gate = CopyGate(device) if gated else None
+    gate = CopyGate(device, compute_windows=("test_idle_slot",)) if gated else None
     for i in range(3):
         values = torch.arange(64, dtype=torch.float16, device=device).view(1, 64, 1, 1)
         planes = tuple((values + 256 * i + 64 * p).expand(-1, -1, -1, w).contiguous()
@@ -242,8 +280,9 @@ def test_shared_indexer_prefetch_joins_only_its_layer(gated):
         for plane, observed in zip(edges[layer].destinations, snapshots[layer]):
             observed.copy_(plane)
         if layer == 0:
-            wait(all_done)
-            first_boundary.copy_(edges[2].destinations[0])
+            with gate.window("test_idle_slot") if gated else nullcontext():
+                wait(all_done)
+                first_boundary.copy_(edges[2].destinations[0])
 
     with torch.npu.graph(graph):
         group.launch(selected, counts, slots)
@@ -252,7 +291,7 @@ def test_shared_indexer_prefetch_joins_only_its_layer(gated):
                 signal(ready[i])
             edge.join(project, i)
 
-    # The fast replay must finish layers 2/3 within layer 1's QKV window.
+    # The fast replay must finish layers 2/3 within one synthetic grant.
     # The slow replay withholds each later transfer until the preceding QKV returns.
     for early, shift, count in ((True, 5, 64), (False, 11, 29), (True, 7, 1), (False, 3, 0)) * 2:
         ready.fill_(int(early))
@@ -275,7 +314,7 @@ def test_shared_indexer_prefetch_joins_only_its_layer(gated):
                     boundary = expected if early else torch.full_like(expected, -1)
                     torch.testing.assert_close(first_boundary.cpu(), boundary, rtol=0, atol=0)
     print(f"[SHARED_PREFETCH_ORDER] gated={gated} first_QKV_started_with_BC_pending=pass "
-          "BC_finished_inside_one_first_QKV_window=pass replays=8")
+          "BC_finished_inside_one_explicit_window=pass replays=8")
 
 
 @contextmanager
@@ -338,7 +377,7 @@ def test_shared_indexer_prefetch_effect(request):
                     w.check(tokens, misses)
                     b_rows, c_rows = (ready_rows(early, final) for early, final in zip(snapshots, w.observed[2:]))
                     if grouped:
-                        assert c_rows == 0 or b_rows == w.requests * misses  # B precedes C on one FIFO.
+                        assert (b_rows, c_rows) == (0, 0)  # The strict A drain admits only A.
                         progress.append((b_rows, c_rows))
                     else:
                         assert (b_rows, c_rows) == (0, 0)  # Neither transfer has been submitted at A's QKV.

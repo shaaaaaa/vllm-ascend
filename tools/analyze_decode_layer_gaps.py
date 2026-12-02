@@ -219,6 +219,12 @@ def grouped_copy_waits(path, replay_limits, layers, pieces):
             if write.kind == "MEM_WRITE_VALUE" and signal.kind == "NOTIFY_RECORD"
             and t.kind in {"CAPTURE_WAIT", "EVENT_WAIT"}
         ]
+        if not gated:
+            gated = [
+                wait for opening, wait, closing in zip(main, main[1:], main[2:])
+                if opening.kind == closing.kind == "MEM_WRITE_VALUE" and wait.kind in {"CAPTURE_WAIT", "EVENT_WAIT"}
+                and opening.task + 1 == wait.task == closing.task - 1
+            ]
         waits = gated or all_waits
         if len(waits) != len(batches):
             raise ValueError(f"{path}: expected {len(batches)} consumer waits, found {len(all_waits)} wait tasks "
@@ -245,6 +251,14 @@ def cube_window_type(row):
 def copy_window_controls(cubes, events, norm, consumer_sfa):
     """Find device open/close pairs. Empty windows are valid on any replay."""
     t = norm.task
+    # The gated query-first path may have an HCCL wait between norm and the
+    # drain. Only the consumer's wait is bracketed by two stream-value writes.
+    for tid in range(t + 1, consumer_sfa.task):
+        opening = events.get(("MEM_WRITE_VALUE", tid - 1))
+        closing = events.get(("MEM_WRITE_VALUE", tid + 1))
+        wait = events.get(("CAPTURE_WAIT", tid)) or events.get(("EVENT_WAIT", tid))
+        if opening and wait and closing:
+            return {"tail": (opening[1], closing[1], closing[0])}, wait
     if ("MEM_WRITE_VALUE", t + 1) in events and ("NOTIFY_WAIT", t + 2) in events:
         t += 2  # Close the input norm's own admission before the consumer drain.
     tail_open = events.get(("NOTIFY_RECORD", t + 2))
@@ -385,12 +399,12 @@ def read_controls(path, pid, stream, stages, wanted, copy_streams):
         a = ev.get("args") or {}
         kind = a.get("Task Type")
         queue = int(a.get("Physic Stream Id", ev["tid"]))
-        side_done = kind == "CAPTURE_RECORD" and queue in copy_streams
+        side_done = kind in {"CAPTURE_RECORD", "EVENT_RECORD"} and queue in copy_streams
         if kind not in CONTROL or (queue != stream and not side_done):
             continue
         task = int(a.get("Task Id", -1))
         if not side_done and (kind, task) not in wanted and kind not in {
-            "CAPTURE_RECORD", "MEM_WRITE_VALUE", "NOTIFY_WAIT", "NOTIFY_RECORD",
+            "CAPTURE_RECORD", "CAPTURE_WAIT", "EVENT_WAIT", "MEM_WRITE_VALUE", "NOTIFY_WAIT", "NOTIFY_RECORD",
         }:
             continue
         start = ns(ev["ts"])
@@ -428,12 +442,14 @@ def indexer_trains(norms, sfas, root_copies, side_copies, events, done_records, 
         return {}
     if len({r.stream for r in side_copies}) != 1:
         raise ValueError("shared indexer trace requires one copy FIFO for this replay")
-    record_distance = 2 if any(window_join for _, window_join in windows.values()) else 1
     trains, pieces = [], []
-    for copy in side_copies:
+    for index, copy in enumerate(side_copies):
         pieces.append(copy)
-        # The ungated record follows the kernel. A gated kernel first returns the Notify.
-        done = done_records.get((copy.stream, copy.task + record_distance))
+        # Ungated and write-only admissions record immediately. Old gates
+        # return their Notify first.
+        done = done_records.get((copy.stream, copy.task + 1))
+        if done is None and (index + 1 == len(side_copies) or side_copies[index + 1].task > copy.task + 2):
+            done = done_records.get((copy.stream, copy.task + 2))
         if done and copy.stop <= done[1] + 1000:
             trains.append((pieces, done))
             pieces = []

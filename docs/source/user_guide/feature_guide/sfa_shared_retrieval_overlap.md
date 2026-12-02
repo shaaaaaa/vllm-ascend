@@ -61,8 +61,8 @@ export VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE=1
 The earlier `VLLM_ASCEND_SFA_PREFETCH_MOE_GATE=1` spelling also selects this
 schedule. An explicit `MAIN_GATE` value takes precedence. Update both
 vLLM-Ascend and LMCache-Ascend on `dev-lmy`, rebuild the LMCache-Ascend
-native extension and restart D. The gate uses CANN 8.5.1 stream values and
-a single-consumer Notify.
+native extension and restart D. The gate uses CANN 8.5.1 stream-value writes
+and waits.
 
 In the default one-layer schedule, the graph forks after producer SFA. The transfer submits its entire
 ordered list of K/PE kernels in one native call at capture. Each replay
@@ -71,29 +71,19 @@ gate enabled, the default is 8 pieces per transfer, configurable with
 `VLLM_ASCEND_SFA_PREFETCH_PIECES`. An explicit value of 1 selects one
 indivisible kernel. The default for ordinary overlap is one.
 
-The main queue releases the device token around the native V-up GEMM, after
-any explicit input transpose and before O-projection quantization. A tagged
-FP32 MoE router opens a second window around its bias-free GEMM, after the
-input Cast and before any output Cast or top-k. A dense FFN has only the V-up
-window. Other paths drain whatever remains at the next layer's consumer,
-after its input norm and before its first KV access.
+With strict admission, a consumer opens the FIFO only through its own layer
+and waits on its completion event. The captured GLM attention, MoE, GEMM,
+vector and HCCL operators have no proactive copy grants. This includes O
+projection and the shared-expert up/down GEMMs, which also access local HBM.
+On gated DCP query-first consumers the existing asynchronous query AllGather
+rejoins the main stream before this layer's KV drain.
 
-Each side kernel waits for an open word and takes the Notify token before
-starting. Completion returns that token to the device. A long window can use
-many consecutive pieces. The main stream closes the word and reacquires
-the token before starting protected compute. Even a piece that already
-passed the word check must own the token to start. Closing can wait for
-the residual of one admitted piece. At the consumer, the main stream opens
-the gate and joins the whole train. The final close restores the initial
-state for the next edge or replay. All admission checks execute on device.
-
-The previously captured GLM-5.3 rank-0 trace has 36 complete 78-layer
-replays and 57 outgoing edges per replay, including 56 MoE layers and one
-dense layer. It identifies the Cube GEMMs that can overlap copy. The capture
-log reports the actual window counts on the running model. The profile
-summary reports how many side kernels ran in each window, close latency
-and overlap with protected foreground and HCCL AIV tasks. See the
-[decode benchmark](../../../../tools/bench_decode_copy_scheduling.md).
+A single graph-owned device word admits the FIFO through a consumer ordinal.
+Zero closes admission. Each piece waits for its ordinal before launching.
+Closing submits one stream-value write. The next foreground instruction can
+run while a previously admitted piece finishes. A single ordered copy stream
+bounds that tail to one piece. Each KV read follows the corresponding layer's
+done event. Stream-value checks and writes replay on device.
 
 ### Producer and consumer
 
@@ -118,16 +108,10 @@ layer's own source pointers and KV planes. Each layer waits on its own event
 before its first QKV write. The next full indexer starts a new group. Each
 eligible decode step replays one captured target graph.
 
-With `VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE=1`, V-up, router and the shared
-consumer's fused QKV projection each release the entire copy FIFO. At A's
-QKV entry the main stream opens the gate and waits only for `done A`.
-B and C keep their grant throughout A's projection. A slow B allows A
-to compute immediately once A's KV is ready. A sufficiently fast B and C
-can both finish within A's QKV window. The gate closes before Q layernorm,
-RoPE, SFA and MoE. A close can wait for the residual of one admitted piece.
-The entire FIFO shares one admission word and one Notify per graph key,
-with one open and one close per window at every group depth. Each layer
-uses its existing persistent KV planes.
+With the main gate enabled, the indexer submits A, B and C together. A's
+consumer drain writes 1, waits for A, then writes zero. B and C use limits 2
+and 3 at their respective consumers. These limits keep future-layer pieces
+out of a mandatory drain. Every layer uses its own persistent KV planes.
 Partially eligible groups keep their existing adjacent-layer schedule.
 Setting `VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER=0` selects that comparison
 for all groups. This switch defaults to 0.

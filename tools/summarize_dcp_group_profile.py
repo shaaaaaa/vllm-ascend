@@ -529,6 +529,19 @@ def gate_pairs(main, labels):
     # and their last close precedes the final consumer's ungated router.
     first = next(t.stop for t in main if is_copy(t))
     last = max(t.stop for t in main if t.kind not in CONTROL)
+    # Strict serving emits a layer limit, its KV event wait, then zero.
+    # Represent the absent Notify with a zero-duration endpoint, so the
+    # write costs remain in the control ledger and close_wait stays zero.
+    scoped = [
+        (op, cl) for op, wait, cl in zip(main, main[1:], main[2:])
+        if first <= op.start < last and op.kind == cl.kind == "MEM_WRITE_VALUE" and wait.kind in WAITS
+        and op.task + 1 == wait.task == cl.task - 1
+    ]
+    if scoped and all(name == "drain" for _, name in labels):
+        if len(scoped) != len(labels):
+            raise ValueError(f"{len(scoped)} layer-scoped drain triples for {len(labels)} capture labels")
+        return [(layer, name, op, op, cl, cl._replace(start=cl.stop))
+                for (layer, name), (op, cl) in zip(labels, scoped, strict=True)]
     writes = [
         i
         for i, (t, n) in enumerate(zip(main, main[1:]))

@@ -123,7 +123,7 @@ def test_merge_releases_copy_after_pack_before_exchange_wait(runtime, failure):
 
 @pytest.mark.parametrize("gated", [False, True])
 @pytest.mark.parametrize("exchange_fails", [False, True])
-def test_grouped_gate_admits_only_the_exchange(runtime, gated, exchange_fails):
+def test_strict_group_leaves_exchange_and_combine_closed(runtime, gated, exchange_fails):
     module, log = runtime
     gate = module.CopyGate("cpu")
     gate.pending = 3
@@ -135,7 +135,7 @@ def test_grouped_gate_admits_only_the_exchange(runtime, gated, exchange_fails):
         log.append("pack")
 
     def collective(recv, send, *, group):
-        assert group == "dcp" and gate.open == gated
+        assert group == "dcp" and not gate.open
         log.append("exchange")
         if exchange_fails:
             raise RuntimeError("exchange failed")
@@ -159,10 +159,10 @@ def test_grouped_gate_admits_only_the_exchange(runtime, gated, exchange_fails):
     with pytest.raises(RuntimeError, match="exchange failed") if exchange_fails else nullcontext():
         result = merge(partial, stats, stats, "dcp", queued_gate=gate if gated else None)
         assert result.eq(7).all()
-    expected = ["pack", ("gate", True), "exchange", ("gate", False)] if gated else ["pack", "exchange"]
+    expected = ["pack", "exchange"]
     assert log == expected + ([] if exchange_fails else ["combine"])
     assert not gate.open and gate.pending == 3
-    assert gate.counts["dcp_all_to_all"] == int(gated)
+    assert not gate.counts
 
 
 @pytest.mark.parametrize("enabled", [False, True])
