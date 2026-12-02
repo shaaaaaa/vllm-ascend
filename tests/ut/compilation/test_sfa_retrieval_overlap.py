@@ -575,6 +575,19 @@ def test_gate_rejects_overlapping_edges_duplicate_and_nested_windows(runtime):
     second.join()
 
 
+def test_auxiliary_router_cannot_change_main_stream_admission(runtime):
+    module, _ = runtime
+    data = torch.zeros(8)
+    gate = module.CopyGate(data.device, compute_windows=("router",))
+    edge = module.RetrievalEdge(torch.npu.Stream(), NS(load=Mock()), (data,), pieces=8, gate=gate)
+    edge.launch(data, data, data, (data,))
+    with torch.npu.stream(torch.npu.Stream()), edge.cube_window("router"):
+        assert not gate.open
+    with edge.cube_window("router"):
+        assert gate.open
+    edge.join()
+
+
 @pytest.mark.parametrize("gated", [False, True])
 @pytest.mark.parametrize("key", [Key(), Key(query_profile="fixed")])
 @pytest.mark.parametrize("limit", [0, 24])

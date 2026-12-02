@@ -56,7 +56,7 @@ def decoder(capture_runtime, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.parametrize("name", ["o_proj", "shared_up", "shared_down"])
-def test_strict_default_leaves_projection_and_reduce_closed(decoder, capture_runtime, name):  # noqa: F811
+def test_unqualified_device_leaves_projection_and_reduce_closed(decoder, capture_runtime, name):  # noqa: F811
     windows, _, calls, _ = decoder
     gate = capture_runtime[0].CopyGate("cpu")
     gate.pending, gate.free_aiv = 3, 20
@@ -65,6 +65,55 @@ def test_strict_default_leaves_projection_and_reduce_closed(decoder, capture_run
     windows.w8a8_with_gate(gate, x, weight, torch.ones(64, dtype=x.dtype), None, name, True)
     assert calls == [("quant", False), ("matmul", False), ("reduce", False)]
     assert not gate.counts
+
+
+@pytest.mark.parametrize("name", ["o_proj", "shared_up", "shared_down", "qkv", "q_b", "dense_up"])
+def test_serving_policy_opens_only_qualified_gemm_body(decoder, capture_runtime, monkeypatch, name):  # noqa: F811
+    windows, gate, calls, _ = decoder
+    module = capture_runtime[0]
+    assert gate.supports_decoder_windows
+    monkeypatch.setattr(module.CopyGate, "supports_decoder_windows", property(lambda self: True))
+    gate.compute_windows = module.CopyGate("cpu").compute_windows
+    assert {"dcp_all_to_all", "vup", "router", "k_up", "shared_input_waits"} <= gate.compute_windows
+    assert gate.compute_windows.isdisjoint({"dynamic_quant", "shared_activation_wait", "swiglu", "tp_allgather"})
+    x = torch.ones((32, 128), dtype=torch.bfloat16)
+    weight = torch.ones((128, 64), dtype=torch.int8)
+    result = windows.sfa_decode_w8a8(x, weight, torch.ones(64, dtype=x.dtype), None, name, True)
+    torch.testing.assert_close(result, torch.full((32, 64), 512, dtype=x.dtype))
+    admitted = name != "dense_up"
+    expected = [("quant", False), ("matmul", admitted), ("reduce", False)]
+    assert [e for e in calls if e[0] != "gate"] == expected
+    assert [e[1] for e in calls if e[0] == "gate"] == ([1, 0] if admitted else [])
+
+
+@pytest.mark.parametrize("events_only", [False, True])
+def test_eight_piece_benchmark_compares_both_shared_expert_policies(
+    decoder, capture_runtime, monkeypatch, events_only,  # noqa: F811
+):
+    windows, gate, _, native = decoder
+    module = capture_runtime[0]
+    gate.compute_windows = module.EVENT_WINDOWS if events_only else module.DECODE_WINDOWS
+    monkeypatch.setitem(sys.modules, "vllm_ascend.compilation.sfa_copy_windows", windows)
+    observed = []
+    stream = torch.npu.current_stream()
+    events = [torch.npu.Event(enable_timing=False) for _ in range(3)]
+    monkeypatch.setattr(stream, "wait_event", lambda event: observed.append((events.index(event), gate.open)))
+
+    def project(name):
+        def run(x):
+            with gate.window(name):
+                observed.append((name, gate.open))
+                return x + 1, None
+        return run
+
+    monkeypatch.setattr(native, "npu_swiglu", lambda x: observed.append(("swiglu", gate.open)) or x * 2, raising=False)
+    pipe = NS(shared_experts=[(project("shared_up"), project("shared_down"))], shared_events=[events])
+    run = extract(ROOT / "benchmarks/ops/benchmark_sfa_dcp_grouped_prefetch.py", "shared_expert_forward",
+                  {"torch": torch, "nullcontext": nullcontext})
+    assert run(pipe, 0, 3) == 9
+    assert all(event.recorded for event in events)
+    assert observed == [(0, True), (1, True), ("shared_up", not events_only), (2, events_only),
+                        ("swiglu", False), ("shared_down", not events_only)]
 
 
 @pytest.mark.parametrize(

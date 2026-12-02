@@ -55,7 +55,9 @@ def test_real_precompute_moves_query_and_rope_before_cache_write(query_first):
         skip_topk=True,
         shared_resident_plan=NS(active=True, reads=plan),
         exec_kv=kv,
-        _q_proj_and_k_up_proj=lambda x: events.append("q_projection") or (q, r),
+        _q_proj_and_k_up_proj=lambda x, prefetch_pending=False: (
+            events.append("q_projection_with_gate" if prefetch_pending else "q_projection") or (q, r)
+        ),
         rope_single=lambda *args: events.append("q_rope") or r,
     )
 
@@ -74,7 +76,7 @@ def test_real_precompute_moves_query_and_rope_before_cache_write(query_first):
     )
     assert all(torch.equal(a, b) for a, b in zip(result, (q, r, *plan)))
     assert events == (
-        ["qkv", "q_norm", "q_projection", "q_rope", "gather", "h2d_join", "kv_write"]
+        ["qkv", "q_norm", "q_projection_with_gate", "q_rope", "gather", "h2d_join", "kv_write"]
         if query_first
         else ["qkv", "q_norm", "kv_write", "q_projection", "q_rope", "gather"]
     )

@@ -287,8 +287,15 @@ def merge_sfa_dcp(
     cores = get_vectorcore_num()
     _pack[(min(rows * heads, cores),)](partial, maximum, total, send, rows, heads, local_heads, value_dim)
     if prefetch is None:
-        # The collective orders its completion on the calling stream.
-        with queued_gate.window("dcp_all_to_all") if queued_gate is not None else nullcontext():
+        # Bounds of the paired TP4/DCP4 GLM run. Only the HCCL exchange
+        # occupies this window. The vector pack and combine run outside it.
+        exchange_window = (
+            queued_gate is not None and queued_gate.pending and queued_gate.local_tp4
+            and queued_gate.free_aiv >= 20 and world == 4 and heads == 64
+            and rows <= 32 and partial.dtype == torch.bfloat16
+            and queued_gate.main_stream == torch.npu.current_stream()
+        )
+        with queued_gate.window("dcp_all_to_all") if exchange_window else nullcontext():
             dist.all_to_all_single(recv, send, group=group)
     else:
         # Submit before recording the copy-stream start, but do not join yet:

@@ -60,8 +60,10 @@ CANN 8.5.1, each D copy kernel defaults to a maximum of 20 AIVs.
 The startup line `SFA main-path gate captured` includes the copy cap, SoC,
 CANN version and a `windows` count for each foreground kernel admitted in that graph.
 
-For the GLM-5.3 BF16 decode path the default gate isolates foreground
-compute, HCCL and local HBM traffic. The indexer can queue A/B/C together.
+For the GLM-5.3 BF16 decode path on 910B3/CANN 8.5.1 the default gate opens
+during qualified GEMMs and the small local DCP4 attention AllToAll.
+Input quantization, routed experts and TP collectives run with admission closed.
+The indexer can queue A/B/C together.
 Each consumer admits the FIFO only through its own layer and waits for
 that layer's K/PE completion. The main queue closes with a device write
 and continues immediately. A piece that passed its check before close may
@@ -70,7 +72,7 @@ finish alongside the next foreground operation.
 For the shared-indexer comparison, keep the main gate and piece count fixed
 and switch `VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER` from 0 to 1 on D.
 The layer CSV's `indexer_layer_for_next` identifies the layer that queued
-each consumer. The normal strict capture reports consumer drains. The
+each consumer. The capture reports grants and layer-scoped consumer drains. The
 startup and protocol tests use named synthetic compute windows to verify
 multiple admissions, nonblocking close and graph replay.
 

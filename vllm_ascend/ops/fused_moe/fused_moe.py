@@ -734,9 +734,8 @@ class AscendSharedFusedMoE(SharedFusedMoE, AscendFusedMoE):
                 hidden_states = self._prepare_shared_expert_input(hidden_states)
                 maybe_wait_event(fused_moe_evts.before_dispatch)
             part1_out = self._shared_experts_part1(hidden_states)
-            # The second, shorter wait is also isolated. The two control
-            # slots together are shorter than one layer's observed KV demand.
-            activation_wait = wait_gate is not None and fused_moe_evts.before_combine is not None
+            activation_wait = (wait_gate is not None and "shared_activation_wait" in wait_gate.compute_windows
+                               and fused_moe_evts.before_combine is not None)
             with wait_gate.window("shared_activation_wait") if activation_wait else nullcontext():
                 maybe_wait_event(fused_moe_evts.before_combine)
             shared_out = self._shared_experts_part2(hidden_states, part1_out, tp_reduce=combined)

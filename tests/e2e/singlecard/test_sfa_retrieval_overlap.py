@@ -363,7 +363,16 @@ def test_shared_indexer_prefetch_effect(request):
                 w.snapshot_layer(layer, targets)
 
         w.set_payload(1)
-        checks = [w.capture(True, multi_layer=grouped, after_first_qkv=observe_after_a) for grouped in (False, True)]
+        checks = []
+        for grouped, gate in ((False, w.edges[0].gate), (True, w.group.edges[0].gate)):
+            # A snapshot of B/C while their side writes are eligible would
+            # race with those writes. Isolate the drain in this control graph.
+            serving_windows = gate.compute_windows
+            try:
+                gate.compute_windows = frozenset()
+                checks.append(w.capture(True, multi_layer=grouped, after_first_qkv=observe_after_a))
+            finally:
+                gate.compute_windows = serving_windows
         timed = [w.capture(True, multi_layer=grouped) for grouped in (False, True)]
         for misses in (1, 410, 4096):
             progress = []
@@ -385,7 +394,8 @@ def test_shared_indexer_prefetch_effect(request):
             timing = paired_graph_times(*timed)
             b, c = (int(statistics.median(column)) for column in zip(*progress))
             print(f"[SHARED_PREFETCH_EFFECT] misses_per_request={misses} "
-                  f"B_ready_at_A_close={b}/{w.requests * misses} C_ready_at_A_close={c}/{w.requests * misses} "
+                  f"drain_only_B_ready_at_A_close={b}/{w.requests * misses} "
+                  f"drain_only_C_ready_at_A_close={c}/{w.requests * misses} "
                   f"adjacent_us={timing['adjacent_us']:.1f} grouped_us={timing['grouped_us']:.1f} "
                   f"paired_saved_us={timing['paired_saved_us']:+.1f} "
                   f"grouped_faster_pairs={timing['grouped_faster_pairs']}/{timing['pairs']}", flush=True)

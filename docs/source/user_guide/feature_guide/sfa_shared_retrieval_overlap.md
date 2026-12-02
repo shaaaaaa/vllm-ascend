@@ -71,12 +71,30 @@ gate enabled, the default is 8 pieces per transfer, configurable with
 `VLLM_ASCEND_SFA_PREFETCH_PIECES`. An explicit value of 1 selects one
 indivisible kernel. The default for ordinary overlap is one.
 
-With strict admission, a consumer opens the FIFO only through its own layer
-and waits on its completion event. The captured GLM attention, MoE, GEMM,
-vector and HCCL operators have no proactive copy grants. This includes O
-projection and the shared-expert up/down GEMMs, which also access local HBM.
-On gated DCP query-first consumers the existing asynchronous query AllGather
-rejoins the main stream before this layer's KV drain.
+On 910B3 with CANN 8.5.1, native V-up, K-up, the FP32 router and qualified
+W8A8 GEMMs (QKV-A, Q-b, O, shared expert up/down) admit the pending FIFO.
+The input quantization, TP collectives and routed experts run with admission
+closed. Two adjacent capture-event waits before the shared expert share one
+grant. The local TP4/DCP4 BF16 exchange also admits copy for 64 heads and
+up to 32 query rows with at least 20 free AIVs. Its vector pack and combine
+run outside the grant. Set `VLLM_ASCEND_SFA_COPY_MAX_AIV_CORES=20` on D
+for the tested split. A consumer's mandatory drain admits only through its
+own layer. On query-first consumers the query AllGather rejoins the main
+stream before the KV drain.
+
+The eight-piece four-card test alternates event-only and compute admission
+on the same four-layer workload, miss IDs and KV addresses. It includes the
+real DCP attention, projections, FP32 router, shared-expert MLP and TP
+collectives. Routed-expert dispatch, expert computation and combine are outside
+this benchmark. It reports the slowest rank per replay, paired time saved
+per group and the count of faster pairs.
+
+```bash
+GLOO_SOCKET_IFNAME=lo python -m torch.distributed.run --nnodes=1 --nproc-per-node=4 \
+  --master-addr=127.0.0.1 --master-port=29517 --module pytest -q -s \
+  --confcutdir=tests/e2e/multicard -o addopts= \
+  tests/e2e/multicard/test_sfa_dcp_query_first_npu.py::test_dcp4_eight_piece_window_pair
+```
 
 A single graph-owned device word admits the FIFO through a consumer ordinal.
 Zero closes admission. Each piece waits for its ordinal before launching.

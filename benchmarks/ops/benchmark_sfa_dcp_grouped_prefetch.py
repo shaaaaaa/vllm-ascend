@@ -21,6 +21,7 @@ from benchmark_sfa_target_preparation import BLOCK, LATENT, QUERY_ROWS, ROPE, TO
 
 MODES = ("serial", "adjacent", "grouped_no_a2a_window", "grouped_gate", "adjacent_16", "grouped_gate_1")
 COPY_MODES = ("copy_1", "copy_16", "copy_16_token", "copy_16_plan_token")
+WINDOW_PAIR = ("grouped_8_events", "grouped_8_compute")
 CORES, PIECES = 20, 16
 LAYERS = ("indexer", "A", "B", "C")
 
@@ -30,6 +31,7 @@ class LayerValues(NamedTuple):
     projection: torch.Tensor  # TP sum in the timed graph, local contribution in the reference graph.
     hidden: torch.Tensor
     router: torch.Tensor
+    shared: torch.Tensor | None = None  # Reduced shared expert in timed arms, local result in the reference.
 
 
 def workload_inputs(requests, history, new_per_query=205):
@@ -107,8 +109,13 @@ class QuantizedProjection:
 
 
 class GroupPipeline(QueryFirstPipeline):
-    def __init__(self, args, inputs, sources, dcp_group):
-        from vllm_ascend.compilation.sfa_retrieval_overlap import CopyGate, RetrievalEdge, SharedPrefetchGroup
+    def __init__(self, args, inputs, sources, dcp_group, *, include_shared=False):
+        from vllm_ascend.compilation.sfa_retrieval_overlap import (
+            EVENT_WINDOWS,
+            CopyGate,
+            RetrievalEdge,
+            SharedPrefetchGroup,
+        )
 
         super().__init__(args, inputs, sources[0], dcp_group, candidate=False)
         for layer, transfer in enumerate(self.transfers):
@@ -125,6 +132,9 @@ class GroupPipeline(QueryFirstPipeline):
                     yield
 
         self.gate = BenchmarkGate(self.device)
+        self.gate.local_tp4 = True  # The fixture creates both communicators on this four-card server.
+        self.serving_windows = self.gate.compute_windows
+        self.event_windows = EVENT_WINDOWS
         self.gate.order = []
         self.window_order = {}
 
@@ -136,6 +146,7 @@ class GroupPipeline(QueryFirstPipeline):
         self.adjacent_16 = edges(PIECES)
         self.prefetch = SharedPrefetchGroup(edges(PIECES, self.gate), self.workspace.miss_tokens.shape[1])
         self.prefetch_one = SharedPrefetchGroup(edges(1, self.gate), self.workspace.miss_tokens.shape[1])
+        self.prefetch_eight = SharedPrefetchGroup(edges(8, self.gate), self.workspace.miss_tokens.shape[1])
         assert self.prefetch.copy_plan is not None
         for impl in self.projectors:
             impl.qkv = QuantizedProjection(impl.qkv, "qkv")
@@ -146,6 +157,51 @@ class GroupPipeline(QueryFirstPipeline):
         self.router = [
             torch.randn(args.experts, args.hidden_size, generator=rng).to(self.device) for _ in self.projectors
         ]
+        self.shared_experts = []
+        self.shared_events = []
+        self.reference_shared = []
+        if include_shared:
+            assert args.shared_width > 0 and args.shared_width % 4 == 0
+            local_width = args.shared_width // 4
+            rng = torch.Generator().manual_seed(711 + args.rank)
+
+            def projection(name, inputs, outputs):
+                weight = (torch.randn(outputs, inputs, generator=rng) * inputs**-0.5).to(
+                    device=self.device, dtype=torch.bfloat16
+                )
+                return QuantizedProjection(SimpleNamespace(weight=weight), name)
+
+            initial_hidden = next(iter(self.frame_inputs.values()))[0]
+            for _ in self.projectors:
+                self.shared_experts.append((
+                    projection("shared_up", args.hidden_size, 2 * local_width),
+                    projection("shared_down", local_width, args.hidden_size),
+                ))
+                self.shared_events.append(tuple(torch.npu.Event(enable_timing=False) for _ in range(3)))
+                self.reference_shared.append(torch.zeros_like(initial_hidden))
+
+    def shared_expert_forward(self, layer, hidden):
+        import torch_npu
+
+        from vllm_ascend.compilation.sfa_copy_windows import current_gate
+
+        # Model the three same-stream events consumed by the shared expert.
+        # The routed expert kernels between their records are outside this
+        # four-layer fixture. Both arms record and consume the same events.
+        stream = torch.npu.current_stream()
+        routed, dispatch, combine = self.shared_events[layer]
+        for event in (routed, dispatch, combine):
+            event.record(stream)
+        gate = current_gate("shared_input_waits")
+        with gate.window("shared_input_waits") if gate is not None else nullcontext():
+            stream.wait_event(routed)
+            stream.wait_event(dispatch)
+        up, down = self.shared_experts[layer]
+        expanded = up(hidden)[0]
+        gate = current_gate("shared_activation_wait")
+        with gate.window("shared_activation_wait") if gate is not None else nullcontext():
+            stream.wait_event(combine)
+        return down(torch_npu.npu_swiglu(expanded))[0]
 
     def forward_group(self, mode, frame, *, reference_hidden=None):
         from vllm.forward_context import override_forward_context
@@ -155,8 +211,13 @@ class GroupPipeline(QueryFirstPipeline):
         from vllm_ascend.ops.triton.sfa_dcp import execute_sfa_dcp
         from vllm_ascend.patch.worker.patch_unquantized_gemm import sfa_router_gemm
 
-        grouped = mode in ("grouped_gate", "grouped_no_a2a_window", "grouped_gate_1")
+        grouped = mode in ("grouped_gate", "grouped_no_a2a_window", "grouped_gate_1", *WINDOW_PAIR)
         group = self.prefetch_one if mode == "grouped_gate_1" else self.prefetch
+        if mode in WINDOW_PAIR:
+            group = self.prefetch_eight
+        # This Python selection runs during warmup/capture. Both paired arms
+        # replay exactly the same inputs, destinations, descriptor and slice count.
+        self.gate.compute_windows = self.event_windows if mode == WINDOW_PAIR[0] else self.serving_windows
         adjacent = {"adjacent": self.adjacent, "adjacent_16": self.adjacent_16}
         edges = group.edges if grouped else adjacent.get(mode, ())
         router_edges = {str(i): edge for i, edge in enumerate(edges)} if grouped else {}
@@ -212,11 +273,17 @@ class GroupPipeline(QueryFirstPipeline):
                     # Replay the router and the next layer on the observed residual.
                     hidden = reference_hidden[layer]
                 logits = sfa_router_gemm(hidden.float(), self.router[layer], str(layer))
-                results.append(LayerValues(attention, projected, hidden, logits))
+                shared = None
+                if self.shared_experts:
+                    shared = self.shared_expert_forward(layer, hidden)
+                    if reference_hidden is None:
+                        dist.all_reduce(shared)
+                results.append(LayerValues(attention, projected, hidden, logits, shared))
+                if shared is not None:
+                    hidden = hidden + (shared if reference_hidden is None else self.reference_shared[layer])
         assert all(not edge.pending_join for edge in edges)
         if grouped:
             assert self.gate.pending == 0 and not self.gate.open
-            assert all(not edge.windows_used for edge in edges)
         return results, (q, rope, topk, selected, counts, slots)
 
     def capture_group(self, mode, frame, *, reference_hidden=None):
@@ -229,9 +296,18 @@ class GroupPipeline(QueryFirstPipeline):
         with torch.npu.graph(graph):
             results, payload = self.forward_group(mode, frame, reference_hidden=reference_hidden)
         self.window_order[mode] = list(self.gate.order)
-        if mode in ("grouped_no_a2a_window", "grouped_gate", "grouped_gate_1"):
+        if mode in ("grouped_no_a2a_window", "grouped_gate", "grouped_gate_1", *WINDOW_PAIR):
             windows = self.gate.counts - prior
-            assert dict(windows) == {"drain": 3}
+            assert windows["drain"] == 3 and windows.keys() <= self.gate.compute_windows | {"drain"}
+            if "vup" in self.gate.compute_windows:
+                assert windows["vup"] == windows["router"] == 3
+            if mode in WINDOW_PAIR:
+                assert windows["shared_input_waits"] == 3
+                assert windows["shared_activation_wait"] == (3 if mode == WINDOW_PAIR[0] else 0)
+                assert windows["shared_up"] == windows["shared_down"] == (3 if mode == WINDOW_PAIR[1] else 0)
+            exchange = ("dcp_all_to_all" in self.gate.compute_windows and mode != "grouped_no_a2a_window"
+                        and self.args.heads * self.args.dcp_size == 64 and self.tokens <= 32)
+            assert windows["dcp_all_to_all"] == (3 if exchange else 0)
             if mode == "grouped_gate":
                 self.captured_windows = dict(windows)
         return graph, results, payload
@@ -309,10 +385,13 @@ def check_replay(pipeline, mode, arm, prime, expected, reference, reference_hidd
             stage = f"{LAYERS[layer]}.KV"
             assert Pipeline.check_transfer(pipeline, caches=caches, source_layer=layer) == counts
         stage = "snapshot"
-        actual = [LayerValues(*(t.cpu() for t in layer)) for layer in results]
+        actual = [LayerValues(*(None if t is None else t.cpu() for t in layer)) for layer in results]
         actual_plan = Pipeline.snapshot(pipeline, include_cache=False)
         for buf, layer in zip(reference_hidden, results, strict=True):
             buf.copy_(layer.hidden)
+        if actual[0].shared is not None:
+            for buf, layer in zip(pipeline.reference_shared, results, strict=True):
+                buf.copy_(layer.shared)
     except Exception as exc:
         error = f"rank={dist.get_rank()} mode={mode} stage={stage}: {type(exc).__name__}: {exc}"
     agree_on_error(error, control)
@@ -328,6 +407,11 @@ def check_replay(pipeline, mode, arm, prime, expected, reference, reference_hidd
     local = torch.stack([v.projection.cpu().float() for v in ref_results])
     contributions = [torch.empty_like(local) for _ in range(4)]
     dist.all_gather(contributions, local, group=control)
+    shared_parts = []
+    if actual[0].shared is not None:
+        local_shared = torch.stack([v.shared.cpu().float() for v in ref_results])
+        shared_parts = [torch.empty_like(local_shared) for _ in range(4)]
+        dist.all_gather(shared_parts, local_shared, group=control)
     h = first_hidden
     rounded = []
     try:
@@ -341,6 +425,10 @@ def check_replay(pipeline, mode, arm, prime, expected, reference, reference_hidd
             stage = f"{LAYERS[i]}.router"
             torch.testing.assert_close(observed.router, ref.router.cpu(), rtol=0, atol=0)
             h = observed.hidden
+            if shared_parts:
+                stage = f"{LAYERS[i]}.shared_expert_TP_sum"
+                check_tp4_sum([rank[i] for rank in shared_parts], observed.shared)
+                h = h + observed.shared
         stage = "planner_and_query"
         pipeline.current_outputs = ref_payload
         assert_snapshots(actual_plan, Pipeline.snapshot(pipeline, include_cache=False))
@@ -463,14 +551,14 @@ def profile_breakdown(directory, pipe, prime, graphs, schedule, control):
     agree_on_error(error, control)
 
 
-def measure_graphs(pipe, prime, graphs, control):
+def measure_graphs(pipe, prime, graphs, control, *, experiments=(MODES, COPY_MODES)):
     samples = {mode: [] for mode in graphs}
     start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
     start.record()
     end.record()
     end.synchronize()
     rendezvous = torch.zeros(1, device=pipe.device)
-    for order in balanced_orders(MODES) + balanced_orders(COPY_MODES):
+    for order in itertools.chain.from_iterable(balanced_orders(modes) for modes in experiments):
         for mode in order:
             pipe.reset()
             prime.replay()
@@ -502,7 +590,7 @@ def prior_timings(prior, manifest):
     return samples
 
 
-def run_group_latency(root, control, profile_from=None):
+def run_group_latency(root, control, profile_from=None, *, window_pair_only=False):
     from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
 
     from vllm_ascend.utils import create_hccl_pg_options
@@ -532,6 +620,7 @@ def run_group_latency(root, control, profile_from=None):
         qk_nope=cfg.get("qk_nope_head_dim", 128),
         value_dim=cfg.get("v_head_dim", 256),
         experts=cfg.get("n_routed_experts", 256),
+        shared_width=cfg.get("moe_intermediate_size", 2048) * (cfg.get("n_shared_experts") or 1),
     )
     raw_frames, rows, ends = workload_inputs(args.requests, args.history)
     expected = expected_misses(raw_frames, rank, args.history)
@@ -547,16 +636,21 @@ def run_group_latency(root, control, profile_from=None):
             source = Sources(root, args.requests, args.history, device, layer_id=layer)
             cleanup.callback(source.close)
             pages.append(source)
-        pipe = GroupPipeline(args, (frames, rows.to(device), ends.to(device)), pages, group)
+        pipe = GroupPipeline(args, (frames, rows.to(device), ends.to(device)), pages, group,
+                             include_shared=window_pair_only)
         cleanup.callback(pipe.close)
+        if window_pair_only:
+            agree_on_error(None if pipe.gate.supports_decoder_windows else
+                           f"rank={rank} unqualified compute windows: {pipe.gate.soc} CANN {pipe.gate.cann}", control)
         prime = pipe.capture_group("serial", frames[0])[0]
-        arms = {mode: pipe.capture_group(mode, frames[1]) for mode in MODES}
+        modes = WINDOW_PAIR if window_pair_only else MODES
+        arms = {mode: pipe.capture_group(mode, frames[1]) for mode in modes}
         first_hidden = pipe.frame_inputs[frames[1][0].data_ptr()][0]
         reference_hidden = [first_hidden.clone() for _ in LAYERS]
         reference = pipe.capture_group("serial", frames[1], reference_hidden=reference_hidden)
         first_cpu = first_hidden.cpu()
         failures = []
-        for mode in MODES:
+        for mode in modes:
             try:
                 check_replay(pipe, mode, arms[mode], prime, expected, reference, reference_hidden, first_cpu, control)
             except ReplayParityError as exc:
@@ -566,6 +660,21 @@ def run_group_latency(root, control, profile_from=None):
         local_misses = [None] * 4
         dist.all_gather_object(local_misses, sum(map(len, expected)), group=control)
         assert sum(local_misses) == args.requests * 410
+        graphs = {mode: arm[0] for mode, arm in arms.items()}
+        if window_pair_only:
+            gathered = measure_graphs(pipe, prime, graphs, control, experiments=(WINDOW_PAIR,))
+            if rank == 0:
+                old, new = ([max(pair) for pair in zip(*(r[m] for r in gathered), strict=True)] for m in modes)
+                delta = [1000 * (a - b) for a, b in zip(old, new, strict=True)]
+                print(
+                    f"[DCP_WINDOW_PAIR] TP4/DCP4 pieces=8 AIV={CORES} misses={local_misses} "
+                    f"group_median_ms={statistics.median(old):.3f}->{statistics.median(new):.3f} "
+                    f"paired_mean_saved_us={statistics.mean(delta):+.2f} "
+                    f"paired_median_saved_us={statistics.median(delta):+.2f} "
+                    f"faster_pairs={sum(d > 0 for d in delta)}/{len(delta)} "
+                    f"rank0_grants={pipe.window_order[WINDOW_PAIR[1]]}", flush=True,
+                )
+            return
         if rank == 0:
             print(
                 f"[DCP_PREFETCH] parity=pass TP4/DCP4 requests=16 query_rows=2 group=indexer+A+B+C "
@@ -577,7 +686,6 @@ def run_group_latency(root, control, profile_from=None):
                 flush=True,
             )
 
-        graphs = {mode: arm[0] for mode, arm in arms.items()}
         graphs.update(capture_copy_controls(pipe, arms["grouped_gate"], prime, list(map(len, expected)), control))
         gathered = measure_graphs(pipe, prime, graphs, control) if profile_from is None else None
         if rank == 0 and gathered is not None:

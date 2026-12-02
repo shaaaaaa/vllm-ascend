@@ -121,12 +121,22 @@ def test_merge_releases_copy_after_pack_before_exchange_wait(runtime, failure):
     assert ("combine" in log) == (failure in (None, "combine"))
 
 
-@pytest.mark.parametrize("gated", [False, True])
 @pytest.mark.parametrize("exchange_fails", [False, True])
-def test_strict_group_leaves_exchange_and_combine_closed(runtime, gated, exchange_fails):
+@pytest.mark.parametrize(
+    "rows,heads,world,free_aiv,local,gated,enabled,expected_open",
+    [(32, 64, 4, 20, True, True, True, True), (2, 64, 4, 20, True, True, True, True),
+     (33, 64, 4, 20, True, True, True, False), (32, 64, 4, 19, True, True, True, False),
+     (32, 64, 4, 20, False, True, True, False), (32, 64, 8, 20, True, True, True, False),
+     (32, 32, 4, 20, True, True, True, False), (32, 64, 4, 20, True, False, True, False),
+     (32, 64, 4, 20, True, True, False, False)],
+)
+def test_grouped_exchange_window_excludes_pack_and_combine(
+    runtime, rows, heads, world, free_aiv, local, gated, enabled, expected_open, exchange_fails,
+):
     module, log = runtime
-    gate = module.CopyGate("cpu")
-    gate.pending = 3
+    gate = module.CopyGate("cpu", compute_windows=("dcp_all_to_all",) if enabled else ())
+    gate.pending, gate.local_tp4, gate.free_aiv = 3, local, free_aiv
+    gate.main_stream = torch.npu.current_stream()
     pack, combine = MagicMock(), MagicMock()
 
     def pack_launch(partial, maximum, total, send, *args):
@@ -135,7 +145,7 @@ def test_strict_group_leaves_exchange_and_combine_closed(runtime, gated, exchang
         log.append("pack")
 
     def collective(recv, send, *, group):
-        assert group == "dcp" and not gate.open
+        assert group == "dcp" and gate.open == expected_open
         log.append("exchange")
         if exchange_fails:
             raise RuntimeError("exchange failed")
@@ -150,19 +160,19 @@ def test_strict_group_leaves_exchange_and_combine_closed(runtime, gated, exchang
     combine.__getitem__.return_value = combine_launch
     merge = extract(OPS, "merge_sfa_dcp", {
         "torch": torch, "nullcontext": nullcontext,
-        "dist": NS(get_world_size=lambda _: 4, all_to_all_single=collective),
+        "dist": NS(get_world_size=lambda _: world, all_to_all_single=collective),
         "init_device_properties_triton": lambda: None, "get_vectorcore_num": lambda: 40,
         "_pack": pack, "_combine": combine,
     })
-    partial = torch.zeros(2, 8, 512, dtype=torch.bfloat16)
-    stats = torch.ones(2, 8)
+    partial = torch.zeros(rows, heads, 512, dtype=torch.bfloat16)
+    stats = torch.ones(rows, heads)
     with pytest.raises(RuntimeError, match="exchange failed") if exchange_fails else nullcontext():
         result = merge(partial, stats, stats, "dcp", queued_gate=gate if gated else None)
         assert result.eq(7).all()
     expected = ["pack", "exchange"]
-    assert log == expected + ([] if exchange_fails else ["combine"])
+    assert [e for e in log if isinstance(e, str)] == expected + ([] if exchange_fails else ["combine"])
     assert not gate.open and gate.pending == 3
-    assert not gate.counts
+    assert dict(gate.counts) == ({"dcp_all_to_all": 1} if expected_open else {})
 
 
 @pytest.mark.parametrize("enabled", [False, True])

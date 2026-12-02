@@ -57,6 +57,16 @@ def test_window_gated_dcp_query_first_replay(query_first_world, monkeypatch):
 
 @torch.inference_mode()
 def test_dcp4_grouped_window_latency(query_first_world, monkeypatch, pytestconfig):
+    _run_group_window_latency(query_first_world, monkeypatch, pytestconfig.getoption("--dcp-profile-from"))
+
+
+@torch.inference_mode()
+def test_dcp4_eight_piece_window_pair(query_first_world, monkeypatch):
+    """Same four-rank group and eight-piece FIFO, alternating only admission policy."""
+    _run_group_window_latency(query_first_world, monkeypatch, window_pair_only=True)
+
+
+def _run_group_window_latency(query_first_world, monkeypatch, profile_from=None, *, window_pair_only=False):
     world, control, root = query_first_world
     if world != 4:
         pytest.skip("this comparison uses four TP/DCP ranks")
@@ -70,7 +80,7 @@ def test_dcp4_grouped_window_latency(query_first_world, monkeypatch, pytestconfi
     try:
         torch.set_num_threads(1)
         torch.npu.config.allow_internal_format = True
-        run_group_latency(root, control, pytestconfig.getoption("--dcp-profile-from"))
+        run_group_latency(root, control, profile_from, window_pair_only=window_pair_only)
     finally:
         torch.set_num_threads(threads)
         if internal_format in (b"enable", b"disable"):

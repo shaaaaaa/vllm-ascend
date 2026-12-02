@@ -178,9 +178,9 @@ def test_critical_rank_can_change_between_arms(report):
 
 def test_control_orders_balance_predecessors_and_positions(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "benchmarks/ops"))
-    from benchmark_sfa_dcp_grouped_prefetch import COPY_MODES, MODES, balanced_orders
+    from benchmark_sfa_dcp_grouped_prefetch import COPY_MODES, MODES, WINDOW_PAIR, balanced_orders
 
-    for modes in (MODES, COPY_MODES):
+    for modes in (MODES, COPY_MODES, WINDOW_PAIR):
         orders = balanced_orders(modes)
         assert len(orders) == 12
         for column in zip(*orders, strict=True):

@@ -3942,7 +3942,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             kv_cache = (kv_cache_nope, kv_cache_pe)
         if query_first:
             assert not self.has_indexer and not self.dsa_cp_decoder and query_ready is not None
-            ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
+            # The query-first path joins KV inside query_ready below. The
+            # projection checks the outstanding graph gate before admitting K-up.
+            ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c, prefetch_pending=True)
             q_pe = self.rope_single(q_pe, cos, sin)
             # Submit Q exchange, then join any incoming retrieval before the
             # first cache access below. Q projection itself never reads KV.

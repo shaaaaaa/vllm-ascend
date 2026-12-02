@@ -18,6 +18,15 @@ from typing import Any
 import torch
 import torch_npu
 
+EVENT_WINDOWS = frozenset({"shared_input_waits", "shared_activation_wait"})
+# GLM decode on 910B3. Quantization, HCCL TP reductions and routed expert
+# kernels stay outside these grants. After shared_up, a piece already in
+# flight can finish across before_combine without reopening that short wait.
+DECODE_WINDOWS = frozenset({
+    "dcp_all_to_all", "vup", "o_proj", "router", "shared_input_waits",
+    "shared_up", "shared_down", "qkv", "q_b", "k_up",
+})
+
 
 def _cann_version():
     query = getattr(torch.npu, "get_cann_version", None)
@@ -51,11 +60,6 @@ class CopyGate:
         self.word = torch.zeros(1, dtype=torch.int64, device=device)
         self.native = SparsePrefetchGate(self.word, 1)
         self.admissions = [self.native]
-        # These waits have already been recorded on the main stream. Their
-        # capture points are after the routed experts and their TP gather.
-        self.compute_windows = frozenset(
-            ("shared_input_waits", "shared_activation_wait") if compute_windows is None else compute_windows
-        )
         self.group_limit = 1
         self.pending = 0  # Capture-time number of consumers still using this grant.
         self.main_stream = None
@@ -67,6 +71,9 @@ class CopyGate:
         if torch.device(device).type == "npu":
             self.soc = torch.npu.get_device_name(device)
             self.cann = _cann_version()
+        if compute_windows is None:
+            compute_windows = DECODE_WINDOWS if self.supports_decoder_windows else EVENT_WINDOWS
+        self.compute_windows = frozenset(compute_windows)
 
     @property
     def supports_decoder_windows(self):
@@ -198,7 +205,7 @@ class RetrievalEdge:
     def cube_window(self, name: str):
         if self.gate is None or not self.pending_join or self.window_open or name not in {"vup", "router"}:
             raise RuntimeError(f"unexpected SFA copy window {name!r} in this capture")
-        if name not in self.gate.compute_windows:
+        if name not in self.gate.compute_windows or torch.npu.current_stream() != self.gate.main_stream:
             yield
             return
         if name in self.windows_used or (name == "vup" and "router" in self.windows_used):
