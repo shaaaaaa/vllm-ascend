@@ -148,6 +148,7 @@ class GroupPipeline(QueryFirstPipeline):
         self.mark_joins = False
         if host_dma:
             from lmcache_ascend.v1.npu_connector.host_dma import HostDmaPool
+
             from vllm_ascend import envs
 
             self.dma_pool = HostDmaPool(envs.VLLM_ASCEND_SFA_HOST_PACK_THREADS)
