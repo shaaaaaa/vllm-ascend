@@ -103,8 +103,11 @@ MindStudio profiles. The graph runs GLM-shaped projections, sparse attention,
 shared experts and TP/DCP communication. Measure routed MoE and service TPOT
 on the full model.
 
-The CPU microbenchmark uses 1,592 rank-local misses per layer, equal-work
-1/2/4-thread rounds and a one-thread control with contiguous source token IDs.
+The CPU microbenchmark uses 1,592 rank-local misses per layer and a one-thread
+control with contiguous source token IDs. With no thread setting it compares
+1/2/4-thread rounds. Setting `VLLM_ASCEND_SFA_HOST_PACK_THREADS=N` compares one
+thread with N on identical inputs. A value of 1 measures just the single-thread
+packer. `active_threads` reports the number used after affinity and packet-size limits.
 Run it in the companion LMCache-Ascend checkout to measure the D host directly.
 
 ```bash
