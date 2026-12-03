@@ -73,8 +73,25 @@ def test_dcp4_host_dma_latency(query_first_world, monkeypatch, pytestconfig):
                               timing_only=pytestconfig.getoption("--dcp-timing-only"))
 
 
+@torch.inference_mode()
+def test_dcp4_staged_scatter_cost(query_first_world, monkeypatch):
+    """Match DCP miss rows and slots for isolated hardware kernels and a full four-layer replay."""
+    _run_group_window_latency(query_first_world, monkeypatch, host_dma=True, scatter_cost=True)
+
+
+@torch.inference_mode()
+def test_dcp4_full_topk_vs_resident(query_first_world, monkeypatch, pytestconfig):
+    """Compare full top-k reload against miss-only AIV, direct and staged DMA with full scratch."""
+    steps = pytestconfig.getoption("--dcp-full-topk-steps")
+    if steps < 1:
+        pytest.fail("--dcp-full-topk-steps must be positive")
+    _run_group_window_latency(query_first_world, monkeypatch, host_dma=True, full_topk_steps=steps,
+                              full_topk_pages=pytestconfig.getoption("--dcp-full-topk-pages"))
+
+
 def _run_group_window_latency(query_first_world, monkeypatch, profile_from=None, *, window_pair_only=False,
-                              host_dma=False, timing_only=False):
+                              host_dma=False, timing_only=False, full_topk_steps=None, full_topk_pages="permuted",
+                              scatter_cost=False):
     world, control, root = query_first_world
     if world != 4:
         pytest.skip("this comparison uses four TP/DCP ranks")
@@ -89,7 +106,8 @@ def _run_group_window_latency(query_first_world, monkeypatch, profile_from=None,
         torch.set_num_threads(1)
         torch.npu.config.allow_internal_format = True
         run_group_latency(root, control, profile_from, window_pair_only=window_pair_only, host_dma=host_dma,
-                          timing_only=timing_only)
+                          timing_only=timing_only, full_topk_steps=full_topk_steps, full_topk_pages=full_topk_pages,
+                          scatter_cost=scatter_cost)
     finally:
         torch.set_num_threads(threads)
         if internal_format in (b"enable", b"disable"):

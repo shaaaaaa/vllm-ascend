@@ -11,3 +11,11 @@ def pytest_addoption(parser):
         "--dcp-timing-only", action="store_true",
         help="For the host DMA test, measure paired replays and native DMA counters without collecting MindStudio.",
     )
+    parser.addoption(
+        "--dcp-full-topk-steps", type=int, default=64, metavar="REPLAYS",
+        help="Consecutive measured decode replays per arm and pass in the saturated full-top-k comparison.",
+    )
+    parser.addoption(
+        "--dcp-full-topk-pages", choices=("permuted", "linear"), default="permuted",
+        help="Physical block table shared by all arms of the saturated full-top-k comparison.",
+    )

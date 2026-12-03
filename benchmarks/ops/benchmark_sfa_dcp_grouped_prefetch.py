@@ -111,7 +111,8 @@ class QuantizedProjection:
 
 
 class GroupPipeline(QueryFirstPipeline):
-    def __init__(self, args, inputs, sources, dcp_group, *, include_shared=False, host_dma=False):
+    def __init__(self, args, inputs, sources, dcp_group, *, include_shared=False, host_dma=False,
+                 staged_diagnostics=False):
         from vllm_ascend.compilation.sfa_retrieval_overlap import (
             EVENT_WINDOWS,
             CopyGate,
@@ -161,10 +162,11 @@ class GroupPipeline(QueryFirstPipeline):
                 for mode in ("host_dma_single", "host_dma") for diag in (False, True)
             }
             self.dma_aiv_control = SharedPrefetchGroup(edges(1), width)
-            self.dma_groups["host_dma_indexer_staged", False] = SharedPrefetchGroup(
-                edges(1), width, dma_pool=self.dma_pool, direct_scratch=False,
-                indexer_edge=RetrievalEdge(side, self.transfers[0], self.layer_caches[0], max_aiv_cores=CORES),
-            )
+            for diag in ((False, True) if staged_diagnostics else (False,)):
+                self.dma_groups["host_dma_indexer_staged", diag] = SharedPrefetchGroup(
+                    edges(1), width, dma_pool=self.dma_pool, direct_scratch=False, diagnostics=diag,
+                    indexer_edge=RetrievalEdge(side, self.transfers[0], self.layer_caches[0], max_aiv_cores=CORES),
+                )
             # Previous serving schedule: indexer inline, CPU pack and DMA for ABC.
             self.dma_groups["host_dma_abc", False] = SharedPrefetchGroup(edges(1), width, dma_pool=self.dma_pool)
             for layer in range(len(self.transfers)):
@@ -677,7 +679,8 @@ def sample_native_dma(pipe, prime, graphs, control, record_sample):
         agree_on_error(error, control)
 
 
-def run_group_latency(root, control, profile_from=None, *, window_pair_only=False, host_dma=False, timing_only=False):
+def run_group_latency(root, control, profile_from=None, *, window_pair_only=False, host_dma=False, timing_only=False,
+                      full_topk_steps=None, full_topk_pages="permuted", scatter_cost=False):
     from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
 
     from vllm_ascend.utils import create_hccl_pg_options
@@ -694,7 +697,7 @@ def run_group_latency(root, control, profile_from=None, *, window_pair_only=Fals
         rank=rank,
         requests=16,
         history=24576 if host_dma else 8192,
-        live_tokens=127,
+        live_tokens=127 if full_topk_steps is None else 127 + (full_topk_steps + 1) * QUERY_ROWS,
         layers=4,
         layout="uniform",
         resident=False,
@@ -724,8 +727,19 @@ def run_group_latency(root, control, profile_from=None, *, window_pair_only=Fals
             cleanup.callback(source.close)
             pages.append(source)
         pipe = GroupPipeline(args, (frames, rows.to(device), ends.to(device)), pages, group,
-                             include_shared=window_pair_only or host_dma, host_dma=host_dma)
+                             include_shared=window_pair_only or host_dma, host_dma=host_dma,
+                             staged_diagnostics=scatter_cost or full_topk_steps is not None)
         cleanup.callback(pipe.close)
+        if scatter_cost:
+            from benchmark_sfa_scatter_cost import compare_scatter
+
+            compare_scatter(pipe, frames, expected, control)
+            return
+        if full_topk_steps is not None:
+            from benchmark_sfa_full_topk import compare_full_topk
+
+            compare_full_topk(pipe, frames[1], control, full_topk_steps, full_topk_pages)
+            return
         if window_pair_only:
             agree_on_error(None if pipe.gate.supports_decoder_windows else
                            f"rank={rank} unqualified compute windows: {pipe.gate.soc} CANN {pipe.gate.cann}", control)
