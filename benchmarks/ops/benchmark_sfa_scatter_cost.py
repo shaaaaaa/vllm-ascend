@@ -20,10 +20,13 @@ from benchmark_sfa_dcp_grouped_prefetch import (
 from benchmark_sfa_target_preparation import Pipeline
 from summarize_dcp_group_profile import duration, native_timelines, trace_ranges
 from summarize_sfa_host_dma import hccl_active_us, is_dma, is_scatter, stages
+from summarize_sfa_scatter_cost import main_ledger, report_attribution, report_controls
 
 DIRECT = "fused_host_copy_only"
 SCATTER = "hbm_scatter_only"
 STAGED = "host_dma_indexer_staged"
+MATCHED_FUSED = "same_fifo_fused"
+PRELOADED = "preloaded_scatter"
 LIMIT_US = 10.0
 
 
@@ -77,6 +80,7 @@ def group_details(tasks, comm, mode, host, pair, rows):
             costs = {name: {"aiv_host_copy_us": duration(t)} for name, t in zip(LAYERS, indexer + abc, strict=True)}
             detail = dict(layers=costs, unresolved=[str(exc)])
     detail["hccl_active_us_by_type"] = hccl_active_us(comm)
+    detail["main_time"] = main_ledger(tasks, mode)
     return detail
 
 
@@ -102,18 +106,81 @@ def capture_isolated(pipe, dma, payload, mode):
     return graph
 
 
+class PreloadedKV:
+    """Benchmark control. Reuse the staged job's ready word, stream, addresses and four joins."""
+
+    def __init__(self, dma, mode):
+        self.dma, self.mode = dma, mode
+
+    def begin(self, payload):
+        # The fixed target for this trial has already been packed and copied to HBM.
+        return None
+
+    def complete_layer(self, i, edge):
+        if self.mode == PRELOADED:
+            self.dma.complete_layer(i, edge)
+        else:
+            # The native scatter binding starts with this identical ready-word wait.
+            self.dma.job.wait_layer(i)
+            edge.transfer.load(*edge.payload, max_aiv_cores=edge.max_aiv_cores)
+
+
+def capture_matched_controls(pipe, frame, prime, staged, control):
+    def replay(graph):
+        pipe.reset()
+        prime.replay()
+        graph.replay()
+        torch.npu.synchronize()
+
+    replay(staged[0])
+    ids, counts, slots = (t.cpu() for t in staged[2][-3:])
+    mask = torch.arange(slots.shape[1]) < counts.reshape(-1, 1)
+    agree_on_error(None if mask.any() else f"rank={pipe.args.rank}: preloaded target has no KV rows", control)
+    group = pipe.dma_groups[STAGED, False]
+    original = group.host_dma
+    graphs = {}
+    for mode in (MATCHED_FUSED, PRELOADED):
+        try:
+            group.host_dma = PreloadedKV(original, mode)
+            arm = pipe.capture_group(STAGED, frame)
+        finally:
+            group.host_dma = original
+        # Only the normal four-layer staged arm writes the arena. Reset and
+        # serial prime change the scratch/residency, preserving the ready packet.
+        replay(arm[0])
+        err = None
+        try:
+            candidate_ids, candidate_counts, candidate_slots = (t.cpu() for t in arm[2][-3:])
+            torch.testing.assert_close(candidate_counts, counts, rtol=0, atol=0)
+            torch.testing.assert_close(candidate_ids[mask], ids[mask], rtol=0, atol=0)
+            torch.testing.assert_close(candidate_slots[mask], slots[mask], rtol=0, atol=0)
+            pipe.current_outputs = arm[2]
+            for i, caches in enumerate(pipe.layer_caches):
+                Pipeline.check_transfer(pipe, caches=caches, source_layer=i)
+        except Exception as exc:
+            err = f"rank={pipe.args.rank} {mode} preloaded KV parity: {exc}"
+        agree_on_error(err, control)
+        graphs[mode] = arm[0]
+    return graphs
+
+
 def compare_scatter(pipe, frames, expected, control):
     rank = pipe.args.rank
     prime = pipe.capture_group("serial", frames[0])[0]
-    arms = {mode: pipe.capture_group(mode, frames[1])[0] for mode in ("adjacent", STAGED)}
+    adjacent_arm = pipe.capture_group("adjacent", frames[1])
+    staged_arm = pipe.capture_group(STAGED, frames[1])
+    arms = {"adjacent": adjacent_arm[0],
+            **capture_matched_controls(pipe, frames[1], prime, staged_arm, control), STAGED: staged_arm[0]}
     times = measure_graphs(pipe, prime, arms, control, experiments=(tuple(arms),))
     critical = {mode: np.max([r[mode] for r in times], axis=0) for mode in arms}
+    ms_by_rank = [{("host_dma" if m == STAGED else m): r[m] for m in arms} for r in times]
     if rank == 0:
         saved = critical["adjacent"] - critical[STAGED]
         print(f"[SCATTER_GROUP] unprofiled slowest_rank_mean_ms/indexer+A+B+C "
               f"adjacent={critical['adjacent'].mean():.4f} staged={critical[STAGED].mean():.4f} "
               f"paired_saved_ms={saved.mean():+.4f} staged_faster={np.count_nonzero(saved > 0)}/{len(saved)} "
               "service_TPOT=unmeasured", flush=True)
+        report_controls(ms_by_rank)
 
     pipe.mark_joins = True
     adjacent = pipe.capture_group("adjacent", frames[1])
@@ -151,6 +218,8 @@ def compare_scatter(pipe, frames, expected, control):
     folder = [mkdtemp(prefix="dcp-scatter-cost-", dir=Path.cwd()) if rank == 0 else None]
     dist.broadcast_object_list(folder, src=0, group=control)
     directory = Path(folder[0])
+    if rank == 0:
+        (directory / "unprofiled.json").write_text(json.dumps(ms_by_rank), encoding="utf-8")
     ids = frozen[-3]
     host = dict(direct_scratch=False, samples={}, h2d_event_us={}, stream=dma.storage[2].stream_id(),
                 metadata_bytes=ids.numel() * ids.element_size() + dma.lanes * (4 + 8 * len(dma.handles)))
@@ -185,6 +254,7 @@ def compare_scatter(pipe, frames, expected, control):
     dist.all_gather_object(all_ranks, (rows, details), group=control)
     if rank == 0:
         report_scatter(all_ranks, directory)
+        report_attribution([detail for _, detail in all_ranks], (critical["adjacent"].mean(), critical[STAGED].mean()))
 
 
 def report_scatter(all_ranks, directory):

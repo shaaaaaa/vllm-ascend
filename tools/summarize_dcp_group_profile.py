@@ -52,7 +52,7 @@ def trace_id(value):
         return -1
 
 
-def native_timelines(directory, rank, stamp):
+def native_timelines(directory, rank, stamp, *, export=True):
     if stamp is None:
         root = directory / "raw" / f"rank{rank}"
         captures = list(root.glob("*_ascend_pt"))
@@ -72,6 +72,8 @@ def native_timelines(directory, rank, stamp):
 
     paths = files()
     if not paths:
+        if not export:
+            raise FileNotFoundError(f"no exported msprof timeline under {output}")
         log = directory / f"rank{rank}.msprof.log"
         print(f"[DCP_DETAIL] exporting {profile}; log={log}", flush=True)
         with log.open("w") as stream:
