@@ -659,7 +659,25 @@ def prior_timings(prior, manifest):
     return samples
 
 
-def run_group_latency(root, control, profile_from=None, *, window_pair_only=False, host_dma=False):
+def sample_native_dma(pipe, prime, graphs, control, record_sample):
+    # The paired graphs have already been measured with diagnostics off.
+    # Replay each instrumented arm once for its descriptor and host counters.
+    for mode, graph in graphs.items():
+        pipe.reset()
+        prime.replay()
+        torch.npu.synchronize()
+        dist.barrier(group=control)
+        graph.replay()
+        torch.npu.synchronize()
+        error = None
+        try:
+            record_sample(0, mode)
+        except Exception as exc:
+            error = f"rank={dist.get_rank()} {mode} diagnostic error: {exc}"
+        agree_on_error(error, control)
+
+
+def run_group_latency(root, control, profile_from=None, *, window_pair_only=False, host_dma=False, timing_only=False):
     from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
 
     from vllm_ascend.utils import create_hccl_pg_options
@@ -753,10 +771,9 @@ def run_group_latency(root, control, profile_from=None, *, window_pair_only=Fals
             # Timing above used plain production jobs. Add device join markers
             # and host clocks only to separate diagnostic graph captures.
             pipe.mark_joins = True
-            diag = {mode: pipe.capture_group(mode, frames[1])[0] for mode in DMA_PROFILES}
-            schedule = [(i, mode) for i, order in enumerate(balanced_orders(DMA_PROFILES, pairs=6)) for mode in order]
             samples = {mode: dict(samples={}, h2d_event_us={}, dma_ranges={}, h2d_api_calls={})
                        for mode in ("host_dma_single", "host_dma")}
+            diag = {mode: pipe.capture_group(mode, frames[1])[0] for mode in (samples if timing_only else DMA_PROFILES)}
 
             def record_sample(pair, mode):
                 if mode in samples:
@@ -766,7 +783,12 @@ def run_group_latency(root, control, profile_from=None, *, window_pair_only=Fals
                     samples[mode]["dma_ranges"][pair] = job.dma_ranges()
                     samples[mode]["h2d_api_calls"][pair] = job.h2d_api_calls()
 
-            profile_breakdown(directory, pipe, prime, diag, schedule, control, on_replay=record_sample)
+            if timing_only:
+                sample_native_dma(pipe, prime, diag, control, record_sample)
+            else:
+                orders = balanced_orders(DMA_PROFILES, pairs=6)
+                schedule = [(i, mode) for i, order in enumerate(orders) for mode in order]
+                profile_breakdown(directory, pipe, prime, diag, schedule, control, on_replay=record_sample)
             dma = pipe.dma_groups["host_dma", True].host_dma
             slot_bytes = pipe.workspace.target_slots.numel() * pipe.workspace.target_slots.element_size()
             host = dict(stream=dma.storage[2].stream_id(), **samples["host_dma"], single=samples["host_dma_single"],
@@ -779,8 +801,13 @@ def run_group_latency(root, control, profile_from=None, *, window_pair_only=Fals
                         miss_id_bytes=pipe.workspace.miss_tokens.numel() * pipe.workspace.miss_tokens.element_size())
             (directory / f"rank{rank}.host.json").write_text(json.dumps(host))
             for mode, values in samples.items():
-                print_native_samples(rank, values["samples"], values["h2d_event_us"], mode)
+                print_native_samples(rank, values["samples"], values["h2d_event_us"], mode,
+                                     ranges=values["dma_ranges"], calls=values["h2d_api_calls"])
             dist.barrier(group=control)
+            if timing_only:
+                if rank == 0:
+                    print(f"[HOST_DMA] paired timings and native counters: {directory}", flush=True)
+                return
             # Export each rank locally, concurrently, and exchange exceptions.
             error = None
             try:

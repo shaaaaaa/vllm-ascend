@@ -8,7 +8,7 @@ import statistics
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from analyze_decode_layer_gaps import is_copy, is_sfa
+from analyze_decode_layer_gaps import Timeline, is_copy, is_sfa
 from summarize_dcp_group_profile import WAITS, coalesce, collective, duration, native_timelines, trace_ranges
 
 LAYERS = "ABC"
@@ -129,13 +129,9 @@ def interval_union_us(intervals):
 
 
 def intersect_core_us(burst, main):
-    intervals = (
-        (max(a.start, b.start), min(a.stop, b.stop))
-        for a in burst
-        for b in main
-        if b.kind in CORE and not is_copy(b) and a.start < b.stop and b.start < a.stop
-    )
-    return interval_union_us(intervals)
+    core = Timeline((t.start, t.stop) for t in main if t.kind in CORE and not is_copy(t))
+    dma = Timeline((t.start, t.stop) for t in burst)
+    return sum(hi - lo - sum(core.gaps(lo, hi)) for lo, hi in dma.spans) / 1000
 
 
 def is_scatter(task):
@@ -147,7 +143,7 @@ def sampled_threads(sample, layer, count):
     return int(sample[2 + 4 * count + layer]) if len(sample) == 2 + 5 * count else 1
 
 
-def print_native_samples(rank, samples, h2d, mode="host_dma"):
+def print_native_samples(rank, samples, h2d, mode="host_dma", *, ranges=None, calls=None):
     # These measurements are saved and printed before the optional timeline
     # attribution so a different HDK task name cannot hide a valid measurement.
     keys = tuple(samples)
@@ -160,13 +156,76 @@ def print_native_samples(rank, samples, h2d, mode="host_dma"):
     )
     for i, layer in enumerate(layers):
         pack, submit, rows, wire = (statistics.mean(samples[k][2 + 4 * i + j] for k in keys) for j in range(4))
+        details = ""
+        if ranges:
+            n = statistics.mean(ranges[k][i] for k in keys)
+            details += f" ranges={n:g} bytes_per_range={wire / n if n else 0:.1f}"
+        if calls:
+            details += f" acl_h2d_calls={statistics.mean(calls[k][i] for k in keys):g}"
         print(
             f"[HOST_DMA_DEVICE] rank={rank} mode={mode} layer={layer} "
             f"pack_threads={sorted({sampled_threads(samples[k], i, len(layers)) for k in keys})} "
             f"cpu_pack_us={pack:.2f} cpu_submit_us={submit:.2f} "
-            f"h2d_event_us={statistics.mean(h2d[k][i] for k in keys):.2f} rows={rows:.0f} bytes={wire:.0f}",
+            f"h2d_event_us={statistics.mean(h2d[k][i] for k in keys):.2f} rows={rows:.0f} bytes={wire:.0f}{details}",
             flush=True,
         )
+
+
+def is_mark(task):
+    return task.kind == "MEM_WRITE_VALUE" or task.name == "MEM_WRITE_VALUE"
+
+
+def published_bursts(track, layer_count):
+    batches, pending = [], []
+    for t in track:
+        if is_dma(t):
+            pending.append(t)
+        elif is_mark(t):
+            if not pending or any(p.stop > t.start for p in pending):
+                return []
+            batches.append(pending)
+            pending = []
+    return batches if len(batches) == layer_count and not pending else []
+
+
+def marked_waits(track):
+    return [wait for left, wait, right in zip(track, track[1:], track[2:])
+            if is_mark(left) and wait.kind in WAITS and is_mark(right)]
+
+
+def consumer_waits(main, ready, layers):
+    # The fixture puts each join inside two writes. Graph and collective
+    # instructions can write other words on the very same physical stream.
+    waits = marked_waits(main)
+    attention = [t for t in main if is_sfa(t)]
+    if len(attention) == 4:
+        result = []
+        for name, completion in zip(layers, ready, strict=True):
+            i = INDEXER_AND_LAYERS.index(name)
+            lo = attention[i - 1].stop if i else main[0].start
+            choices = [w for w in waits if lo <= w.start and w.stop <= attention[i].start
+                       and completion.stop <= w.stop + 1000]
+            result.append(choices[0] if len(choices) == 1 else None)
+        return result
+    if len(waits) == len(layers):
+        return [w if r.stop <= w.stop + 1000 else None for w, r in zip(waits, ready, strict=True)]
+    return [None] * len(layers)
+
+
+def plan_marker(main, layers):
+    marks = [t for t in main if is_mark(t)]
+    if len(marks) == 1 + 2 * len(layers) and len(marked_waits(main)) == len(layers):
+        return marks[0]
+    # The baseline records the plan immediately before the inline indexer
+    # copy. In the four-layer DMA arm the producer records it after finalize.
+    candidates = []
+    for previous, current in zip(main, main[1:]):
+        if is_mark(previous) and is_copy(current):
+            candidates.append(previous)
+        name = previous.name.lower()
+        if "resident" in name and "finalize" in name and is_mark(current):
+            candidates.append(current)
+    return candidates[0] if len(set(candidates)) == 1 else None
 
 
 def stages(tasks, mode, host, pair, expected):
@@ -179,14 +238,15 @@ def stages(tasks, mode, host, pair, expected):
     freq = Counter(t.stream for t in copies)
     layers = INDEXER_AND_LAYERS if direct or (uses_dma and len(side_scatter) == 4) else LAYERS
 
-    def is_mark(t):
-        return t.kind == "MEM_WRITE_VALUE" or t.name == "MEM_WRITE_VALUE"
-
-    marker_count = 1 + 2 * len(layers)
+    tracks = defaultdict(list)
+    for t in sorted(tasks):
+        tracks[t.stream].append(t)
     if layers == INDEXER_AND_LAYERS:
-        roots = [s for s, n in Counter(t.stream for t in tasks if is_mark(t)).items() if n == marker_count]
         if copies:
             raise ValueError(f"{mode}: indexer DMA capture also executed an inline AIV host copy")
+        roots = [s for s, track in tracks.items() if sum(is_sfa(t) for t in track) == len(layers)]
+        if not roots:
+            roots = [s for s, track in tracks.items() if len(marked_waits(coalesce(track))) == len(layers)]
     else:
         roots = [s for s, n in freq.items() if n == 1]
         if len(copies) != (1 if uses_dma else 4):
@@ -194,22 +254,22 @@ def stages(tasks, mode, host, pair, expected):
     if len(roots) != 1:
         raise ValueError(f"{mode}: ambiguous main stream {roots}")
     root = roots[0]
-    main = sorted(t for t in tasks if t.stream == root)
-    marks = [t for t in main if is_mark(t)]
-    if len(marks) != marker_count:
-        raise ValueError(f"{mode}: expected {marker_count} main-stream markers, got {len(marks)}")
-    plan_ready = marks.pop(0).stop
+    main = coalesce(tracks[root])
+    plan = plan_marker(main, layers)
     front = compute_times(main)
-    result = dict(front_core_us=front, front_core_total_us=sum(front.values()), layers={})
+    result = dict(front_core_us=front, front_core_total_us=sum(front.values()), layers={}, unresolved=[])
+    if plan is None:
+        result["unresolved"].append("plan marker")
     ready = side_scatter if uses_dma else sorted(t for t in copies if t.stream != root)
     if direct:
-        flags = defaultdict(list)
-        for t in sorted(tasks):
-            if t.stream != root and is_mark(t):
-                flags[t.stream].append(t)
-        dma_streams = {t.stream for t in tasks if is_dma(t)}
-        side_candidates = [s for s in dma_streams if len(flags[s]) == 3]
-        publish_streams = [s for s in dma_streams if len(flags[s]) == len(layers)]
+        flags = {s: [t for t in track if is_mark(t)] for s, track in tracks.items() if s != root}
+        side_candidates = [s for s, marks in flags.items() if len(marks) == 3 and all(
+            any(is_dma(t) and a.stop <= t.start and t.stop <= b.start for t in tracks[s])
+            for a, b in zip(marks, marks[1:]))]
+        publish_streams = [s for s, marks in flags.items() if len(marks) == len(layers)
+                           and published_bursts(tracks[s], len(layers))]
+        if host["stream"] in publish_streams:
+            publish_streams = [host["stream"]]
         if len(side_candidates) != 1 or len(publish_streams) != 1:
             raise ValueError(f"direct DMA streams ambiguous: metadata={side_candidates} publication={publish_streams}")
         side = side_candidates[0]
@@ -221,20 +281,20 @@ def stages(tasks, mode, host, pair, expected):
     if not uses_dma:
         inline = next(t for t in copies if t.stream == root)
         result["layers"]["indexer"] = {"aiv_host_copy_us": duration(inline)}
-    for i, (start, end) in enumerate(zip(marks[::2], marks[1::2], strict=True)):
-        waits = coalesce(t for t in main if t.kind in WAITS and start.start <= t.start <= end.start)
-        if len(waits) != 1 or ready[i].stop > waits[0].stop + 1000:
-            raise ValueError(f"{mode} {layers[i]}: failed to pair consumer wait with its own layer completion")
-        result["layers"][layers[i]] = dict(
-            plan_to_ready_us=(ready[i].stop - plan_ready) / 1000,
-            plan_to_consumer_us=(waits[0].start - plan_ready) / 1000,
-            consumer_wait_us=duration(waits[0]),
-            kv_pending_us=max(0, ready[i].stop - waits[0].start) / 1000,
-            ready_slack_us=max(0, waits[0].start - ready[i].stop) / 1000,
-            **{("hbm_scatter_us" if uses_dma else "aiv_host_copy_us"): 0.0 if direct else duration(ready[i])},
-        )
+    for name, completion, wait in zip(layers, ready, consumer_waits(main, ready, layers), strict=True):
+        metrics = {("hbm_scatter_us" if uses_dma else "aiv_host_copy_us"): 0.0 if direct else duration(completion)}
+        result["layers"][name] = metrics
+        if plan is not None:
+            metrics["plan_to_ready_us"] = (completion.stop - plan.stop) / 1000
+        if wait is None:
+            result["unresolved"].append(f"{name} consumer wait")
+        else:
+            metrics.update(consumer_wait_us=duration(wait), kv_pending_us=max(0, completion.stop - wait.start) / 1000,
+                           ready_slack_us=max(0, wait.start - completion.stop) / 1000)
+            if plan is not None:
+                metrics["plan_to_consumer_us"] = (wait.start - plan.stop) / 1000
         if mode == "adjacent":
-            result["layers"][layers[i]]["copy_intersects_main_core_us"] = intersect_core_us([ready[i]], main)
+            metrics["copy_intersects_main_core_us"] = intersect_core_us([completion], main)
     if not uses_dma:
         return result
     groups = defaultdict(list)
@@ -248,17 +308,7 @@ def stages(tasks, mode, host, pair, expected):
     # Logical ACL IDs and physical stream IDs sometimes differ in MindStudio.
     # Each H2D finishes before its monotone ready-word update. A single
     # logical H2D may appear as multiple hardware tasks.
-    def packets(stream):
-        flags = sorted(
-            t for t in tasks if t.stream == stream and (t.kind == "MEM_WRITE_VALUE" or t.name == "MEM_WRITE_VALUE")
-        )
-        if len(flags) != len(layers):
-            return []
-        starts = [plan_ready, *(f.stop for f in flags[:-1])]
-        batches = [[t for t in groups[stream] if a <= t.start < b.start] for a, b in zip(starts, flags, strict=True)]
-        return batches if all(batches) and sum(map(len, batches)) == len(groups[stream]) else []
-
-    streams = {s: b for s in groups if s not in (side, root) and (b := packets(s))}
+    streams = {s: b for s in groups if s not in (side, root) and (b := published_bursts(tracks[s], len(layers)))}
     stream = host["stream"] if host["stream"] in streams else next(iter(streams)) if len(streams) == 1 else None
     if stream is None:
         raise ValueError(f"could not identify external H2D stream {host['stream']}, candidates={list(streams)}")
@@ -267,12 +317,13 @@ def stages(tasks, mode, host, pair, expected):
     result.update(
         metadata_bytes=host["metadata_bytes"],
         metadata_d2h_active_us=sum(map(duration, meta)),
-        plan_to_d2h_start_us=(meta[0].start - plan_ready) / 1000,
         metadata_d2h_span_us=(meta[-1].stop - meta[0].start) / 1000,
         d2h_end_to_first_h2d_start_us=(streams[stream][0][0].start - meta[-1].stop) / 1000,
         callback_to_worker_us=sample[0],
         select_rows_cpu_us=sample[1],
     )
+    if plan is not None:
+        result["plan_to_d2h_start_us"] = (meta[0].start - plan.stop) / 1000
     if "miss_id_bytes" in host:
         markers = sorted(t for t in tasks if t.stream == side and is_mark(t) and t.stop <= ready[0].start)
         if len(markers) != (3 if direct else 2):
@@ -315,6 +366,9 @@ def stages(tasks, mode, host, pair, expected):
             pack_threads=sampled_threads(sample, i, len(layers)),
             cpu_dma_submit_us=submit,
             h2d_device_us=sum(map(duration, burst)),
+            h2d_active_us=interval_union_us((t.start, t.stop) for t in burst),
+            h2d_hardware_tasks=len(burst),
+            h2d_span_us=(max(t.stop for t in burst) - burst[0].start) / 1000,
             h2d_event_us=readings["h2d_event_us"][str(pair)][i],
             h2d_intersects_previous_scatter_us=overlap,
             h2d_intersects_main_core_us=intersect_core_us(burst, main),
@@ -352,6 +406,9 @@ def summarize_dma(directory, rank, schedule, expected):
 
     print(f"[HOST_DMA_STAGE] rank={rank} per_indexer {means(dma)}", flush=True)
     for mode, rows in result.items():
+        missing = Counter(label for row in rows for label in row["unresolved"])
+        if missing:
+            print(f"[HOST_DMA_STAGE] rank={rank} mode={mode} unresolved_replays={dict(missing)}", flush=True)
         hccl = means([row["hccl_active_us_by_type"] for row in rows])
         if hccl:
             print(f"[HOST_DMA_HCCL] rank={rank} mode={mode} active_us/group {hccl}", flush=True)
@@ -361,11 +418,30 @@ def summarize_dma(directory, rank, schedule, expected):
         print(f"[HOST_DMA_STAGE] rank={rank} layer={name} adjacent[{means(off)}] dma[{means(on)}]", flush=True)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    args = parser.parse_args()
+    parser.add_argument("--rank", type=int, help="Read one rank (default: all ranks)")
+    parser.add_argument("--host-only", action="store_true",
+                        help="Read saved timings, descriptor counts and ACL calls without opening MindStudio files")
+    args = parser.parse_args(argv)
     pair_report = json.loads((args.directory / "pair.json").read_text())
-    for rank, misses in enumerate(pair_report["misses"]):
-        wall = json.loads((args.directory / f"rank{rank}.ranges.json").read_text())
-        summarize_dma(args.directory, rank, [(pair, mode) for pair, mode, *_ in wall], misses)
+    misses = pair_report["misses"]
+    if args.rank is not None and not 0 <= args.rank < len(misses):
+        parser.error(f"--rank must be between 0 and {len(misses) - 1}")
+    if "paired_saved_us" in pair_report:
+        saved = statistics.mean(pair_report["paired_saved_us"]) / 1000
+        print(f"[HOST_DMA] paired_saved_ms/group_vs_adjacent={saved:+.4f} service_TPOT=unmeasured", flush=True)
+    for rank in range(len(misses)) if args.rank is None else [args.rank]:
+        host = json.loads((args.directory / f"rank{rank}.host.json").read_text())
+        for mode, readings in (("host_dma", host), ("host_dma_single", host.get("single"))):
+            if readings is not None:
+                print_native_samples(rank, readings["samples"], readings["h2d_event_us"], mode,
+                                     ranges=readings.get("dma_ranges"), calls=readings.get("h2d_api_calls"))
+        if not args.host_only:
+            wall = json.loads((args.directory / f"rank{rank}.ranges.json").read_text())
+            summarize_dma(args.directory, rank, [(pair, mode) for pair, mode, *_ in wall], misses[rank])
+
+
+if __name__ == "__main__":
+    main()

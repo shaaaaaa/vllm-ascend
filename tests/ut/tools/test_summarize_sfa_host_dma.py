@@ -104,6 +104,26 @@ def test_indexer_dma_counts_id_bytes_and_split_hardware_tasks(report):
     assert direct["layers"]["indexer"]["h2d_ranges"] == 32
     assert direct["layers"]["indexer"]["h2d_api_calls"] == 1
     assert direct["layers"]["indexer"]["kv_pending_us"] == 0
+    noisy = list(direct_rows)
+    noisy.extend([Task(-2000, -1000, 1, 47, 200, "MEM_WRITE_VALUE", "MEM_WRITE_VALUE"),
+                  Task(-1000, 0, 1, 47, 201, "dsa_resident_finalize", "KERNEL_AIVEC")])
+    for i in range(4):
+        start = (28 + 10 * i) * 1000
+        noisy.append(Task(start, start + 1000, 1, 47, 210 + i, "SparseFlashAttention", "KERNEL_AIVEC"))
+    # These two streams have plausible write counts but no per-boundary DMA payload.
+    for stream, markers in ((30, 3), (31, 4)):
+        noisy.append(Task(0, 1000, stream, 47, 220, "Memcpy", "PCIE_DMA_SQE"))
+        for i in range(markers):
+            noisy.append(Task(2000 + 2000*i, 3000 + 2000*i, stream, 47, 221+i, "MEM_WRITE_VALUE", "MEM_WRITE_VALUE"))
+    # External DMA splits one packet into two tasks, with a 0.5 us issue gap.
+    packet = next(t for t in noisy if t.stream == 81 and t.start == 20000)
+    noisy.remove(packet)
+    noisy += [packet._replace(stop=20500), packet._replace(start=21000, task=230)]
+    noisy_result = report.stages(noisy, "host_dma", direct_host, 0, 5)
+    assert noisy_result["unresolved"] == []
+    metrics = noisy_result["layers"]["indexer"]
+    assert (metrics["h2d_hardware_tasks"], metrics["h2d_active_us"], metrics["h2d_span_us"]) == (2, 1.5, 2)
+    assert metrics["plan_to_ready_us"] == 22
     with pytest.raises(ValueError, match="unexpectedly contains"):
         report.stages(rows, "host_dma", direct_host, 0, 5)
     add(1, 14, 18, "sfa_copy_i32_s64", "KERNEL_AIVEC")
@@ -147,3 +167,76 @@ def test_native_stages_and_nested_hccl_events(report, capsys):
     report.print_native_samples(1, samples, {0: [4.3, 4.8, 4.1]})
     message = capsys.readouterr().out
     assert "callback_to_worker_us=1.50" in message and "layer=C" in message and "h2d_event_us=4.80" in message
+
+
+def test_adjacent_with_73_main_writes_and_split_polling(report):
+    from analyze_decode_layer_gaps import Task
+
+    rows = []
+
+    def add(start, stop, name, stream=1, task=None):
+        kind = "KERNEL_AIVEC" if name in ("sfa_copy_i32_s64", "SparseFlashAttention") else name
+        rows.append(Task(start * 1000, stop * 1000, stream, 47, len(rows) if task is None else task, name, kind))
+
+    for i in range(64):
+        add(i, i + 1, "MEM_WRITE_VALUE")
+    add(100, 101, "MEM_WRITE_VALUE")
+    add(101, 105, "sfa_copy_i32_s64")
+    add(106, 107, "MEM_WRITE_VALUE")
+    add(107, 108, "CAPTURE_WAIT")
+    add(108, 109, "MEM_WRITE_VALUE")
+    add(110, 112, "SparseFlashAttention")
+    for i, start in enumerate((120, 150, 180)):
+        add(start + 1, start + 5, "sfa_copy_i32_s64", stream=7)
+        add(start, start + 1, "MEM_WRITE_VALUE")
+        add(start + 1, start + 3, "CAPTURE_WAIT", task=100 + i)
+        add(start + 3, start + 6, "CAPTURE_WAIT", task=100 + i)
+        add(start + 6, start + 7, "MEM_WRITE_VALUE")
+        add(start + 20, start + 22, "SparseFlashAttention")
+    assert sum(report.is_mark(t) for t in rows if t.stream == 1) == 73
+    out = report.stages(rows, "adjacent", {}, 0, 0)
+    assert out["unresolved"] == []
+    assert out["layers"]["A"]["plan_to_ready_us"] == 24
+    assert [out["layers"][n]["consumer_wait_us"] for n in "ABC"] == [5, 5, 5]
+    assert [out["layers"][n]["kv_pending_us"] for n in "ABC"] == [4, 4, 4]
+    # Another bracketed wait in B's interval makes only B's join ambiguous.
+    add(161, 162, "MEM_WRITE_VALUE")
+    add(162, 163, "CAPTURE_WAIT")
+    add(163, 164, "MEM_WRITE_VALUE")
+    out = report.stages(rows, "adjacent", {}, 0, 0)
+    assert out["unresolved"] == ["B consumer wait"]
+    assert "kv_pending_us" not in out["layers"]["B"]
+    assert out["layers"]["B"]["aiv_host_copy_us"] == 4
+    assert out["layers"]["C"]["consumer_wait_us"] == 5
+
+
+def test_host_only_reports_measured_ranges_without_raw_profile(report, tmp_path, capsys):
+    (tmp_path / "pair.json").write_text(json.dumps({"misses": [1592, 1649], "paired_saved_us": [-147354.34]}))
+    saved = {"samples": {"0": [12, 71] + [267, 34794, 1592, 1833984] * 4 + [16]*4},
+             "h2d_event_us": {"0": [34568]*4}, "dma_ranges": {"0": [2768]*4}, "h2d_api_calls": {"0": [1]*4}}
+    (tmp_path / "rank0.host.json").write_text(json.dumps(saved))
+    report.main([str(tmp_path), "--rank", "0", "--host-only"])
+    output = capsys.readouterr().out
+    assert "paired_saved_ms/group_vs_adjacent=-147.3543" in output
+    assert output.count("ranges=2768 bytes_per_range=662.6 acl_h2d_calls=1") == 4
+    assert "rank=1" not in output
+
+
+def test_timing_only_collects_one_native_sample_per_arm(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "benchmarks/ops"))
+    import benchmark_sfa_dcp_grouped_prefetch as bench
+
+    events = []
+    pipe = SimpleNamespace(reset=lambda: events.append("reset"))
+    prime = SimpleNamespace(replay=lambda: events.append("prime"))
+    graphs = {name: SimpleNamespace(replay=lambda n=name: events.append(n)) for name in ("host_dma_single", "host_dma")}
+    monkeypatch.setattr(bench.torch, "npu", SimpleNamespace(synchronize=lambda: events.append("sync")), raising=False)
+    monkeypatch.setattr(bench.dist, "barrier", lambda group: events.append(group))
+    monkeypatch.setattr(bench, "agree_on_error", lambda error, control: events.append(error))
+    bench.sample_native_dma(pipe, prime, graphs, "barrier", lambda i, m: events.append((i, m)))
+    expected = []
+    for name in graphs:
+        expected.extend(("reset", "prime", "sync", "barrier", name, "sync", (0, name), None))
+    assert events == expected
