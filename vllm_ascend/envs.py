@@ -229,6 +229,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # D-node full graph. CPU packs rank-local KV misses for one H2D DMA per
     # consumer. Requires shared multi-layer prefetch, with the AIV gate off.
     "VLLM_ASCEND_SFA_PREFETCH_HOST_DMA": lambda: _strict_binary_env("VLLM_ASCEND_SFA_PREFETCH_HOST_DMA"),
+    # D only, non-sensitive. Per rank including the DMA submitter. Positive integer,
+    # capped by CPU affinity. Groups share the helpers. Small packets use one thread.
+    "VLLM_ASCEND_SFA_HOST_PACK_THREADS": lambda: int(os.getenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS", "4")),
     # Pieces per layer transfer. The gated path defaults to 8, ordinary overlap to 1.
     "VLLM_ASCEND_SFA_PREFETCH_PIECES": lambda: int(
         os.getenv("VLLM_ASCEND_SFA_PREFETCH_PIECES", str(default_sfa_prefetch_pieces(_sfa_prefetch_main_gate())))

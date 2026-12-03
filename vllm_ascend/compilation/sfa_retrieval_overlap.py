@@ -269,7 +269,7 @@ class SharedPrefetchGroup:
     """One producer payload, one background FIFO, independently joined consumers."""
 
     def __init__(self, edges: tuple[RetrievalEdge, ...], packed_width: int | None = None, *,
-                 dma_pool=None, diagnostics=False) -> None:
+                 dma_pool=None, diagnostics=False, single_thread_pack=False) -> None:
         if not edges:
             raise ValueError("shared prefetch group requires at least one consumer")
         self.edges = edges
@@ -284,7 +284,8 @@ class SharedPrefetchGroup:
         if dma_pool is not None:
             if packed_width is None or any(edge.gate is not None or edge.pieces != 1 for edge in edges):
                 raise ValueError("host DMA requires a fixed-width group with unsliced transfers")
-            self.host_dma = dma_pool.group(edges, packed_width, diagnostics=diagnostics)
+            self.host_dma = dma_pool.group(edges, packed_width, diagnostics=diagnostics,
+                                           single_thread_pack=single_thread_pack)
         self.packed_width = packed_width
         first = edges[0]
         self.pieces = first.pieces
@@ -404,7 +405,8 @@ class SharedRetrievalOverlap:
     """One stream per worker, immutable per-key edges after startup setup."""
 
     def __init__(self, pieces: int = 1, low_priority: bool = False, *, main_gate: bool = False,
-                 multi_layer: bool = False, local_tp4: bool = False, host_dma: bool = False) -> None:
+                 multi_layer: bool = False, local_tp4: bool = False, host_dma: bool = False,
+                 pack_threads: int = 4) -> None:
         self.pieces = pieces
         self.low_priority = low_priority
         self.main_gate = main_gate
@@ -415,7 +417,7 @@ class SharedRetrievalOverlap:
                 raise ValueError("host DMA requires MULTI_LAYER=1, MAIN_GATE=0, LOW_PRIORITY=0 and PIECES=1")
             from lmcache_ascend.v1.npu_connector.host_dma import HostDmaPool
 
-            self.dma_pool = HostDmaPool()
+            self.dma_pool = HostDmaPool(pack_threads)
         self.local_tp4 = local_tp4
         if self.pieces < 1:
             raise ValueError("VLLM_ASCEND_SFA_PREFETCH_PIECES must be positive")

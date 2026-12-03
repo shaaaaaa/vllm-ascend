@@ -48,12 +48,24 @@ def report_pair(gathered, misses, directory):
         f"faster_pairs={sum(d > 0 for d in dma_only)}/{len(dma_only)}",
         flush=True,
     )
+    pack_saved = None
+    if "host_dma_single" in gathered[0]:
+        single = [max(pair) for pair in zip(*(r["host_dma_single"] for r in gathered), strict=True)]
+        pack_saved = [1000 * (a - b) for a, b in zip(single, new, strict=True)]
+        print(
+            f"[HOST_DMA_PACK] same DMA graph single_ms/group={statistics.mean(single):.4f} "
+            f"configured_ms/group={statistics.mean(new):.4f} "
+            f"paired_saved_us/group={statistics.mean(pack_saved):+.2f} "
+            f"faster_pairs={sum(v > 0 for v in pack_saved)}/{len(pack_saved)}",
+            flush=True,
+        )
     (directory / "pair.json").write_text(
         json.dumps(
             dict(
                 rank_samples_ms=gathered,
                 paired_saved_us=delta,
                 dma_vs_grouped_us=dma_only,
+                pack_vs_single_us=pack_saved,
                 misses=misses,
                 sign_p=p,
                 verdict=verdict,
@@ -103,30 +115,39 @@ def intersect_core_us(burst, main):
     return interval_union_us(intervals)
 
 
-def print_native_samples(rank, samples, h2d):
+def sampled_threads(sample, layer):
+    # First-generation reports contain two group values and four values per layer.
+    return int(sample[2 + 4 * len(LAYERS) + layer]) if len(sample) == 2 + 5 * len(LAYERS) else 1
+
+
+def print_native_samples(rank, samples, h2d, mode="host_dma"):
     # These measurements are saved and printed before the optional timeline
     # attribution so a different HDK task name cannot hide a valid measurement.
     keys = tuple(samples)
     print(
-        f"[HOST_DMA_DEVICE] rank={rank} callback_to_worker_us={statistics.mean(samples[k][0] for k in keys):.2f} "
+        f"[HOST_DMA_DEVICE] rank={rank} mode={mode} "
+        f"callback_to_worker_us={statistics.mean(samples[k][0] for k in keys):.2f} "
         f"select_cpu_us={statistics.mean(samples[k][1] for k in keys):.2f}",
         flush=True,
     )
     for i, layer in enumerate(LAYERS):
         pack, submit, rows, wire = (statistics.mean(samples[k][2 + 4 * i + j] for k in keys) for j in range(4))
         print(
-            f"[HOST_DMA_DEVICE] rank={rank} layer={layer} cpu_pack_us={pack:.2f} cpu_submit_us={submit:.2f} "
+            f"[HOST_DMA_DEVICE] rank={rank} mode={mode} layer={layer} "
+            f"pack_threads={sorted({sampled_threads(samples[k], i) for k in keys})} "
+            f"cpu_pack_us={pack:.2f} cpu_submit_us={submit:.2f} "
             f"h2d_event_us={statistics.mean(h2d[k][i] for k in keys):.2f} rows={rows:.0f} bytes={wire:.0f}",
             flush=True,
         )
 
 
 def stages(tasks, mode, host, pair, expected):
+    uses_dma = mode in ("host_dma", "host_dma_single")
     side_scatter = sorted(t for t in tasks if "sfadmascatter" in t.name.lower().replace("_", ""))
     copies = [t for t in tasks if is_copy(t)]
     freq = Counter(t.stream for t in copies)
     roots = [s for s, n in freq.items() if n == 1]
-    if len(roots) != 1 or len(copies) != (1 if mode == "host_dma" else 4):
+    if len(roots) != 1 or len(copies) != (1 if uses_dma else 4):
         raise ValueError(f"{mode}: expected one inline indexer and three consumer loads, copy streams={freq}")
     root = roots[0]
     main = sorted(t for t in tasks if t.stream == root)
@@ -136,7 +157,7 @@ def stages(tasks, mode, host, pair, expected):
     plan_ready = marks.pop(0).stop
     front = compute_times(main)
     result = dict(front_core_us=front, front_core_total_us=sum(front.values()), layers={})
-    ready = side_scatter if mode == "host_dma" else sorted(t for t in copies if t.stream != root)
+    ready = side_scatter if uses_dma else sorted(t for t in copies if t.stream != root)
     if len(ready) != 3:
         raise ValueError(f"{mode}: expected three ready layers, got {len(ready)}")
     for i, (start, end) in enumerate(zip(marks[::2], marks[1::2], strict=True)):
@@ -149,11 +170,11 @@ def stages(tasks, mode, host, pair, expected):
             consumer_wait_us=duration(waits[0]),
             kv_pending_us=max(0, ready[i].stop - waits[0].start) / 1000,
             ready_slack_us=max(0, waits[0].start - ready[i].stop) / 1000,
-            **{("hbm_scatter_us" if mode == "host_dma" else "aiv_host_copy_us"): duration(ready[i])},
+            **{("hbm_scatter_us" if uses_dma else "aiv_host_copy_us"): duration(ready[i])},
         )
         if mode == "adjacent":
             result["layers"][LAYERS[i]]["copy_intersects_main_core_us"] = intersect_core_us([ready[i]], main)
-    if mode != "host_dma":
+    if not uses_dma:
         return result
     side = side_scatter[0].stream
     groups = defaultdict(list)
@@ -181,7 +202,8 @@ def stages(tasks, mode, host, pair, expected):
     stream = host["stream"] if host["stream"] in streams else next(iter(streams)) if len(streams) == 1 else None
     if stream is None:
         raise ValueError(f"could not identify external H2D stream {host['stream']}, candidates={list(streams)}")
-    sample = host["samples"][str(pair)]
+    readings = host["single"] if mode == "host_dma_single" else host
+    sample = readings["samples"][str(pair)]
     result.update(
         metadata_bytes=host["metadata_bytes"],
         metadata_d2h_active_us=sum(map(duration, meta)),
@@ -215,9 +237,10 @@ def stages(tasks, mode, host, pair, expected):
             rows=int(count),
             wire_bytes=int(size),
             cpu_pack_us=pack,
+            pack_threads=sampled_threads(sample, i),
             cpu_dma_submit_us=submit,
             h2d_device_us=sum(map(duration, burst)),
-            h2d_event_us=host["h2d_event_us"][str(pair)][i],
+            h2d_event_us=readings["h2d_event_us"][str(pair)][i],
             h2d_intersects_previous_scatter_us=overlap,
             h2d_intersects_main_core_us=intersect_core_us(burst, main),
             h2d_end_to_scatter_start_us=(ready[i].start - burst[-1].stop) / 1000,
@@ -229,7 +252,7 @@ def summarize_dma(directory, rank, schedule, expected):
     host = json.loads((directory / f"rank{rank}.host.json").read_text())
     wall = json.loads((directory / f"rank{rank}.ranges.json").read_text())
     native = native_timelines(directory, rank, None)
-    result = {"adjacent": [], "host_dma": []}
+    result = {mode: [] for _, mode in schedule}
     for pair, mode, _, tasks, comm in trace_ranges(
         directory / f"rank{rank}.trace.json", schedule, native=native, wall_ranges=wall
     ):

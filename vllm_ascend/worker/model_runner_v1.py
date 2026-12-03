@@ -605,6 +605,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             self._sfa_full_graph.retrieval_overlap = SharedRetrievalOverlap(
                 prefetch_pieces, prefetch_low_priority, main_gate=prefetch_main_gate, multi_layer=prefetch_multi_layer,
                 host_dma=host_dma,
+                pack_threads=envs_ascend.VLLM_ASCEND_SFA_HOST_PACK_THREADS if host_dma else 1,
                 local_tp4=(self.parallel_config.tensor_parallel_size == 4
                            and self.parallel_config.nnodes_within_dp == 1
                            and self.parallel_config.distributed_executor_backend == "mp"),

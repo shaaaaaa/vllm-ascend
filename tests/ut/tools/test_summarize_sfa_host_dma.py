@@ -50,19 +50,25 @@ def test_profile_pairs_each_consumer_and_split_dma(report):
     assert out["layers"]["B"]["h2d_intersects_previous_scatter_us"] == 5
     assert [out["layers"][name]["kv_pending_us"] for name in "ABC"] == [12, 4, 0]
     assert [out["layers"][name]["h2d_device_us"] for name in "ABC"] == [4, 6, 4]
+    host["single"] = {"samples": {"0": [1, 2] + [9, 1, 5, 5824] * 3 + [1, 1, 1]}, "h2d_event_us": {"0": [6, 7, 8]}}
+    host["samples"]["0"].extend([4, 2, 3])
+    assert report.stages(rows, "host_dma", host, 0, 5)["layers"]["B"]["pack_threads"] == 2
+    single = report.stages(rows, "host_dma_single", host, 0, 5)
+    assert single["layers"]["A"]["cpu_pack_us"] == 9 and single["layers"]["C"]["h2d_event_us"] == 8
     with pytest.raises(ValueError, match="expected 6 rows"):
         report.stages(rows, "host_dma", host, 0, 6)
 
 
 def test_critical_rank_is_selected_separately_per_arm_and_pair(report, tmp_path):
     runs = [
-        {"adjacent": [3, 2], "grouped_aiv": [3.5, 2], "host_dma": [2, 3]},
-        {"adjacent": [2, 4], "grouped_aiv": [2, 4], "host_dma": [2.5, 2]},
+        {"adjacent": [3, 2], "grouped_aiv": [3.5, 2], "host_dma_single": [3, 2], "host_dma": [2, 3]},
+        {"adjacent": [2, 4], "grouped_aiv": [2, 4], "host_dma_single": [2, 2.5], "host_dma": [2.5, 2]},
     ]
     report.report_pair(runs, [1, 1], tmp_path)
     data = json.loads((tmp_path / "pair.json").read_text())
     assert data["paired_saved_us"] == [500, 1000]
     assert data["dma_vs_grouped_us"] == [1000, 1000]
+    assert data["pack_vs_single_us"] == [500, -500]
 
 
 def test_native_stages_and_nested_hccl_events(report, capsys):

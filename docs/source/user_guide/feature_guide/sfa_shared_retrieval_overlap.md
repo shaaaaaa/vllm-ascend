@@ -61,6 +61,7 @@ export VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN=1
 export VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP=1
 export VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER=1
 export VLLM_ASCEND_SFA_PREFETCH_HOST_DMA=1
+export VLLM_ASCEND_SFA_HOST_PACK_THREADS=4
 export VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE=0
 export VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY=0
 export VLLM_ASCEND_SFA_PREFETCH_PIECES=1
@@ -76,19 +77,43 @@ Empty layers send zero payload bytes. The main stream waits for the layer it
 is about to consume. The registered source pages stay leased until the root
 graph completes. Only the local scatter uses AIV for the three consumer loads.
 
+`VLLM_ASCEND_SFA_HOST_PACK_THREADS` sets the thread limit per rank, including the DMA
+submission thread. The default is 4, capped by the worker's CPU affinity. All capture
+sizes and layer groups on a rank share the same helpers. Each helper packs a contiguous
+range of the selected rows directly into its final region of the pinned packet.
+The ranges contain equal numbers of candidates, including when one request supplies
+most of the misses. Each participant needs at least 256 KiB of candidate payload
+for parallel packing. Packets below 512 KiB use the submission thread alone.
+Setting the limit to 1 selects the single-thread packer.
+
 Staging is reused across indexers on a single graph-side stream. For 16 lanes,
 4096 candidate rows per lane, BF16 widths 512/64 and three consumers, one arena
 uses 216.75 MiB each of HBM and pinned host KV storage per rank, plus host
 metadata. Larger capture buckets can serve smaller keys at the same packed width.
 
-The four-rank unit test compares adjacent AIV prefetch, grouped AIV prefetch
-and grouped DMA. Twelve balanced rounds report the slowest rank for each arm.
+The four-rank unit test compares adjacent AIV prefetch, grouped AIV prefetch,
+single-thread grouped DMA and grouped DMA with the configured thread limit.
+Both DMA captures use the same pinned buffers, HBM staging, transfers and consumer
+joins. Twelve balanced rounds report the slowest rank for each arm.
+`[HOST_DMA_PACK]` gives the paired group saving from parallel packing.
 Separate marked captures provide host wakeup, packing, H2D submission, device
 DMA, HBM scatter, per-layer consumer waits and hardware timeline intersections.
 The output directory contains the paired samples, per-rank JSON and native
 MindStudio profiles. The graph runs GLM-shaped projections, sparse attention,
 shared experts and TP/DCP communication. Measure routed MoE and service TPOT
 on the full model.
+
+The CPU microbenchmark uses 1,592 rank-local misses per layer, equal-work
+1/2/4-thread rounds and a one-thread control with contiguous source token IDs.
+Run it in the companion LMCache-Ascend checkout to measure the D host directly.
+
+```bash
+c++ -O3 -std=c++17 -pthread tests/native/test_host_dma_pack.cpp \
+  csrc/graph/host_dma_pack_team.cpp -o /tmp/test_host_dma_pack
+/tmp/test_host_dma_pack --bench
+```
+
+Run the four-rank decode comparison in the vllm-ascend checkout.
 
 ```bash
 GLOO_SOCKET_IFNAME=lo python -m torch.distributed.run --nnodes=1 --nproc-per-node=4 \

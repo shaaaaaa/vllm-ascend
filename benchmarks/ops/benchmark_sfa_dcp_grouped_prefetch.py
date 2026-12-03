@@ -22,8 +22,8 @@ from benchmark_sfa_target_preparation import BLOCK, LATENT, QUERY_ROWS, ROPE, TO
 MODES = ("serial", "adjacent", "grouped_no_a2a_window", "grouped_gate", "adjacent_16", "grouped_gate_1")
 COPY_MODES = ("copy_1", "copy_16", "copy_16_token", "copy_16_plan_token")
 WINDOW_PAIR = ("grouped_8_events", "grouped_8_compute")
-DMA_PAIR = ("adjacent", "host_dma")
-DMA_MODES = ("adjacent", "grouped_aiv", "host_dma")
+DMA_PROFILES = ("adjacent", "host_dma_single", "host_dma")
+DMA_MODES = ("adjacent", "grouped_aiv", "host_dma_single", "host_dma")
 CORES, PIECES = 20, 16
 LAYERS = ("indexer", "A", "B", "C")
 
@@ -148,11 +148,15 @@ class GroupPipeline(QueryFirstPipeline):
         self.mark_joins = False
         if host_dma:
             from lmcache_ascend.v1.npu_connector.host_dma import HostDmaPool
+            from vllm_ascend import envs
 
-            self.dma_pool = HostDmaPool()
+            self.dma_pool = HostDmaPool(envs.VLLM_ASCEND_SFA_HOST_PACK_THREADS)
             width = self.workspace.miss_tokens.shape[1]
-            self.dma_group = SharedPrefetchGroup(edges(1), width, dma_pool=self.dma_pool)
-            self.dma_diagnostic = SharedPrefetchGroup(edges(1), width, dma_pool=self.dma_pool, diagnostics=True)
+            self.dma_groups = {
+                (mode, diag): SharedPrefetchGroup(edges(1), width, dma_pool=self.dma_pool, diagnostics=diag,
+                                                  single_thread_pack=mode == "host_dma_single")
+                for mode in ("host_dma_single", "host_dma") for diag in (False, True)
+            }
             self.dma_aiv_control = SharedPrefetchGroup(edges(1), width)
             for layer in range(1, len(self.transfers)):
                 self.transfers[layer].bind_batch(sources[layer].sources, 0)
@@ -225,10 +229,10 @@ class GroupPipeline(QueryFirstPipeline):
         from vllm_ascend.patch.worker.patch_unquantized_gemm import sfa_router_gemm
 
         grouped = mode in ("grouped_gate", "grouped_no_a2a_window", "grouped_gate_1", *WINDOW_PAIR)
-        use_dma = mode == "host_dma"
+        use_dma = mode in ("host_dma_single", "host_dma")
         group = self.prefetch_one if mode == "grouped_gate_1" else self.prefetch
         if use_dma:
-            group = self.dma_diagnostic if self.mark_joins else self.dma_group
+            group = self.dma_groups[mode, self.mark_joins]
         if mode == "grouped_aiv":
             group = self.dma_aiv_control
         if mode in WINDOW_PAIR:
@@ -721,24 +725,26 @@ def run_group_latency(root, control, profile_from=None, *, window_pair_only=Fals
             # Timing above used plain production jobs. Add device join markers
             # and host clocks only to separate diagnostic graph captures.
             pipe.mark_joins = True
-            diag = {mode: pipe.capture_group(mode, frames[1])[0] for mode in DMA_PAIR}
-            schedule = [(i, mode) for i, order in enumerate(balanced_orders(DMA_PAIR, pairs=4)) for mode in order]
-            cpu = {}
-            h2d = {}
-            dma = pipe.dma_diagnostic.host_dma
+            diag = {mode: pipe.capture_group(mode, frames[1])[0] for mode in DMA_PROFILES}
+            schedule = [(i, mode) for i, order in enumerate(balanced_orders(DMA_PROFILES, pairs=6)) for mode in order]
+            samples = {mode: dict(samples={}, h2d_event_us={}) for mode in ("host_dma_single", "host_dma")}
 
             def record_sample(pair, mode):
-                if mode == "host_dma":
-                    cpu[pair] = dma.job.last_sample()
-                    h2d[pair] = dma.job.h2d_time_us()
+                if mode in samples:
+                    job = pipe.dma_groups[mode, True].host_dma.job
+                    samples[mode]["samples"][pair] = job.last_sample()
+                    samples[mode]["h2d_event_us"][pair] = job.h2d_time_us()
 
             profile_breakdown(directory, pipe, prime, diag, schedule, control, on_replay=record_sample)
-            host = dict(stream=dma.storage[2].stream_id(), samples=cpu, h2d_event_us=h2d,
+            dma = pipe.dma_groups["host_dma", True].host_dma
+            host = dict(stream=dma.storage[2].stream_id(), **samples["host_dma"], single=samples["host_dma_single"],
+                        pack_thread_limit=pipe.dma_pool.pack_threads,
                         staging_hbm_bytes=dma.storage[0].numel(), staging_pinned_kv_bytes=dma.storage[0].numel(),
                         metadata_bytes=pipe.workspace.miss_tokens.numel() * pipe.workspace.miss_tokens.element_size()
                         + args.requests * (4 + 8 * 3))
             (directory / f"rank{rank}.host.json").write_text(json.dumps(host))
-            print_native_samples(rank, cpu, h2d)
+            for mode, values in samples.items():
+                print_native_samples(rank, values["samples"], values["h2d_event_us"], mode)
             dist.barrier(group=control)
             # Export each rank locally, concurrently, and exchange exceptions.
             error = None
