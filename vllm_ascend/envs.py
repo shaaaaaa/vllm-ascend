@@ -226,6 +226,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # D only, non-sensitive. 0 (default) queues one layer ahead. 1 queues
     # all eligible shared consumers at their indexer. Requires overlap and restart.
     "VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER": lambda: _strict_binary_env("VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER"),
+    # D-node full graph. CPU packs rank-local KV misses for one H2D DMA per
+    # consumer. Requires shared multi-layer prefetch, with the AIV gate off.
+    "VLLM_ASCEND_SFA_PREFETCH_HOST_DMA": lambda: _strict_binary_env("VLLM_ASCEND_SFA_PREFETCH_HOST_DMA"),
     # Pieces per layer transfer. The gated path defaults to 8, ordinary overlap to 1.
     "VLLM_ASCEND_SFA_PREFETCH_PIECES": lambda: int(
         os.getenv("VLLM_ASCEND_SFA_PREFETCH_PIECES", str(default_sfa_prefetch_pieces(_sfa_prefetch_main_gate())))

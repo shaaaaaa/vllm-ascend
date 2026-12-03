@@ -594,6 +594,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         prefetch_low_priority = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY
         prefetch_main_gate = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE
         prefetch_multi_layer = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER
+        host_dma = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_HOST_DMA
         self._sfa_single_agreement = None
         self._sfa_independent = None
         if envs_ascend.VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP:
@@ -603,11 +604,12 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
 
             self._sfa_full_graph.retrieval_overlap = SharedRetrievalOverlap(
                 prefetch_pieces, prefetch_low_priority, main_gate=prefetch_main_gate, multi_layer=prefetch_multi_layer,
+                host_dma=host_dma,
                 local_tp4=(self.parallel_config.tensor_parallel_size == 4
                            and self.parallel_config.nnodes_within_dp == 1
                            and self.parallel_config.distributed_executor_backend == "mp"),
             )
-        elif prefetch_pieces != 1 or prefetch_low_priority or prefetch_main_gate or prefetch_multi_layer:
+        elif prefetch_pieces != 1 or prefetch_low_priority or prefetch_main_gate or prefetch_multi_layer or host_dma:
             raise ValueError("SFA prefetch scheduling requires VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP=1")
         self._sfa_preparation_groups = (
             preparation_error_groups(

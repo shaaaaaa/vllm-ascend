@@ -66,7 +66,14 @@ def test_dcp4_eight_piece_window_pair(query_first_world, monkeypatch):
     _run_group_window_latency(query_first_world, monkeypatch, window_pair_only=True)
 
 
-def _run_group_window_latency(query_first_world, monkeypatch, profile_from=None, *, window_pair_only=False):
+@torch.inference_mode()
+def test_dcp4_host_dma_latency(query_first_world, monkeypatch):
+    """Paired TP4/DCP4 graph latency, byte parity and per-layer DMA costs."""
+    _run_group_window_latency(query_first_world, monkeypatch, host_dma=True)
+
+
+def _run_group_window_latency(query_first_world, monkeypatch, profile_from=None, *, window_pair_only=False,
+                              host_dma=False):
     world, control, root = query_first_world
     if world != 4:
         pytest.skip("this comparison uses four TP/DCP ranks")
@@ -80,7 +87,7 @@ def _run_group_window_latency(query_first_world, monkeypatch, profile_from=None,
     try:
         torch.set_num_threads(1)
         torch.npu.config.allow_internal_format = True
-        run_group_latency(root, control, profile_from, window_pair_only=window_pair_only)
+        run_group_latency(root, control, profile_from, window_pair_only=window_pair_only, host_dma=host_dma)
     finally:
         torch.set_num_threads(threads)
         if internal_format in (b"enable", b"disable"):

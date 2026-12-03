@@ -49,6 +49,54 @@ finished sooner. `candidate_faster_pairs` counts the eight pairwise comparisons.
 
 ## Schedule and integration
 
+### Pack sparse decode KV on the host and upload with DMA
+
+Enable the experimental backend on D workers using the matching LMCache and
+LMCache-Ascend checkouts. Build the LMCache-Ascend native extension with CANN
+8.5.1. The default for `VLLM_ASCEND_SFA_PREFETCH_HOST_DMA` is `0`.
+
+```bash
+export VLLM_ASCEND_SFA_FULL_GRAPH=1
+export VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN=1
+export VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP=1
+export VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER=1
+export VLLM_ASCEND_SFA_PREFETCH_HOST_DMA=1
+export VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE=0
+export VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY=0
+export VLLM_ASCEND_SFA_PREFETCH_PIECES=1
+```
+
+The real indexer layer retrieves its own KV inline. At the indexer fork the
+graph downloads the rank-local miss IDs, counts and handles to CPU source
+tables. The captured host callback wakes a C++ worker. The worker gathers
+the selected K/PE rows and issues a variable-length H2D on its own stream
+as soon as each layer is packed. The graph scatters each packet from HBM to
+that layer's paged slots and records the existing per-layer completion event.
+Empty layers send zero payload bytes. The main stream waits for the layer it
+is about to consume. The registered source pages stay leased until the root
+graph completes. Only the local scatter uses AIV for the three consumer loads.
+
+Staging is reused across indexers on a single graph-side stream. For 16 lanes,
+4096 candidate rows per lane, BF16 widths 512/64 and three consumers, one arena
+uses 216.75 MiB each of HBM and pinned host KV storage per rank, plus host
+metadata. Larger capture buckets can serve smaller keys at the same packed width.
+
+The four-rank unit test compares adjacent AIV prefetch, grouped AIV prefetch
+and grouped DMA. Twelve balanced rounds report the slowest rank for each arm.
+Separate marked captures provide host wakeup, packing, H2D submission, device
+DMA, HBM scatter, per-layer consumer waits and hardware timeline intersections.
+The output directory contains the paired samples, per-rank JSON and native
+MindStudio profiles. The graph runs GLM-shaped projections, sparse attention,
+shared experts and TP/DCP communication. Measure routed MoE and service TPOT
+on the full model.
+
+```bash
+GLOO_SOCKET_IFNAME=lo python -m torch.distributed.run --nnodes=1 --nproc-per-node=4 \
+  --master-addr=127.0.0.1 --master-port=29617 --module pytest -q -s --disable-warnings \
+  --confcutdir=tests/e2e/multicard -o addopts= \
+  tests/e2e/multicard/test_sfa_dcp_query_first_npu.py::test_dcp4_host_dma_latency
+```
+
 ### Give the main decode path priority on CANN 8.5.1
 
 Enable this setting on D with full target graphs, shared resident planning

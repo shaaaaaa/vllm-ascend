@@ -22,6 +22,8 @@ from benchmark_sfa_target_preparation import BLOCK, LATENT, QUERY_ROWS, ROPE, TO
 MODES = ("serial", "adjacent", "grouped_no_a2a_window", "grouped_gate", "adjacent_16", "grouped_gate_1")
 COPY_MODES = ("copy_1", "copy_16", "copy_16_token", "copy_16_plan_token")
 WINDOW_PAIR = ("grouped_8_events", "grouped_8_compute")
+DMA_PAIR = ("adjacent", "host_dma")
+DMA_MODES = ("adjacent", "grouped_aiv", "host_dma")
 CORES, PIECES = 20, 16
 LAYERS = ("indexer", "A", "B", "C")
 
@@ -109,7 +111,7 @@ class QuantizedProjection:
 
 
 class GroupPipeline(QueryFirstPipeline):
-    def __init__(self, args, inputs, sources, dcp_group, *, include_shared=False):
+    def __init__(self, args, inputs, sources, dcp_group, *, include_shared=False, host_dma=False):
         from vllm_ascend.compilation.sfa_retrieval_overlap import (
             EVENT_WINDOWS,
             CopyGate,
@@ -143,6 +145,17 @@ class GroupPipeline(QueryFirstPipeline):
                          for transfer, dest in zip(self.transfers[1:], self.layer_caches[1:], strict=True))
 
         self.adjacent = edges(1)
+        self.mark_joins = False
+        if host_dma:
+            from lmcache_ascend.v1.npu_connector.host_dma import HostDmaPool
+
+            self.dma_pool = HostDmaPool()
+            width = self.workspace.miss_tokens.shape[1]
+            self.dma_group = SharedPrefetchGroup(edges(1), width, dma_pool=self.dma_pool)
+            self.dma_diagnostic = SharedPrefetchGroup(edges(1), width, dma_pool=self.dma_pool, diagnostics=True)
+            self.dma_aiv_control = SharedPrefetchGroup(edges(1), width)
+            for layer in range(1, len(self.transfers)):
+                self.transfers[layer].bind_batch(sources[layer].sources, 0)
         self.adjacent_16 = edges(PIECES)
         self.prefetch = SharedPrefetchGroup(edges(PIECES, self.gate), self.workspace.miss_tokens.shape[1])
         self.prefetch_one = SharedPrefetchGroup(edges(1, self.gate), self.workspace.miss_tokens.shape[1])
@@ -212,14 +225,20 @@ class GroupPipeline(QueryFirstPipeline):
         from vllm_ascend.patch.worker.patch_unquantized_gemm import sfa_router_gemm
 
         grouped = mode in ("grouped_gate", "grouped_no_a2a_window", "grouped_gate_1", *WINDOW_PAIR)
+        use_dma = mode == "host_dma"
         group = self.prefetch_one if mode == "grouped_gate_1" else self.prefetch
+        if use_dma:
+            group = self.dma_diagnostic if self.mark_joins else self.dma_group
+        if mode == "grouped_aiv":
+            group = self.dma_aiv_control
         if mode in WINDOW_PAIR:
             group = self.prefetch_eight
         # This Python selection runs during warmup/capture. Both paired arms
         # replay exactly the same inputs, destinations, descriptor and slice count.
         self.gate.compute_windows = self.event_windows if mode == WINDOW_PAIR[0] else self.serving_windows
         adjacent = {"adjacent": self.adjacent, "adjacent_16": self.adjacent_16}
-        edges = group.edges if grouped else adjacent.get(mode, ())
+        from_indexer = grouped or use_dma or mode == "grouped_aiv"
+        edges = group.edges if from_indexer else adjacent.get(mode, ())
         router_edges = {str(i): edge for i, edge in enumerate(edges)} if grouped else {}
         context = SimpleNamespace(sfa_copy_gate=self.gate if grouped else None, sfa_router_copy_edges=router_edges)
         hidden, cos, sin, current_slots = self.frame_inputs[frame[0].data_ptr()]
@@ -233,7 +252,11 @@ class GroupPipeline(QueryFirstPipeline):
                     qkv = incoming.join(impl.qkv, hidden)[0]
                 else:
                     if incoming is not None:
+                        if self.mark_joins:
+                            self.gate.native.set_limit(1)
                         incoming.join()
+                        if self.mark_joins:
+                            self.gate.native.set_limit(0)
                     qkv = impl.qkv(hidden)[0]
                 q_c, kv = qkv.split((self.args.q_rank, LATENT + ROPE), dim=-1)
                 q_c = self.rms_norm(q_c, self.norm_weight, epsilon=1e-6)[0]
@@ -243,7 +266,9 @@ class GroupPipeline(QueryFirstPipeline):
                 rope = impl.rope_single(rope, cos, sin)
                 if layer == 0:
                     _, _, topk, selected, counts, slots = self.prepare(frame)
-                    if grouped:
+                    if self.mark_joins:
+                        self.gate.native.set_limit(1)  # Hardware timestamp of this replay's completed plan.
+                    if from_indexer:
                         group.launch(selected, self.bridge[4], slots, producer_counts=counts)
                 if incoming is None:
                     self.transfers[layer].load(selected, counts, slots, max_aiv_cores=CORES)
@@ -503,6 +528,11 @@ def balanced_orders(modes, pairs=12):
     # Even-arm Williams rotations balance position and predecessor. Both
     # experiments have an even number of arms dividing the 12 pairs.
     width = len(modes)
+    if width == 3:
+        assert pairs % 6 == 0
+        orders = list(itertools.permutations(modes)) * (pairs // 6)
+        random.Random(19).shuffle(orders)
+        return orders
     assert width % 2 == 0 and pairs % width == 0
     offsets = [0, *(j for i in range(1, width // 2) for j in (i, width - i)), width // 2]
     orders = [tuple(modes[(start + offset) % width] for offset in offsets) for start in range(width)] * (pairs // width)
@@ -510,7 +540,7 @@ def balanced_orders(modes, pairs=12):
     return orders
 
 
-def profile_breakdown(directory, pipe, prime, graphs, schedule, control):
+def profile_breakdown(directory, pipe, prime, graphs, schedule, control, *, on_replay=None):
     import torch_npu
 
     rank = dist.get_rank()
@@ -540,6 +570,13 @@ def profile_breakdown(directory, pipe, prime, graphs, schedule, control):
                 graphs[mode].replay()
                 torch.npu.synchronize()
                 ranges.append((pair, mode, lo, time.time_ns()))
+            if on_replay is not None:
+                error = None
+                try:
+                    on_replay(pair, mode)
+                except Exception as exc:
+                    error = f"rank={rank} {mode} pair={pair} diagnostic error: {exc}"
+                agree_on_error(error, control)
     error = None
     try:
         (directory / f"rank{rank}.ranges.json").write_text(json.dumps(ranges))
@@ -590,7 +627,7 @@ def prior_timings(prior, manifest):
     return samples
 
 
-def run_group_latency(root, control, profile_from=None, *, window_pair_only=False):
+def run_group_latency(root, control, profile_from=None, *, window_pair_only=False, host_dma=False):
     from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
 
     from vllm_ascend.utils import create_hccl_pg_options
@@ -606,7 +643,7 @@ def run_group_latency(root, control, profile_from=None, *, window_pair_only=Fals
         dcp_size=4,
         rank=rank,
         requests=16,
-        history=8192,
+        history=24576 if host_dma else 8192,
         live_tokens=127,
         layers=4,
         layout="uniform",
@@ -637,13 +674,13 @@ def run_group_latency(root, control, profile_from=None, *, window_pair_only=Fals
             cleanup.callback(source.close)
             pages.append(source)
         pipe = GroupPipeline(args, (frames, rows.to(device), ends.to(device)), pages, group,
-                             include_shared=window_pair_only)
+                             include_shared=window_pair_only or host_dma, host_dma=host_dma)
         cleanup.callback(pipe.close)
         if window_pair_only:
             agree_on_error(None if pipe.gate.supports_decoder_windows else
                            f"rank={rank} unqualified compute windows: {pipe.gate.soc} CANN {pipe.gate.cann}", control)
         prime = pipe.capture_group("serial", frames[0])[0]
-        modes = WINDOW_PAIR if window_pair_only else MODES
+        modes = DMA_MODES if host_dma else WINDOW_PAIR if window_pair_only else MODES
         arms = {mode: pipe.capture_group(mode, frames[1]) for mode in modes}
         first_hidden = pipe.frame_inputs[frames[1][0].data_ptr()][0]
         reference_hidden = [first_hidden.clone() for _ in LAYERS]
@@ -657,10 +694,62 @@ def run_group_latency(root, control, profile_from=None, *, window_pair_only=Fals
                 failures.append(str(exc))
         if failures:
             raise ReplayParityError("\n".join(failures))
+        if host_dma:
+            # Same executable graph, different device plan. Retain each
+            # frame's final current-KV entry, which is outside the CPU history.
+            dest = frames[1][0][..., :205]
+            saved = dest.clone()
+            dest.copy_(frames[0][0][..., :205])
+            try:
+                check_replay(pipe, "host_dma_zero_misses", arms["host_dma"], prime,
+                             [set() for _ in expected], reference, reference_hidden, first_cpu, control)
+            finally:
+                dest.copy_(saved)
         local_misses = [None] * 4
         dist.all_gather_object(local_misses, sum(map(len, expected)), group=control)
         assert sum(local_misses) == args.requests * 410
         graphs = {mode: arm[0] for mode, arm in arms.items()}
+        if host_dma:
+            from summarize_sfa_host_dma import print_native_samples, report_pair, summarize_dma
+
+            gathered = measure_graphs(pipe, prime, graphs, control, experiments=(DMA_MODES,))
+            folder = [mkdtemp(prefix="dcp-host-dma-", dir=Path.cwd()) if rank == 0 else None]
+            dist.broadcast_object_list(folder, src=0, group=control)
+            directory = Path(folder[0])
+            if rank == 0:
+                report_pair(gathered, local_misses, directory)
+            # Timing above used plain production jobs. Add device join markers
+            # and host clocks only to separate diagnostic graph captures.
+            pipe.mark_joins = True
+            diag = {mode: pipe.capture_group(mode, frames[1])[0] for mode in DMA_PAIR}
+            schedule = [(i, mode) for i, order in enumerate(balanced_orders(DMA_PAIR, pairs=4)) for mode in order]
+            cpu = {}
+            h2d = {}
+            dma = pipe.dma_diagnostic.host_dma
+
+            def record_sample(pair, mode):
+                if mode == "host_dma":
+                    cpu[pair] = dma.job.last_sample()
+                    h2d[pair] = dma.job.h2d_time_us()
+
+            profile_breakdown(directory, pipe, prime, diag, schedule, control, on_replay=record_sample)
+            host = dict(stream=dma.storage[2].stream_id(), samples=cpu, h2d_event_us=h2d,
+                        staging_hbm_bytes=dma.storage[0].numel(), staging_pinned_kv_bytes=dma.storage[0].numel(),
+                        metadata_bytes=pipe.workspace.miss_tokens.numel() * pipe.workspace.miss_tokens.element_size()
+                        + args.requests * (4 + 8 * 3))
+            (directory / f"rank{rank}.host.json").write_text(json.dumps(host))
+            print_native_samples(rank, cpu, h2d)
+            dist.barrier(group=control)
+            # Export each rank locally, concurrently, and exchange exceptions.
+            error = None
+            try:
+                summarize_dma(directory, rank, schedule, local_misses[rank])
+            except Exception as exc:
+                error = f"rank={rank}: {type(exc).__name__}: {exc}; raw profile={directory}"
+            agree_on_error(error, control)
+            if rank == 0:
+                print(f"[HOST_DMA] profile and per-replay breakdown: {directory}", flush=True)
+            return
         if window_pair_only:
             gathered = measure_graphs(pipe, prime, graphs, control, experiments=(WINDOW_PAIR,))
             if rank == 0:

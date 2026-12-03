@@ -237,7 +237,7 @@ class RetrievalEdge:
             return qkv_projection(*projection_args)
 
 
-def _submit_transfers(edges, copy_plan=None) -> None:
+def _submit_transfers(edges, copy_plan=None, host_dma=None) -> None:
     """One graph fork, with a distinct side-stream completion record after each layer."""
     first = edges[0]
     main = torch.npu.current_stream()
@@ -252,8 +252,15 @@ def _submit_transfers(edges, copy_plan=None) -> None:
     before = tracker.before_first_fork(main) if tracker is not None and tracker.side is None else None
     with torch.npu.stream(first.stream):
         first.stream.wait_event(first.start)
-        for edge in edges:
-            edge.enqueue_on_side(copy_plan)
+        if host_dma is not None:
+            host_dma.begin(first.payload)
+            for i, edge in enumerate(edges):
+                host_dma.scatter(i, edge)
+                edge.done.record(edge.stream)
+                edge.pending_join = True
+        else:
+            for edge in edges:
+                edge.enqueue_on_side(copy_plan)
         if before is not None:
             tracker.after_first_fork(first.stream, before)
 
@@ -261,7 +268,8 @@ def _submit_transfers(edges, copy_plan=None) -> None:
 class SharedPrefetchGroup:
     """One producer payload, one background FIFO, independently joined consumers."""
 
-    def __init__(self, edges: tuple[RetrievalEdge, ...], packed_width: int | None = None) -> None:
+    def __init__(self, edges: tuple[RetrievalEdge, ...], packed_width: int | None = None, *,
+                 dma_pool=None, diagnostics=False) -> None:
         if not edges:
             raise ValueError("shared prefetch group requires at least one consumer")
         self.edges = edges
@@ -272,6 +280,11 @@ class SharedPrefetchGroup:
         if any(edge.gate is not edges[0].gate for edge in edges):
             raise ValueError("all consumers of an indexer must share the copy FIFO's admission word")
         self.copy_plan = None
+        self.host_dma = None
+        if dma_pool is not None:
+            if packed_width is None or any(edge.gate is not None or edge.pieces != 1 for edge in edges):
+                raise ValueError("host DMA requires a fixed-width group with unsliced transfers")
+            self.host_dma = dma_pool.group(edges, packed_width, diagnostics=diagnostics)
         self.packed_width = packed_width
         first = edges[0]
         self.pieces = first.pieces
@@ -306,7 +319,10 @@ class SharedPrefetchGroup:
                 # dense counts and the slice table before any of the side consumers.
                 first.transfer.publish_copy_plan(producer_counts, payload[1], plan, self.packed_width,
                                                  self.pieces, first.max_aiv_cores)
-        _submit_transfers(self.edges, plan)
+        if self.host_dma is None:
+            _submit_transfers(self.edges, plan)
+        else:
+            _submit_transfers(self.edges, plan, self.host_dma)
 
 
 @dataclass
@@ -388,11 +404,18 @@ class SharedRetrievalOverlap:
     """One stream per worker, immutable per-key edges after startup setup."""
 
     def __init__(self, pieces: int = 1, low_priority: bool = False, *, main_gate: bool = False,
-                 multi_layer: bool = False, local_tp4: bool = False) -> None:
+                 multi_layer: bool = False, local_tp4: bool = False, host_dma: bool = False) -> None:
         self.pieces = pieces
         self.low_priority = low_priority
         self.main_gate = main_gate
         self.multi_layer = multi_layer
+        self.dma_pool = None
+        if host_dma:
+            if not multi_layer or main_gate or low_priority or pieces != 1:
+                raise ValueError("host DMA requires MULTI_LAYER=1, MAIN_GATE=0, LOW_PRIORITY=0 and PIECES=1")
+            from lmcache_ascend.v1.npu_connector.host_dma import HostDmaPool
+
+            self.dma_pool = HostDmaPool()
         self.local_tp4 = local_tp4
         if self.pieces < 1:
             raise ValueError("VLLM_ASCEND_SFA_PREFETCH_PIECES must be positive")
@@ -486,8 +509,9 @@ class SharedRetrievalOverlap:
                                         plane[state.initialized_cache_capacity:key.request_capacity].zero_()
                                     state.initialized_cache_capacity = key.request_capacity
                             producer = by_name[group.members[0]]
-                            width = producer._staged_sfa_bridge_buffers[3].shape[1] if gate is not None else None
-                            indexer_groups[group.members[0]] = SharedPrefetchGroup(edges, width)
+                            needs_width = gate is not None or self.dma_pool is not None
+                            width = producer._staged_sfa_bridge_buffers[3].shape[1] if needs_width else None
+                            indexer_groups[group.members[0]] = SharedPrefetchGroup(edges, width, dma_pool=self.dma_pool)
             except BaseException:
                 self.failed = True
                 raise
@@ -502,7 +526,9 @@ class SharedRetrievalOverlap:
             "SFA %s captured for %s: edges=%d vup=%d router=%d pieces_per_transfer=%d "
             "indexer_groups=%d max_consumers_per_indexer=%d qkv_windows=%d "
             "copy_aiv_limit=%s soc=%s cann=%s windows=%s",
-            "main-path gate" if self.main_gate else "shared-group prefetch", key, len(edges),
+            ("host DMA" if self.dma_pool is not None else
+             "main-path gate" if self.main_gate else "shared-group prefetch"),
+            key, len(edges),
             sum("vup" in e.windows_used for e in edges), sum("router" in e.windows_used for e in edges),
             self.pieces, len(groups), max((len(g.edges) for g in groups), default=0),
             gate.counts["qkv"] if gate else 0, next((e.max_aiv_cores for e in edges), None),
@@ -536,6 +562,8 @@ class SharedRetrievalOverlap:
         self.incoming.clear()
         self.outgoing.clear()
         self.indexer_groups.clear()
+        if self.dma_pool is not None:
+            self.dma_pool.clear()
         self.stream = None
         self.failed = False
         # Layer cache references remain valid across graph-only recapture. KV
