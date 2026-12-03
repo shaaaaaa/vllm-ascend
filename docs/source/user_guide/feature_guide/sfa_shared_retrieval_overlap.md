@@ -77,14 +77,13 @@ Empty layers send zero payload bytes. The main stream waits for the layer it
 is about to consume. The registered source pages stay leased until the root
 graph completes. Only the local scatter uses AIV for the three consumer loads.
 
-`VLLM_ASCEND_SFA_HOST_PACK_THREADS` sets the thread limit per rank, including the DMA
-submission thread. The default is 4, capped by the worker's CPU affinity. All capture
-sizes and layer groups on a rank share the same helpers. Each helper packs a contiguous
-range of the selected rows directly into its final region of the pinned packet.
-The ranges contain equal numbers of candidates, including when one request supplies
-most of the misses. Each participant needs at least 256 KiB of candidate payload
-for parallel packing. Packets below 512 KiB use the submission thread alone.
-Setting the limit to 1 selects the single-thread packer.
+`VLLM_ASCEND_SFA_HOST_PACK_THREADS=N` uses up to N threads per rank, including
+the DMA submission thread. The worker's CPU affinity and the number of candidate
+rows bound the effective count. Setting 1 selects the single-thread packer.
+With the variable unset, the rank uses up to four threads, with one participant
+per 256 KiB of candidate payload and at least one for any packet. All capture
+sizes and layer groups on the rank share the helpers. Each helper packs a contiguous
+range of candidate rows into its region of the pinned packet.
 
 Staging is reused across indexers on a single graph-side stream. For 16 lanes,
 4096 candidate rows per lane, BF16 widths 512/64 and three consumers, one arena
@@ -107,7 +106,7 @@ The CPU microbenchmark uses 1,592 rank-local misses per layer and a one-thread
 control with contiguous source token IDs. With no thread setting it compares
 1/2/4-thread rounds. Setting `VLLM_ASCEND_SFA_HOST_PACK_THREADS=N` compares one
 thread with N on identical inputs. A value of 1 measures just the single-thread
-packer. `active_threads` reports the number used after affinity and packet-size limits.
+packer. `active_threads` reports the number that participated in packing.
 Run it in the companion LMCache-Ascend checkout to measure the D host directly.
 
 ```bash
