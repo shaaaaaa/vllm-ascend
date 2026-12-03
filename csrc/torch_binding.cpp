@@ -1776,9 +1776,11 @@ static at::Tensor resident_sorted_plan_common_(
     bool fused_remap,
     const at::Tensor &live_origins = {},
     at::Tensor selected_counts = {},
-    int64_t dcp_size = 1, int64_t dcp_rank = 0)
+    int64_t dcp_size = 1, int64_t dcp_rank = 0, int64_t phase = 0)
 {
     const auto device = topk_indices.device();
+    TORCH_CHECK(phase >= 0 && phase <= 2 && (fused_remap || phase == 0),
+                "resident plan phase must be 0 (both), 1 (finalize), or 2 (update)");
     const auto dcp_bits = Dcp ? resident_dcp_bits(dcp_size, dcp_rank) : 0;
     void* origin_ptr = nullptr;
     void* selected_count_ptr = nullptr;
@@ -2009,7 +2011,7 @@ static at::Tensor resident_sorted_plan_common_(
         shard_count_stride, shard_count_request_stride,
         miss_count_stride, generation_stride,
         block_table_width, block_size,
-        core_count, dcp_bits, dcp_rank, origin_ptr, selected_count_ptr]() -> int {
+        core_count, dcp_bits, dcp_rank, origin_ptr, selected_count_ptr, phase]() -> int {
         impl(
             stream, topk_ptr, packed_ptr, mapping_ptr,
             shard_count_ptr, block_table_ptr, request_state_ptr,
@@ -2032,7 +2034,8 @@ static at::Tensor resident_sorted_plan_common_(
             static_cast<uint32_t>(generation_stride),
             static_cast<uint32_t>(block_table_width),
             static_cast<uint32_t>(block_size),
-            core_count, dcp_bits, static_cast<uint32_t>(dcp_rank), origin_ptr, selected_count_ptr);
+            core_count, dcp_bits, static_cast<uint32_t>(dcp_rank), origin_ptr, selected_count_ptr,
+            static_cast<uint32_t>(phase));
         return 0;
     });
     cmd.Run();
@@ -2060,7 +2063,8 @@ at::Tensor npu_dsa_resident_sorted_plan_(
     at::Tensor &miss_counts,
     at::Tensor &target_slots,
     int64_t block_size,
-    int64_t dummy_state_base)
+    int64_t dummy_state_base,
+    int64_t phase)
 {
     return resident_sorted_plan_common_<QueryMembership>(
         topk_indices, shard_packed, shard_mapping, shard_counts,
@@ -2069,7 +2073,7 @@ at::Tensor npu_dsa_resident_sorted_plan_(
         state_counts, state_generations, prior_slots,
         shard_miss_tokens, shard_miss_positions, shard_evictable_slots,
         miss_tokens, miss_counts, target_slots,
-        block_size, dummy_state_base, true);
+        block_size, dummy_state_base, true, {}, {}, 1, 0, phase);
 }
 
 at::Tensor npu_dsa_resident_sorted_plan_no_remap_(
@@ -4055,19 +4059,19 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor(g!) miss_tokens, Tensor(h!) miss_counts, "
         "Tensor(i!) target_slots, int block_size, "
         "int dummy_state_base";
-    ops.def(("npu_dsa_resident_sorted_plan_" + resident_plan_args + ") -> Tensor(h!)").c_str());
+    ops.def(("npu_dsa_resident_sorted_plan_" + resident_plan_args + ", int phase=0) -> Tensor(h!)").c_str());
     ops.impl(
         "npu_dsa_resident_sorted_plan_",
         torch::kPrivateUse1,
         &vllm_ascend::npu_dsa_resident_sorted_plan_<false>);
-    ops.def(("npu_dsa_resident_membership_plan_" + resident_plan_args + ") -> Tensor(h!)").c_str());
+    ops.def(("npu_dsa_resident_membership_plan_" + resident_plan_args + ", int phase=0) -> Tensor(h!)").c_str());
     ops.impl(
         "npu_dsa_resident_membership_plan_",
         torch::kPrivateUse1,
         &vllm_ascend::npu_dsa_resident_sorted_plan_<true>);
     ops.def(("npu_dsa_resident_dcp_plan_" + resident_plan_args +
              ", bool fused_remap, Tensor live_origins, Tensor(k!) selected_counts,"
-             " int dcp_size, int dcp_rank) -> Tensor(h!)").c_str());
+             " int dcp_size, int dcp_rank, int phase=0) -> Tensor(h!)").c_str());
     ops.impl("npu_dsa_resident_dcp_plan_", torch::kPrivateUse1,
         &vllm_ascend::resident_sorted_plan_common_<true, true>);
     ops.def(

@@ -475,6 +475,7 @@ def prepare_sorted_resident_cache_fused_(
     block_size: int,
     query_membership: bool = False,
     dcp: ResidentDcpLayout | None = None,
+    on_misses_ready=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the production fused state update and top-k remap."""
     try:
@@ -495,21 +496,24 @@ def prepare_sorted_resident_cache_fused_(
         raise RuntimeError(
             "vllm_ascend_C does not expose the fused sorted resident planner; rebuild the extension"
         ) from error
-    _run_sorted_resident_plan_(
-        op,
+    args = (
         topk_indices,
         request_block_table,
         request_state_indices,
         request_state_generations,
         state,
         workspace,
-        block_size=block_size,
     )
-    return (
-        workspace.miss_tokens,
-        workspace.miss_counts[:, 0],
-        workspace.target_slots,
-    )
+    payload = workspace.miss_tokens, workspace.miss_counts[:, 0], workspace.target_slots
+    if on_misses_ready is None:
+        _run_sorted_resident_plan_(op, *args, block_size=block_size)
+    else:
+        # Finalize writes all three frozen inputs for the DMA FIFO. The update
+        # remaps top-k and publishes membership while the worker fetches KV.
+        _run_sorted_resident_plan_(partial(op, phase=1), *args, block_size=block_size)
+        on_misses_ready(*payload)
+        _run_sorted_resident_plan_(partial(op, phase=2), *args, block_size=block_size)
+    return payload
 
 
 def coordinate_sorted_resident_finalize_(

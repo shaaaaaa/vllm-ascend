@@ -443,6 +443,39 @@ def topology(lengths=(4,), dtype=torch.bfloat16, *, max_aiv_cores=0):
     return groups, impls, caches
 
 
+def test_host_dma_queues_indexer_first_and_waits_for_each_layer_independently(runtime):
+    module, _ = runtime
+    groups, impls, caches = topology((4, 1))
+    owner = module.SharedRetrievalOverlap(multi_layer=True)
+    received = []
+
+    def make_job(edges, *args, **kwargs):
+        return NS(begin=lambda payload: received.append(payload[1].clone()),
+                  complete_layer=lambda index, edge: received.append((index, edge.destinations[0].data_ptr())))
+
+    owner.dma_pool = NS(group=make_job)
+    key = Key()
+    # The runner only passes shared groups; g1l0 is a real unshared indexer.
+    owner.configure(tuple(impls.items()), groups[:1], caches)
+    owner.prepare(key, tuple(impls.items()), groups[:1], max_cube_tokens=1)
+    assert set(owner.indexer_groups[key]) == {"g0l0", "g1l0"}
+    assert set(owner.incoming[key]) == {"g0l1", "g0l2", "g0l3"}
+    ids = torch.arange(8, dtype=torch.int32).reshape(2, 4)
+    slots = ids.long()
+    counts = torch.tensor([[2, -1], [4, -1]], dtype=torch.int32)[:, 0]
+    for name, group in owner.indexer_groups[key].items():
+        received.clear()
+        group.launch_from_plan(ids, counts, slots)
+        assert received[0].tolist() == [2, 4]
+        assert received[1:] == [(i, edge.destinations[0].data_ptr()) for i, edge in enumerate(group.transfers)]
+        assert group.transfers[0].destinations[0] is caches[name][0]
+        group.indexer_edge.join()
+        assert all(edge.pending_join for edge in group.edges)
+        for edge in group.edges:
+            edge.join()
+    owner.finish_capture(key)
+
+
 def test_indexer_publishes_one_shared_schedule_before_the_fork(runtime):
     module, events = runtime
     groups, impls, caches = topology(max_aiv_cores=20)

@@ -3647,6 +3647,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         mtp: int,
         resident_writes: list[torch.Tensor] | None = None,
         dcp: ResidentDcpLayout | None = None,
+        on_misses_ready=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if (
             request_state_indices is None
@@ -3700,6 +3701,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 block_size=self.block_size,
                 query_membership=self._resident_query_membership,
                 dcp=dcp,
+                **({"on_misses_ready": on_misses_ready} if on_misses_ready is not None else {}),
             )
         )
         return (
@@ -3796,6 +3798,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         resident_reads: list[torch.Tensor] | None = None,
         resident_writes: list[torch.Tensor] | None = None,
         dcp: ResidentDcpLayout | None = None,
+        on_misses_ready=None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -3832,6 +3835,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 mtp=staged_mtp,
                 resident_writes=resident_writes,
                 dcp=dcp,
+                **({"on_misses_ready": on_misses_ready} if on_misses_ready is not None else {}),
             )
         return prepare_sparse_indices(
             topk_indices,
@@ -3885,6 +3889,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         dcp: DcpSFABatch | None = None,
         query_ready=None,
         query_first: bool = False,
+        on_misses_ready=None,
     ) -> tuple[torch.Tensor, ...]:
         """Pre-retrieval compute captured by the outer PIECEWISE graph.
 
@@ -4118,6 +4123,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             resident_reads=resident_reads,
             resident_writes=resident_writes,
             **({"dcp": dcp.layout} if dcp is not None else {}),
+            **({"on_misses_ready": on_misses_ready} if on_misses_ready is not None else {}),
         )
         assert selected_packed is not None
         assert selected_count_values is not None
@@ -4224,6 +4230,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         prefetch: tuple | None = None,
         dcp: DcpSFABatch | None = None,
         query_gather=None,
+        before_attention=None,
     ) -> torch.Tensor:
         kv_cache = (kv_cache_nope, kv_cache_pe)
         edge = prefetch[0] if prefetch is not None else None
@@ -4238,11 +4245,14 @@ class AscendSFAImpl(MLAAttentionImpl):
             attn_output = execute_sfa_dcp(
                 ql_nope, q_pe, kv_cache, topk_indices, dcp.counts, block_table,
                 actual_seq_lengths_query, dcp.local_seq_lens, self.scale, get_dcp_group(), prefetch=prefetch,
+                **({"before_attention": before_attention} if before_attention is not None else {}),
                 **({"query_gather": query_gather} if query_gather is not None else {}),
                 **({"prefetch_after_pack": True}
                    if launch is not None and getattr(self, "_dcp_prefetch_after_pack", False) else {}),
             )
         else:
+            if before_attention is not None:
+                before_attention()
             attn_output = self._execute_sparse_flash_attention_process(
                 ql_nope, q_pe, kv_cache, topk_indices, None, actual_seq_lengths_query, actual_seq_lengths_key,
                 block_table_override=block_table, trace_label=trace_label,
@@ -4697,6 +4707,12 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
         ):
             raise RuntimeError("staged SFA request-union buffers are unavailable")
+        prefetch_group = None
+        if getattr(context, "sfa_full_graph_active", False) and not self.skip_topk:
+            owner = getattr(self, "_retrieval_overlap", None)
+            if owner is not None and owner.multi_layer:
+                prefetch_group = owner.indexer_groups[graph_key].get(layer_name)
+        indexer_edge = getattr(prefetch_group, "indexer_edge", None)
         outputs = self._cross_layer_pre_compute(
             hidden_states,
             kv_cache[0],
@@ -4734,12 +4750,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             dcp=getattr(attn_metadata, "sfa_dcp", None),
             **({"query_ready": query_ready} if query_ready is not None else {}),
             **({"query_first": True} if query_first else {}),
+            **({"on_misses_ready": prefetch_group.launch_from_plan} if indexer_edge is not None else {}),
         )
-        prefetch_group = None
-        if getattr(context, "sfa_full_graph_active", False) and not self.skip_topk:
-            owner = getattr(self, "_retrieval_overlap", None)
-            if owner is not None and owner.multi_layer:
-                prefetch_group = owner.indexer_groups[graph_key].get(layer_name)
         producer_counts = None
         if (prefetch_group is not None and prefetch_group.copy_plan is not None
                 and outputs[4].shape == (prefetch_group.capacity,)):
@@ -4755,7 +4767,11 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Preserve startup shape/dtype validation and legacy capture
             # bindings; these buffers are not payloads of the full operator.
             self._ensure_staged_sfa_bridge_buffers(hidden_states)
-        if prefetch_group is not None:
+        if indexer_edge is not None:
+            if not indexer_edge.pending_join:
+                # The ordinary (non-resident) planner returns a complete payload.
+                prefetch_group.launch_from_plan(*outputs[3:])
+        elif prefetch_group is not None:
             selected, counts, slots = outputs[3:]
             if producer_counts is not None and not copy_bridge:
                 # The direct route returns resident-plan aliases. Publish the dense
@@ -4812,10 +4828,17 @@ class AscendSFAImpl(MLAAttentionImpl):
             if attn_metadata is None or graph_key is None:
                 return
             if getattr(context, "sfa_full_graph_active", False):
-                if getattr(self, "_retrieval_overlap", None) is not None:
+                owner = getattr(self, "_retrieval_overlap", None)
+                if owner is not None:
                     incoming, _ = self._shared_retrieval_edges()
                     if layer_name in incoming:
                         return  # Joined before this consumer's current-KV writes.
+                if getattr(owner, "dma_pool", None) is not None:
+                    group = owner.indexer_groups[graph_key].get(layer_name)
+                    if group is not None and group.indexer_edge is not None:
+                        if not group.indexer_edge.pending_join:
+                            raise RuntimeError("indexer DMA was not queued before retrieval")
+                        return
                 capacity = graph_key.request_capacity
                 self._full_graph_transfer.load(
                     selected_packed[:capacity], selected_counts[:capacity], target_slots[:capacity],
@@ -4910,11 +4933,16 @@ class AscendSFAImpl(MLAAttentionImpl):
         prefetch: tuple | None = None,
         query_gather=None,
     ) -> None:
-        graph_key = getattr(get_forward_context(), "staged_sfa_graph_key", None)
+        context = get_forward_context()
+        graph_key = getattr(context, "staged_sfa_graph_key", None)
         if attn_metadata is None or graph_key is None:
             return
         rows = self._cp_query_rows(graph_key.token_capacity)
         kv_cache, _, _ = self._cross_layer_kv_cache(layer_name, kv_cache)
+        own = None
+        owner = getattr(self, "_retrieval_overlap", None)
+        if getattr(context, "sfa_full_graph_active", False) and getattr(owner, "dma_pool", None) is not None:
+            own = getattr(owner.indexer_groups[graph_key].get(layer_name), "indexer_edge", None)
         self._cross_layer_post_compute(
             ql_nope[:rows],
             q_pe[:rows],
@@ -4931,6 +4959,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             trace_label="cross_layer",
             prefetch=prefetch,
             dcp=getattr(attn_metadata, "sfa_dcp", None),
+            **({"before_attention": own.join} if own is not None else {}),
             **({"query_gather": query_gather} if query_gather is not None else {}),
         )
 

@@ -108,16 +108,17 @@ def validate_destinations(caches: dict[str, tuple], destinations: set[str]) -> N
     """Check byte ranges, not storage identity (disjoint views are legal)."""
     ranges = []
     for name, planes in caches.items():
-        for plane in planes:
+        for index, plane in enumerate(planes):
             if not isinstance(plane, torch.Tensor) or not plane.numel():
                 continue
             if not plane.is_contiguous():
                 raise ValueError(f"overlap requires contiguous cache planes: {name}")
             begin = plane.data_ptr()
-            ranges.append((name, plane.device, begin, begin + plane.numel() * plane.element_size()))
-    for i, (name, device, begin, end) in enumerate(ranges):
-        for other, other_device, first, last in ranges[i + 1:]:
-            if (name in destinations or other in destinations) and device == other_device:
+            ranges.append((name, index < 2 and name in destinations, plane.device, begin,
+                           begin + plane.numel() * plane.element_size()))
+    for i, (name, writes, device, begin, end) in enumerate(ranges):
+        for other, other_writes, other_device, first, last in ranges[i + 1:]:
+            if (writes or other_writes) and device == other_device:
                 if begin < last and first < end:
                     raise ValueError(f"prefetch cache ranges overlap: {name}, {other}")
 
@@ -255,7 +256,7 @@ def _submit_transfers(edges, copy_plan=None, host_dma=None) -> None:
         if host_dma is not None:
             host_dma.begin(first.payload)
             for i, edge in enumerate(edges):
-                host_dma.scatter(i, edge)
+                host_dma.complete_layer(i, edge)
                 edge.done.record(edge.stream)
                 edge.pending_join = True
         else:
@@ -269,25 +270,37 @@ class SharedPrefetchGroup:
     """One producer payload, one background FIFO, independently joined consumers."""
 
     def __init__(self, edges: tuple[RetrievalEdge, ...], packed_width: int | None = None, *,
-                 dma_pool=None, diagnostics=False, single_thread_pack=False) -> None:
-        if not edges:
+                 dma_pool=None, diagnostics=False, single_thread_pack=False, indexer_edge=None,
+                 direct_scratch=True) -> None:
+        self.indexer_edge = indexer_edge
+        if indexer_edge is not None and dma_pool is None:
+            raise ValueError("indexer self-prefetch requires host DMA")
+        transfers = (indexer_edge, *edges) if indexer_edge is not None else edges
+        if not transfers:
             raise ValueError("shared prefetch group requires at least one consumer")
         self.edges = edges
-        self.capacity = edges[0].transfer.request_capacity
-        if any(edge.stream is not edges[0].stream or edge.transfer.request_capacity != self.capacity
-               for edge in edges):
+        self.transfers = transfers
+        first = transfers[0]
+        self.capacity = first.transfer.request_capacity
+        if any(edge.stream is not first.stream or edge.transfer.request_capacity != self.capacity
+               for edge in transfers):
             raise ValueError("shared prefetch requires one stream and one request capacity")
-        if any(edge.gate is not edges[0].gate for edge in edges):
+        if any(edge.gate is not first.gate for edge in transfers):
             raise ValueError("all consumers of an indexer must share the copy FIFO's admission word")
         self.copy_plan = None
         self.host_dma = None
         if dma_pool is not None:
-            if packed_width is None or any(edge.gate is not None or edge.pieces != 1 for edge in edges):
+            if packed_width is None or any(edge.gate is not None or edge.pieces != 1 for edge in transfers):
                 raise ValueError("host DMA requires a fixed-width group with unsliced transfers")
-            self.host_dma = dma_pool.group(edges, packed_width, diagnostics=diagnostics,
-                                           single_thread_pack=single_thread_pack)
+            self.host_dma = dma_pool.group(transfers, packed_width, diagnostics=diagnostics,
+                                           single_thread_pack=single_thread_pack,
+                                           direct=indexer_edge is not None and direct_scratch)
+        if indexer_edge is not None:
+            indexer_edge.layer = 0
+            # The resident planner exposes counts[:, 0] with a padded stride.
+            # Give the D2H its own dense buffer, independent of the model bridge.
+            self.dma_counts = torch.empty(self.capacity, dtype=torch.int32, device=first.destinations[0].device)
         self.packed_width = packed_width
-        first = edges[0]
         self.pieces = first.pieces
         if packed_width is not None and first.gate is not None and all(
             (edge.pieces, edge.max_aiv_cores) == (first.pieces, first.max_aiv_cores) for edge in edges
@@ -301,9 +314,12 @@ class SharedPrefetchGroup:
             if edge.gate is not None:
                 edge.gate.prepare_layer(layer)
 
+    def launch_from_plan(self, selected, counts, slots) -> None:
+        self.launch(selected, self.dma_counts, slots, producer_counts=counts[:self.capacity])
+
     def launch(self, selected, counts, slots, *, producer_counts=None) -> None:
         payload = (selected[:self.capacity], counts[:self.capacity], slots[:self.capacity])
-        for edge in self.edges:
+        for edge in self.transfers:
             edge.bind_payload(payload, edge.destinations)
         plan = None
         if producer_counts is not None:
@@ -323,7 +339,7 @@ class SharedPrefetchGroup:
         if self.host_dma is None:
             _submit_transfers(self.edges, plan)
         else:
-            _submit_transfers(self.edges, plan, self.host_dma)
+            _submit_transfers(self.transfers, plan, self.host_dma)
 
 
 @dataclass
@@ -425,6 +441,7 @@ class SharedRetrievalOverlap:
             raise ValueError("Set VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY=0 when using the main-path gate")
         self.stream = None
         self.pairs: dict[str, tuple[str, tuple]] = {}
+        self.indexer_destinations = {}
         self.incoming: dict[Any, dict[str, RetrievalEdge]] = {}
         self.outgoing: dict[Any, dict[str, RetrievalEdge]] = {}
         self.indexer_groups: dict[Any, dict[str, SharedPrefetchGroup]] = {}
@@ -446,11 +463,15 @@ class SharedRetrievalOverlap:
                     raise ValueError("invalid shared retrieval topology")
                 if kv_caches[current][0].dtype not in (torch.float16, torch.bfloat16):
                     continue
-                if not hasattr(torch_npu, "npu_transpose_batchmatmul"):
+                if self.dma_pool is None and not hasattr(torch_npu, "npu_transpose_batchmatmul"):
                     continue
                 pairs[current] = (following, tuple(kv_caches[following][:2]))
-        if pairs:
-            validate_destinations(kv_caches, {name for name, _ in pairs.values()})
+        indexers = {name: tuple(kv_caches[name][:2]) for name, impl in impls
+                    if self.dma_pool is not None and not impl.skip_topk
+                    and kv_caches[name][0].dtype in (torch.float16, torch.bfloat16)}
+        if pairs or indexers:
+            validate_destinations(kv_caches, {name for name, _ in pairs.values()} | indexers.keys())
+        self.indexer_destinations = indexers
         self.pairs = pairs
         for name, impl in impls:
             impl._retrieval_overlap = self
@@ -469,7 +490,7 @@ class SharedRetrievalOverlap:
         self.incoming[key], self.outgoing[key] = incoming, outgoing
         self.indexer_groups[key] = indexer_groups
         # Oversized keys keep serial retrieval; this is a startup shape decision.
-        if key.token_capacity <= max_cube_tokens and self.pairs:
+        if (key.token_capacity <= max_cube_tokens and self.pairs) or self.indexer_destinations:
             try:
                 for current, (following, destinations) in self.pairs.items():
                     before = by_name[current]._full_graph_transfers.get(key.request_capacity)
@@ -479,7 +500,7 @@ class SharedRetrievalOverlap:
                     # SFA output follows the actual warmed-up query dtype; cache
                     # dtype alone does not prove that _v_up_proj takes its AIC path.
                     query = by_name[current]._staged_sfa_bridge_buffers[0]
-                    if query.dtype not in (torch.float16, torch.bfloat16):
+                    if self.dma_pool is None and query.dtype not in (torch.float16, torch.bfloat16):
                         continue
                     actual = by_name[following]._staged_sfa_capture_state.runtime[1][:2]
                     if len(actual) != len(destinations) or any(
@@ -498,31 +519,56 @@ class SharedRetrievalOverlap:
                     )
                     incoming[following] = outgoing[current] = edge
                 if self.multi_layer:
-                    for group in groups:
-                        consumers = group.members[1:]
-                        if consumers and all(name in incoming for name in consumers):
-                            edges = tuple(incoming[name] for name in consumers)
-                            # This is startup dummy preparation. Move any outstanding
-                            # KV zero-fill ahead of capture and all background writes.
-                            for name, edge in zip(consumers, edges):
-                                state = by_name[name]._staged_sfa_capture_state
-                                if state.initialized_cache_capacity < key.request_capacity:
-                                    for plane in edge.destinations:
-                                        plane[state.initialized_cache_capacity:key.request_capacity].zero_()
-                                    state.initialized_cache_capacity = key.request_capacity
-                            producer = by_name[group.members[0]]
-                            needs_width = gate is not None or self.dma_pool is not None
-                            width = producer._staged_sfa_bridge_buffers[3].shape[1] if needs_width else None
-                            indexer_groups[group.members[0]] = SharedPrefetchGroup(edges, width, dma_pool=self.dma_pool)
+                    followers = {g.members[0]: g.members[1:] for g in groups}
+                    for name in self.indexer_destinations:
+                        followers.setdefault(name, ())
+                    layout = followers.items()
+                    # A single larger pinned arena can serve the shorter groups of this key.
+                    if self.dma_pool is not None:
+                        layout = sorted(layout, key=lambda item: len(item[1]), reverse=True)
+                    for name, consumers in layout:
+                        if name in self.indexer_destinations:
+                            consumers = tuple(layer for layer in consumers if layer in incoming)
+                        elif not all(layer in incoming for layer in consumers):
+                            continue
+                        edges = tuple(incoming[layer] for layer in consumers)
+                        producer = by_name[name]
+                        own = None
+                        if name in self.indexer_destinations:
+                            destinations = self.indexer_destinations[name]
+                            transfer = producer._full_graph_transfers[key.request_capacity]
+                            actual = producer._staged_sfa_capture_state.runtime[1][:2]
+                            if len(actual) != 2 or any(
+                                a.data_ptr() != b.data_ptr() for a, b in zip(actual, destinations)
+                            ):
+                                raise RuntimeError("indexer DMA destination does not match prepared transfer")
+                            if self.stream is None:
+                                self.stream = torch.npu.Stream(device=destinations[0].device)
+                            own = RetrievalEdge(self.stream, transfer, destinations,
+                                                max_aiv_cores=producer.sfa_copy_max_aiv_cores)
+                        if not edges and own is None:
+                            continue
+                        # Consumers can receive KV before their dummy forward zero-fill.
+                        # The indexer's own zero-fill and current KV writes precede its fork.
+                        for layer, edge in zip(consumers, edges):
+                            state = by_name[layer]._staged_sfa_capture_state
+                            if state.initialized_cache_capacity < key.request_capacity:
+                                for plane in edge.destinations:
+                                    plane[state.initialized_cache_capacity:key.request_capacity].zero_()
+                                state.initialized_cache_capacity = key.request_capacity
+                        width = producer._staged_sfa_bridge_buffers[3].shape[1] if gate or self.dma_pool else None
+                        indexer_groups[name] = SharedPrefetchGroup(
+                            edges, width, dma_pool=self.dma_pool, indexer_edge=own,
+                        )
             except BaseException:
                 self.failed = True
                 raise
 
     def finish_capture(self, key) -> None:
-        edges = self.outgoing[key].values()
+        groups = self.indexer_groups[key].values()
+        edges = [*self.outgoing[key].values(), *(g.indexer_edge for g in groups if g.indexer_edge is not None)]
         if any(edge.payload is None or edge.pending_join for edge in edges):
             raise RuntimeError("target graph is missing a prefetch launch or consumer wait")
-        groups = self.indexer_groups[key].values()
         gate = next((e.gate for e in edges if e.gate is not None), None)
         logging.getLogger("vllm.sfa_retrieval_overlap").info(
             "SFA %s captured for %s: edges=%d vup=%d router=%d pieces_per_transfer=%d "
@@ -579,3 +625,4 @@ class SharedRetrievalOverlap:
             if getattr(impl, "_retrieval_overlap", None) is self:
                 impl._retrieval_overlap = None
         self.pairs.clear()
+        self.indexer_destinations.clear()

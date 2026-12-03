@@ -4020,25 +4020,29 @@ void dsa_resident_sorted_plan_impl(
     uint32_t blockTableWidth,
     uint32_t blockSize,
     uint32_t coreCount, [[maybe_unused]] uint32_t dcpBits, [[maybe_unused]] uint32_t dcpRank,
-    [[maybe_unused]] void* liveOrigins, [[maybe_unused]] void* selectedCounts)
+    [[maybe_unused]] void* liveOrigins, [[maybe_unused]] void* selectedCounts, uint32_t phase)
 {
-    dsa_resident_sorted_finalize_kernel<<<
-        ResidentPhysicalBlockCount(requestCount, coreCount),
-        nullptr, stream>>>(
-        static_cast<int32_t*>(shardPacked),
-        static_cast<int32_t*>(shardCounts),
-        static_cast<int16_t*>(priorSlots),
-        static_cast<int32_t*>(shardMissTokens),
-        static_cast<int16_t*>(shardMissPositions),
-        static_cast<int16_t*>(shardEvictableSlots),
-        static_cast<int32_t*>(missTokens),
-        static_cast<int32_t*>(missCounts),
-        static_cast<int64_t*>(targetSlots),
-        static_cast<int32_t*>(requestBlockTable),
-        static_cast<int32_t*>(missCounts),
-        requestCount, shardCount, capacity, shardCountStride,
-        shardCountRequestStride, missCountStride,
-        blockTableWidth, blockSize, 0);
+    // 0 = both, 1 = finalize the miss payload, 2 = update membership/remap.
+    if (phase != 2) {
+        dsa_resident_sorted_finalize_kernel<<<
+            ResidentPhysicalBlockCount(requestCount, coreCount),
+            nullptr, stream>>>(
+            static_cast<int32_t*>(shardPacked),
+            static_cast<int32_t*>(shardCounts),
+            static_cast<int16_t*>(priorSlots),
+            static_cast<int32_t*>(shardMissTokens),
+            static_cast<int16_t*>(shardMissPositions),
+            static_cast<int16_t*>(shardEvictableSlots),
+            static_cast<int32_t*>(missTokens),
+            static_cast<int32_t*>(missCounts),
+            static_cast<int64_t*>(targetSlots),
+            static_cast<int32_t*>(requestBlockTable),
+            static_cast<int32_t*>(missCounts),
+            requestCount, shardCount, capacity, shardCountStride,
+            shardCountRequestStride, missCountStride,
+            blockTableWidth, blockSize, 0);
+        if (phase == 1) return;
+    }
 #if RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
     const uint32_t logicalBlockCount = requestCount * (shardCount + rowsPerRequest);
     dsa_resident_sorted_membership_update_kernel<<<
@@ -4149,7 +4153,7 @@ void dsa_resident_sorted_plan_no_remap_impl(
     uint32_t generationStride,
     uint32_t blockTableWidth,
     uint32_t blockSize,
-    uint32_t coreCount, uint32_t, uint32_t, void*, void*)
+    uint32_t coreCount, uint32_t, uint32_t, void*, void*, uint32_t)
 {
     dsa_resident_sorted_finalize_kernel<<<
         ResidentPhysicalBlockCount(requestCount, coreCount),

@@ -52,8 +52,8 @@ finished sooner. `candidate_faster_pairs` counts the eight pairwise comparisons.
 ### Pack sparse decode KV on the host and upload with DMA
 
 Enable the experimental backend on D workers using the matching LMCache and
-LMCache-Ascend checkouts. Build the LMCache-Ascend native extension with CANN
-8.5.1. The default for `VLLM_ASCEND_SFA_PREFETCH_HOST_DMA` is `0`.
+LMCache-Ascend checkouts. Rebuild the vLLM-Ascend and LMCache-Ascend native
+extensions with CANN 8.5.1. The default for `VLLM_ASCEND_SFA_PREFETCH_HOST_DMA` is `0`.
 
 ```bash
 export VLLM_ASCEND_SFA_FULL_GRAPH=1
@@ -67,15 +67,16 @@ export VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY=0
 export VLLM_ASCEND_SFA_PREFETCH_PIECES=1
 ```
 
-The real indexer layer retrieves its own KV inline. At the indexer fork the
-graph downloads the rank-local miss IDs, counts and handles to CPU source
-tables. The captured host callback wakes a C++ worker. The worker gathers
-the selected K/PE rows and issues a variable-length H2D on its own stream
-as soon as each layer is packed. The graph scatters each packet from HBM to
-that layer's paged slots and records the existing per-layer completion event.
-Empty layers send zero payload bytes. The main stream waits for the layer it
-is about to consume. The registered source pages stay leased until the root
-graph completes. Only the local scatter uses AIV for the three consumer loads.
+Once the resident planner assigns physical slots, the graph downloads rank-local
+miss IDs, destination slot IDs, counts and CPU source-table handles. The main
+stream continues with the membership update and query preparation. A captured
+host callback wakes the packing worker, which sorts the destinations once.
+It packs the indexer layer first, followed by its shared consumers. For each
+layer it uploads K and PE directly into their final KV planes on a separate
+DMA stream. Adjacent destination slots share one range per plane. Missing rows
+leave the corresponding slots untouched. The ready flag follows both plane
+writes. The indexer waits immediately before local sparse attention. Each
+consumer joins its own completion. The source lease lasts through graph completion.
 
 `VLLM_ASCEND_SFA_HOST_PACK_THREADS=N` uses up to N threads per rank, including
 the DMA submission thread. The worker's CPU affinity and the number of candidate
@@ -85,25 +86,29 @@ per 256 KiB of candidate payload and at least one for any packet. All capture
 sizes and layer groups on the rank share the helpers. Each helper packs a contiguous
 range of candidate rows into its region of the pinned packet.
 
-Staging is reused across indexers on a single graph-side stream. For 16 lanes,
-4096 candidate rows per lane, BF16 widths 512/64 and three consumers, one arena
-uses 216.75 MiB each of HBM and pinned host KV storage per rank, plus host
-metadata. Larger capture buckets can serve smaller keys at the same packed width.
+For 16 lanes, 4096 candidate rows per lane, BF16 widths 512/64 and the indexer
+plus three consumers, one four-layer bucket uses 288 MiB of pinned host KV
+storage per rank. Direct H2D needs no device KV staging buffer. Each arena
+has a device ready word and each captured group has a dense counts buffer. The fixed
+metadata download per group is 256 KiB of int32 IDs, 512 KiB of int64 slots,
+64 bytes of counts and 512 bytes of source handles.
 
-The four-rank unit test compares adjacent AIV prefetch, grouped AIV prefetch,
-single-thread grouped DMA and grouped DMA with the configured thread limit.
-Both DMA captures use the same pinned buffers, HBM staging, transfers and consumer
-joins. Twelve balanced rounds report the slowest rank for each arm.
-`[HOST_DMA_PACK]` gives the paired group saving from parallel packing.
-Separate marked captures provide host wakeup, packing, H2D submission, device
-DMA, HBM scatter, per-layer consumer waits and hardware timeline intersections.
+The four-rank test runs twelve balanced rounds on identical inputs. It reports
+the slowest rank per replay for adjacent and grouped AIV prefetch, the previous
+three-layer staged DMA, four-layer staged DMA, and four-layer direct DMA with
+one or multiple CPU threads. `[HOST_DMA_INDEXER]` measures moving the indexer
+onto the worker. `[HOST_DMA_DIRECT]` measures replacing HBM scatter with direct
+writes. `[HOST_DMA_PACK]` measures parallel packing. Marked replays give the
+hardware miss-ID D2H and total metadata D2H times, CPU packing, H2D submission,
+device DMA, destination range count and each layer's consumer wait.
 The output directory contains the paired samples, per-rank JSON and native
 MindStudio profiles. The graph runs GLM-shaped projections, sparse attention,
 shared experts and TP/DCP communication. Measure routed MoE and service TPOT
 on the full model.
 
-The CPU microbenchmark uses 1,592 rank-local misses per layer and a one-thread
-control with contiguous source token IDs. With no thread setting it compares
+The CPU packing microbenchmark for the staged packet layout uses 1,592
+rank-local misses per layer and a one-thread control with contiguous source
+token IDs. With no thread setting it compares
 1/2/4-thread rounds. Setting `VLLM_ASCEND_SFA_HOST_PACK_THREADS=N` compares one
 thread with N on identical inputs. A value of 1 measures just the single-thread
 packer. `active_threads` reports the number that participated in packing.

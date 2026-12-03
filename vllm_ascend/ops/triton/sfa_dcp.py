@@ -172,7 +172,7 @@ def execute_sfa_dcp(
     topk: torch.Tensor, counts: torch.Tensor, block_table: torch.Tensor,
     query_ends: torch.Tensor, local_seq_lens: torch.Tensor, scale: float, group,
     *, prefetch: tuple | None = None, query_gather: SfaDcpQueryGather | None = None,
-    prefetch_after_pack: bool = False,
+    prefetch_after_pack: bool = False, before_attention=None,
 ) -> torch.Tensor:
     """Gather only query heads, then return the merged output for this head owner."""
     if query_gather is None:
@@ -186,6 +186,8 @@ def execute_sfa_dcp(
             query_gather.gathered, *query.shape, rope.shape[-1], group.world_size,
         )
     requests = local_seq_lens.shape[0]
+    if before_attention is not None:
+        before_attention()
     partial = torch.ops._C_ascend.npu_sparse_flash_attention_dcp(
         query, rope, kv_cache[0], kv_cache[1], topk, counts,
         block_table[:requests], query_ends[:requests], local_seq_lens, scale,

@@ -215,7 +215,7 @@ class Pipeline:
         for cache in self.caches:
             cache.fill_(-7)
 
-    def prepare(self, frame):
+    def prepare(self, frame, *, on_misses_ready=None):
         from vllm_ascend.attention.sfa_graph_layout import pack_decode_lanes, unpack_decode_lanes
         from vllm_ascend.ops.triton.sfa_dcp import prepare_sfa_dcp_topk
 
@@ -259,6 +259,7 @@ class Pipeline:
             need_packed=True,
             clear_invalid_rows=True,
             dcp=self.dcp.layout,
+            **({"on_misses_ready": on_misses_ready} if on_misses_ready is not None else {}),
         )
         if bounded:
             planned = unpack_decode_lanes(planned, inverse, self.rows)

@@ -17,6 +17,30 @@ SFA = ROOT / "vllm_ascend/attention/sfa_v1.py"
 OPS = ROOT / "vllm_ascend/ops/triton/sfa_dcp.py"
 
 
+@pytest.mark.parametrize("early", [False, True])
+def test_indexer_dma_join_immediately_before_local_sfa(early):
+    calls = []
+    q, rope = torch.zeros(2, 1, 4), torch.ones(2, 1, 2)
+    group = SimpleNamespace(world_size=4, device_group=object())
+    def gather(*args):
+        calls.append("queries_ready")
+        return q, rope
+    def sfa(*args):
+        calls.append("read_kv")
+        return ()
+    ops = SimpleNamespace(_C_ascend=SimpleNamespace(npu_sparse_flash_attention_dcp=sfa))
+    execute = extract(OPS, "execute_sfa_dcp", {
+        "torch": SimpleNamespace(ops=ops), "_gather_sfa_dcp_queries": gather,
+        "_unpack_sfa_dcp_queries": gather, "merge_sfa_dcp": lambda *args: calls.append("merge"),
+    })
+    work = SimpleNamespace(group=group.device_group, wait=lambda: calls.append("gather_wait"),
+                           gathered=None, packet=torch.empty(2, 1, 6)) if early else None
+    lens = torch.tensor([2])
+    execute(q, rope, (q, rope), lens, lens, lens, lens, lens, 1.0, group, query_gather=work,
+            before_attention=lambda: calls.append("join_indexer"))
+    assert calls == (["gather_wait"] if early else []) + ["queries_ready", "join_indexer", "read_kv", "merge"]
+
+
 @pytest.fixture
 def gather_queries(monkeypatch):
     from test_sfa_dcp_prepare import ops

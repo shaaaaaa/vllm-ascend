@@ -23,7 +23,7 @@ MODES = ("serial", "adjacent", "grouped_no_a2a_window", "grouped_gate", "adjacen
 COPY_MODES = ("copy_1", "copy_16", "copy_16_token", "copy_16_plan_token")
 WINDOW_PAIR = ("grouped_8_events", "grouped_8_compute")
 DMA_PROFILES = ("adjacent", "host_dma_single", "host_dma")
-DMA_MODES = ("adjacent", "grouped_aiv", "host_dma_single", "host_dma")
+DMA_MODES = ("adjacent", "grouped_aiv", "host_dma_abc", "host_dma_indexer_staged", "host_dma_single", "host_dma")
 CORES, PIECES = 20, 16
 LAYERS = ("indexer", "A", "B", "C")
 
@@ -155,11 +155,19 @@ class GroupPipeline(QueryFirstPipeline):
             width = self.workspace.miss_tokens.shape[1]
             self.dma_groups = {
                 (mode, diag): SharedPrefetchGroup(edges(1), width, dma_pool=self.dma_pool, diagnostics=diag,
+                                                  indexer_edge=RetrievalEdge(side, self.transfers[0],
+                                                                             self.layer_caches[0], max_aiv_cores=CORES),
                                                   single_thread_pack=mode == "host_dma_single")
                 for mode in ("host_dma_single", "host_dma") for diag in (False, True)
             }
             self.dma_aiv_control = SharedPrefetchGroup(edges(1), width)
-            for layer in range(1, len(self.transfers)):
+            self.dma_groups["host_dma_indexer_staged", False] = SharedPrefetchGroup(
+                edges(1), width, dma_pool=self.dma_pool, direct_scratch=False,
+                indexer_edge=RetrievalEdge(side, self.transfers[0], self.layer_caches[0], max_aiv_cores=CORES),
+            )
+            # Previous serving schedule: indexer inline, CPU pack and DMA for ABC.
+            self.dma_groups["host_dma_abc", False] = SharedPrefetchGroup(edges(1), width, dma_pool=self.dma_pool)
+            for layer in range(len(self.transfers)):
                 self.transfers[layer].bind_batch(sources[layer].sources, 0)
         self.adjacent_16 = edges(PIECES)
         self.prefetch = SharedPrefetchGroup(edges(PIECES, self.gate), self.workspace.miss_tokens.shape[1])
@@ -230,10 +238,11 @@ class GroupPipeline(QueryFirstPipeline):
         from vllm_ascend.patch.worker.patch_unquantized_gemm import sfa_router_gemm
 
         grouped = mode in ("grouped_gate", "grouped_no_a2a_window", "grouped_gate_1", *WINDOW_PAIR)
-        use_dma = mode in ("host_dma_single", "host_dma")
+        use_dma = mode in ("host_dma_single", "host_dma", "host_dma_abc", "host_dma_indexer_staged")
         group = self.prefetch_one if mode == "grouped_gate_1" else self.prefetch
         if use_dma:
             group = self.dma_groups[mode, self.mark_joins]
+        indexer_dma = use_dma and group.indexer_edge is not None
         if mode == "grouped_aiv":
             group = self.dma_aiv_control
         if mode in WINDOW_PAIR:
@@ -248,6 +257,19 @@ class GroupPipeline(QueryFirstPipeline):
         context = SimpleNamespace(sfa_copy_gate=self.gate if grouped else None, sfa_router_copy_edges=router_edges)
         hidden, cos, sin, current_slots = self.frame_inputs[frame[0].data_ptr()]
         results = []
+
+        def start_indexer_dma(selected, counts, slots):
+            if self.mark_joins:
+                self.gate.native.set_limit(1)
+            group.launch_from_plan(selected, counts, slots)
+
+        def join_indexer():
+            if self.mark_joins:
+                self.gate.native.set_limit(1)
+            group.indexer_edge.join()
+            if self.mark_joins:
+                self.gate.native.set_limit(0)
+
         with override_forward_context(context):
             for layer, impl in enumerate(self.projectors):
                 self.gate.layer = layer
@@ -270,12 +292,14 @@ class GroupPipeline(QueryFirstPipeline):
                 q, rope = impl._q_proj_and_k_up_proj(q_c, prefetch_pending=grouped and incoming is not None)
                 rope = impl.rope_single(rope, cos, sin)
                 if layer == 0:
-                    _, _, topk, selected, counts, slots = self.prepare(frame)
-                    if self.mark_joins:
+                    _, _, topk, selected, counts, slots = self.prepare(
+                        frame, **({"on_misses_ready": start_indexer_dma} if indexer_dma else {}),
+                    )
+                    if self.mark_joins and not indexer_dma:
                         self.gate.native.set_limit(1)  # Hardware timestamp of this replay's completed plan.
-                    if from_indexer:
+                    if from_indexer and not indexer_dma:
                         group.launch(selected, self.bridge[4], slots, producer_counts=counts)
-                if incoming is None:
+                if incoming is None and not (indexer_dma and layer == 0):
                     self.transfers[layer].load(selected, counts, slots, max_aiv_cores=CORES)
                 prefetch = None
                 if mode != "grouped_no_a2a_window" and outgoing is not None:
@@ -292,6 +316,7 @@ class GroupPipeline(QueryFirstPipeline):
                     (LATENT + ROPE) ** -0.5,
                     self.group,
                     prefetch=prefetch,
+                    **({"before_attention": join_indexer} if indexer_dma and layer == 0 else {}),
                 )
                 values = AscendSFAImpl._v_up_proj(impl, attention, copy_edge=outgoing if grouped else None)
                 projected = impl.o_proj(values)[0]
@@ -312,6 +337,8 @@ class GroupPipeline(QueryFirstPipeline):
                 if shared is not None:
                     hidden = hidden + (shared if reference_hidden is None else self.reference_shared[layer])
         assert all(not edge.pending_join for edge in edges)
+        if indexer_dma:
+            assert not group.indexer_edge.pending_join
         if grouped:
             assert self.gate.pending == 0 and not self.gate.open
         return results, (q, rope, topk, selected, counts, slots)
@@ -728,21 +755,28 @@ def run_group_latency(root, control, profile_from=None, *, window_pair_only=Fals
             pipe.mark_joins = True
             diag = {mode: pipe.capture_group(mode, frames[1])[0] for mode in DMA_PROFILES}
             schedule = [(i, mode) for i, order in enumerate(balanced_orders(DMA_PROFILES, pairs=6)) for mode in order]
-            samples = {mode: dict(samples={}, h2d_event_us={}) for mode in ("host_dma_single", "host_dma")}
+            samples = {mode: dict(samples={}, h2d_event_us={}, dma_ranges={}, h2d_api_calls={})
+                       for mode in ("host_dma_single", "host_dma")}
 
             def record_sample(pair, mode):
                 if mode in samples:
                     job = pipe.dma_groups[mode, True].host_dma.job
                     samples[mode]["samples"][pair] = job.last_sample()
                     samples[mode]["h2d_event_us"][pair] = job.h2d_time_us()
+                    samples[mode]["dma_ranges"][pair] = job.dma_ranges()
+                    samples[mode]["h2d_api_calls"][pair] = job.h2d_api_calls()
 
             profile_breakdown(directory, pipe, prime, diag, schedule, control, on_replay=record_sample)
             dma = pipe.dma_groups["host_dma", True].host_dma
+            slot_bytes = pipe.workspace.target_slots.numel() * pipe.workspace.target_slots.element_size()
             host = dict(stream=dma.storage[2].stream_id(), **samples["host_dma"], single=samples["host_dma_single"],
+                        direct_scratch=True, slot_bytes=slot_bytes,
                         pack_thread_limit=pipe.dma_pool.pack_threads,
-                        staging_hbm_bytes=dma.storage[0].numel(), staging_pinned_kv_bytes=dma.storage[0].numel(),
+                        staging_hbm_bytes=dma.storage[0].numel(),
+                        staging_pinned_kv_bytes=len(dma.handles)*dma.lanes*dma.width*(LATENT + ROPE)*2,
                         metadata_bytes=pipe.workspace.miss_tokens.numel() * pipe.workspace.miss_tokens.element_size()
-                        + args.requests * (4 + 8 * 3))
+                         + slot_bytes + args.requests * (4 + 8 * len(dma.handles)),
+                        miss_id_bytes=pipe.workspace.miss_tokens.numel() * pipe.workspace.miss_tokens.element_size())
             (directory / f"rank{rank}.host.json").write_text(json.dumps(host))
             for mode, values in samples.items():
                 print_native_samples(rank, values["samples"], values["h2d_event_us"], mode)

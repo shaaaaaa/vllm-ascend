@@ -91,7 +91,7 @@ def record_marker(markers, event):
         markers[int(match[1]), match[2]] = (lo, lo + ns(event.get("dur", 0)))
 
 
-def trace_ranges(path, schedule, *, native=(), wall_ranges=None):
+def trace_ranges(path, schedule, *, native=(), wall_ranges=None, retrieval_task=is_copy):
     hardware, comm, markers = defaultdict(list), defaultdict(list), {}
     if native and path.is_file():
         # The old framework exporter writes CPU ranges before it appends CANN.
@@ -139,12 +139,12 @@ def trace_ranges(path, schedule, *, native=(), wall_ranges=None):
         for pid, track in comm.items()
         if any(label in labels.get(pid, "") for label in ("hccl", "communication"))
     }
-    owners = [pid for pid, rows in hardware.items() if any(is_copy(t) for t in rows)]
+    owners = [pid for pid, rows in hardware.items() if any(retrieval_task(t) for t in rows)]
     if len(owners) != 1:
         raise ValueError(f"expected one hardware copy device in {path.name}, found {owners}")
     tasks = sorted(hardware[owners[0]])
     launches = sorted({t.start for t in tasks if t.kind == "MODEL_EXECUTE"})
-    copy_starts = [t.start for t in tasks if is_copy(t)]
+    copy_starts = [t.start for t in tasks if retrieval_task(t)]
     windows = {(pair, mode): (lo, hi) for pair, mode, lo, hi in (wall_ranges or [])}
     for index, (pair, mode) in enumerate(schedule):
         bounds = markers.get((pair, mode))

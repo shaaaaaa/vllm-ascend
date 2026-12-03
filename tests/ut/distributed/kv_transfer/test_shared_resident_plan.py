@@ -80,6 +80,25 @@ def test_resident_dispatch_keeps_selected_counts_separate_from_misses(monkeypatc
         assert options["live_origins"] is origins and options["selected_counts"] is counts
         assert (options["dcp_size"], options["dcp_rank"]) == (4, 2)
 
+    order = []
+    def run_phase(*args, phase, **kwargs):
+        order.append(phase)
+        if phase == 1:
+            workspace.miss_tokens[0, 0] = 71
+            workspace.target_slots[0, 0] = 63
+            workspace.miss_counts[0, 0] = 1
+        else:
+            assert phase == 2 and order == [1, "fork", 2]
+    def fork(ids, counts, slots):
+        assert ids[0, 0] == 71 and counts.tolist() == [1] and slots[0, 0] == 63
+        order.append("fork")
+    plan.side_effect = run_phase
+    resident.prepare_sorted_resident_cache_fused_(
+        topk, table, indices, generations, state, workspace, block_size=128,
+        query_membership=mode == "membership", dcp=dcp, on_misses_ready=fork,
+    )
+    assert order == [1, "fork", 2]
+
 
 def methods(path, names, namespace):
     tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
