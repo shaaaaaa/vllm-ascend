@@ -65,7 +65,8 @@ def main_ledger(tasks, mode):
     ready = sorted(t for t in tasks if (is_scatter(t) if mode == "host_dma" else is_copy(t)) and t.stream != root)
     if len(ready) != len(names):
         return {"unresolved": f"{mode}: expected {len(names)} completions, got {len(ready)}"}
-    joins = set(consumer_waits(main, ready, names)) - {None}
+    paired_joins = consumer_waits(main, ready, names)
+    joins = set(paired_joins) - {None}
     elapsed = dict.fromkeys(CATEGORIES, 0)
     cursor = start = main[0].start
     for t in main:
@@ -87,8 +88,19 @@ def main_ledger(tasks, mode):
         elapsed[key] += max(0, t.stop - max(t.start, cursor))
         cursor = max(t.stop, cursor)
     assert sum(elapsed.values()) == cursor - start
+    # Both captures mark the A/B/C joins immediately before that layer's QKV.
+    # Keep their waits, calculation and collectives, including gaps on the main stream.
+    abc_us = None
+    abc = paired_joins[-3:]
+    if len(abc) == 3 and all(t is not None for t in abc):
+        bounds = [t.start for t in abc] + [cursor]
+        if all(lo < hi for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)):
+            abc_us = {
+                layer: (hi - lo) / 1000
+                for layer, lo, hi in zip(LAYERS[1:], bounds[:-1], bounds[1:], strict=True)
+            }
     return dict(span_us=(cursor - start)/1000, us={k: n/1000 for k, n in elapsed.items()}, stream=root,
-                assigned_kv_joins=len(joins), expected_kv_joins=len(names))
+                assigned_kv_joins=len(joins), expected_kv_joins=len(names), abc_us=abc_us)
 
 
 def show(values, field):
@@ -170,6 +182,36 @@ def critical_ledger(ranks):
                 missing_joins=sum(v["expected_kv_joins"] - v["assigned_kv_joins"] for v in old+new))
 
 
+def report_abc(ranks):
+    # Select the slowest *whole tail* on each side of a matched replay. Taking the
+    # maximum independently per layer would splice together parts of different ranks.
+    count = len(ranks[0]["adjacent"])
+    matched = []
+    for i in range(count):
+        pair = []
+        for mode in MODES:
+            tails = [r[mode][i].get("main_time", {}).get("abc_us") for r in ranks]
+            if any(tail is None for tail in tails):
+                break
+            pair.append(max(tails, key=lambda tail: sum(tail.values())))
+        if len(pair) == 2:
+            matched.append(pair)
+    if not matched:
+        print(f"[SCATTER_ABC] matched=0/{count} A/B/C join boundaries unavailable")
+        return
+    old = [sum(a.values()) for a, _ in matched]
+    new = [sum(b.values()) for _, b in matched]
+    delta = mean(b-a for a, b in zip(old, new, strict=True))
+    faster = sum(b < a for a, b in zip(old, new, strict=True))
+    stages = []
+    for name in LAYERS[1:]:
+        a, b = (mean(pair[side][name] for pair in matched) for side in (0, 1))
+        stages.append(f"{name}={a:.2f}/{b:.2f}/{b-a:+.2f}")
+    print(f"[SCATTER_ABC] A_join_to_last_main_task max_rank_local_us mean={mean(old):.2f}->{mean(new):.2f} "
+          f"staged_minus_original_us={delta:+.2f} faster_pairs={faster}/{len(matched)} matched={len(matched)}/{count} "
+          "selected_tail_rank old/new/delta_us " + " ".join(stages))
+
+
 def report_controls(ms_by_rank):
     modes = ("adjacent", "same_fifo_fused", "preloaded_scatter", "host_dma")
     if not all(all(mode in r for mode in modes) for r in ms_by_rank):
@@ -191,6 +233,7 @@ def report_attribution(ranks, group_ms=None):
     sizes = {len(r[mode]) for r in ranks for mode in MODES}
     if len(ranks) != 4 or len(sizes) != 1 or not next(iter(sizes)):
         raise ValueError("expected four TP ranks and equally many paired replays")
+    report_abc(ranks)
     for i, r in enumerate(ranks):
         report_deadlines(i, r["adjacent"], r["host_dma"])
         report_front(i, r["adjacent"], r["host_dma"])
@@ -214,7 +257,8 @@ def load_capture(directory):
     result = []
     for rank in range(4):
         data = json.loads((directory / f"rank{rank}.scatter.json").read_text(encoding="utf-8"))
-        if any("main_time" not in s for m in MODES for s in data[m]):
+        if any("main_time" not in s or ("span_us" in s["main_time"] and "abc_us" not in s["main_time"])
+               for m in MODES for s in data[m]):
             # Previous test versions persisted timings and the exported device timeline.
             # Read those files without launching a graph or invoking the profiler exporter.
             try:
@@ -226,7 +270,10 @@ def load_capture(directory):
                                                        wall_ranges=wall, retrieval_task=lambda t: is_scatter(t) or
                                                        is_copy(t) or is_sfa(t)):
                     if m in MODES:
-                        data[m][p]["main_time"] = main_ledger(tasks, m)
+                        saved = data[m][p].get("main_time", {})
+                        recovered = main_ledger(tasks, m)
+                        if "span_us" in recovered or "span_us" not in saved:
+                            data[m][p]["main_time"] = recovered
             except (OSError, ValueError) as exc:
                 print(f"[SCATTER_MAIN_LEDGER] rank={rank} optional device timeline: {exc}", flush=True)
         result.append(data)

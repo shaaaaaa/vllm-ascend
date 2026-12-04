@@ -52,6 +52,21 @@ def test_critical_rank_switch_reconciles_exclusive_ledger(ledger):
     assert ledger.critical_ledger(ranks) is None
 
 
+def test_abc_tail_uses_one_rank_per_arm_and_complete_pairs(ledger, capsys):
+    def sample(a, b, c):
+        return {"main_time": {"abc_us": {"A": a, "B": b, "C": c}}}
+
+    ranks = [{"adjacent": [sample(14, 40, 2), sample(1, 2, 3)],
+              "host_dma": [sample(15, 10, 45), sample(1, 2, 3)]} for _ in range(4)]
+    ranks[2]["adjacent"][0] = sample(35, 5, 20)
+    ranks[3]["host_dma"][1]["main_time"]["abc_us"] = None
+    ledger.report_abc(ranks)
+    out = capsys.readouterr().out
+    assert "mean=60.00->70.00 staged_minus_original_us=+10.00" in out
+    assert "faster_pairs=0/1 matched=1/2" in out
+    assert "A=35.00/15.00/-20.00 B=5.00/10.00/+5.00 C=20.00/45.00/+25.00" in out
+
+
 def test_controls_report_signed_net_on_each_pairs_slowest_rank(ledger, capsys):
     ranks = [{"adjacent": [1, 1], "same_fifo_fused": [1.05, 1.05], "preloaded_scatter": [.95, .95],
               "host_dma": [1.3, 1.3]} for _ in range(4)]
@@ -91,8 +106,12 @@ def test_profile_main_ledger_excludes_side_and_joins_once(ledger):
         task(base+10, base+16, 4, "hcom_allReduce", "AI_VECTOR_CORE")
     report = ledger.main_ledger(rows, "host_dma")
     assert report["assigned_kv_joins"] == 4 and report["span_us"] == 108
+    assert report["abc_us"] == {"A": 30, "B": 30, "C": 17}
     assert report["us"]["kv_join"] == 28 and report["us"]["front_core"] == 32
     assert sum(report["us"].values()) == 108
+    later = [t._replace(start=t.start+150_000, stop=t.stop+150_000) if t.start >= 30_000 else t for t in rows]
+    delayed = ledger.main_ledger(later, "host_dma")
+    assert delayed["span_us"] == report["span_us"] + 150 and delayed["abc_us"] == report["abc_us"]
 
 
 def test_previous_capture_without_raw_retains_deadlines(ledger, tmp_path, capsys):
@@ -139,12 +158,20 @@ def test_previous_export_replays_offline_without_msprof(ledger, tmp_path, monkey
         raw = tmp_path / "raw" / f"rank{i}" / "test_ascend_pt" / "PROF_fixture" / "mindstudio_profiler_output"
         raw.mkdir(parents=True)
         (raw / "msprof_123.json").write_text(json.dumps(events))
-        (tmp_path/f"rank{i}.scatter.json").write_text(json.dumps({"adjacent": [{}], "host_dma": [{}]}))
+        # Older summaries may already have the four-layer ledger and no tail boundaries.
+        old = {"main_time": {"span_us": 107}} if i % 2 else {}
+        (tmp_path/f"rank{i}.scatter.json").write_text(json.dumps({"adjacent": [old], "host_dma": [old]}))
         (tmp_path/f"rank{i}.ranges.json").write_text(json.dumps([[0, "adjacent", 99000, 210000],
                                                                  [0, "host_dma", 399000, 510000]]))
     recovered = ledger.load_capture(tmp_path)
     out = ledger.critical_ledger(recovered)
     assert out["delta_us"] == 0 and out["terms"]["kv_join"] == 7 and out["terms"]["inline_copy"] == -8
+    assert all(rank[mode][0]["main_time"]["abc_us"] == {"A": 30, "B": 30, "C": 16}
+               for rank in recovered for mode in ledger.MODES)
+    monkeypatch.setattr(ledger, "main_ledger", lambda tasks, mode: {"unresolved": "incomplete export"})
+    partial = ledger.load_capture(tmp_path)
+    assert partial[1]["adjacent"][0]["main_time"] == {"span_us": 107}
+    assert "unresolved" in partial[0]["adjacent"][0]["main_time"]
 
 
 def test_preloaded_controls_share_wait_and_destinations(ledger):
