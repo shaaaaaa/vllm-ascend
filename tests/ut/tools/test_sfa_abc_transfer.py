@@ -51,32 +51,6 @@ def test_capture_skips_exactly_three_loads_and_restores_originals(bench):
     assert [t.load for t in transfers] == original
 
 
-def test_seed_restores_only_active_scattered_abc_rows_and_keeps_planner(bench):
-    layers = [[torch.arange(8 * d).reshape(4, 2, 1, d).bfloat16() + 100 * layer for d in (4, 2)] for layer in range(4)]
-    expected = [[p.clone() for p in layer] for layer in layers]
-    slots = torch.tensor([[7, 2, -1], [3, -1, -1], [-1, -1, -1]])
-    counts = torch.tensor([2, 1, 0])
-    prime = Mock()
-    prime.replay.side_effect = lambda: [p.fill_(-17) for layer in layers for p in layer]
-    setup = bench.SeededPrime(prime, layers[1:], slots, counts)
-    for _ in range(2):
-        setup.replay()
-        for i, (actual, original) in enumerate(zip(layers, expected, strict=True)):
-            for dest, saved in zip(actual, original, strict=True):
-                expected_plane = torch.full_like(dest.view(8, -1), -17)
-                if i:
-                    expected_plane[[7, 2, 3]] = saved.view(8, -1)[[7, 2, 3]]
-                torch.testing.assert_close(dest.view(8, -1), expected_plane, rtol=0, atol=0)
-        for layer in layers:
-            for dest in layer:
-                dest.zero_()
-    assert counts.tolist() == [2, 1, 0] and prime.replay.call_count == 2
-    with pytest.raises(ValueError, match="distinct"):
-        bench.SeededPrime(prime, layers[1:], torch.tensor([[2, 2]]), torch.tensor([2]))
-    with pytest.raises(ValueError, match="outside"):
-        bench.SeededPrime(prime, layers[1:], torch.tensor([[8]]), torch.tensor([1]))
-
-
 def device_tasks(bench, mode):
     from summarize_dcp_group_profile import Task
 
@@ -184,7 +158,8 @@ def test_report_only_uses_complete_pairs_and_one_critical_rank_per_tail(bench, c
     assert "C mean_us original=10.00 dummy=10.00 dma=40.00" in output
 
 
-def test_three_arm_driver_replays_correct_kv_on_cpu(bench, monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("timing_only", [True, False])
+def test_three_arm_driver_computes_with_unloaded_dummy_kv(bench, monkeypatch, tmp_path, capsys, timing_only):
     frames = [(torch.tensor(i), None) for i in range(2)]
     counts = torch.tensor([101, 102, 103, 104])
     slots = torch.arange(416).view(4, 104)
@@ -198,22 +173,22 @@ def test_three_arm_driver_replays_correct_kv_on_cpu(bench, monkeypatch, tmp_path
                 plane.fill_(-1)
 
     def capture(mode, frame, *, reference_hidden=None):
-        if mode == "serial":
-            return SimpleNamespace(replay=reset), [], ()
         for _ in range(2):
             loads = [t.load() for t in transfers]
+        # Distinguish previously resident rows from this step's target values.
+        offset = 10 if frame is frames[0] else 0
 
         def replay():
             for i, (load, planes) in enumerate(zip(loads, caches, strict=True)):
                 if load:
                     for j, plane in enumerate(planes):
-                        plane[rows] = i * 2 + j
+                        plane[rows] = offset + i * 2 + j
+            return [plane[rows].sum().item() for planes in caches for plane in planes]
 
         return SimpleNamespace(replay=replay), [], (slots, counts, slots)
 
     pipe = SimpleNamespace(
         args=SimpleNamespace(rank=0, requests=4),
-        layer_caches=caches,
         transfers=transfers,
         capture_group=capture,
         reset=reset,
@@ -221,12 +196,14 @@ def test_three_arm_driver_replays_correct_kv_on_cpu(bench, monkeypatch, tmp_path
         dma_groups={(bench.DMA, False): SimpleNamespace(indexer_edge=None, host_dma=SimpleNamespace(direct=False))},
     )
     checked = []
+    timed_primes = {}
 
     def check(pipe, mode, arm, prime, *rest):
+        assert mode in (bench.ORIGINAL, bench.DMA)
         pipe.reset()
         prime.replay()
         for j, plane in enumerate(caches[1]):
-            assert (plane[rows] == (2 + j if mode == bench.DUMMY else -1)).all()
+            assert (plane[rows] == 12 + j).all()
         arm[0].replay()
         assert all(
             (plane[rows] == 2 * i + j).all() for i, planes in enumerate(caches) for j, plane in enumerate(planes)
@@ -235,22 +212,34 @@ def test_three_arm_driver_replays_correct_kv_on_cpu(bench, monkeypatch, tmp_path
 
     def measure(pipe, primes, graphs, control, *, experiments):
         assert experiments == (bench.MODES,)
+        timed_primes.update(primes)
         for mode, graph in graphs.items():
             pipe.reset()
             primes[mode].replay()
-            assert (caches[0][0][rows] == -1).all() and (caches[3][1][rows] == (7 if mode == bench.DUMMY else -1)).all()
-            graph.replay()
-            assert (caches[3][1][rows] == 7).all()
+            assert (caches[0][0][rows] == 10).all()
+            assert (caches[3][1][rows] == (-1 if mode == bench.DUMMY else 17)).all()
+            outputs = graph.replay()
+            expected_values = [0, 1] + ([-1] * 6 if mode == bench.DUMMY else list(range(2, 8)))
+            assert outputs == [value * len(rows) for value in expected_values]
         return [{m: [v + rank * 0.1] for m, v in zip(bench.MODES, (3.0, 2.0, 2.5), strict=True)} for rank in range(4)]
 
     monkeypatch.setattr(torch, "npu", SimpleNamespace(synchronize=lambda: None), raising=False)
     monkeypatch.setattr(bench, "check_replay", check)
     monkeypatch.setattr(bench, "measure_graphs", measure)
+    profile = Mock()
+    monkeypatch.setattr(bench, "profile_abc", profile)
     monkeypatch.setattr(bench, "agree_on_error", lambda error, control: pytest.fail(error) if error else None)
     monkeypatch.setattr(bench.dist, "all_gather_object", lambda out, x, group: out.__setitem__(slice(None), [x] * 4))
     monkeypatch.setattr(bench.dist, "broadcast_object_list", lambda *a, **kw: None)
     monkeypatch.chdir(tmp_path)
-    bench.compare_abc_transfer(pipe, frames, [set(range(n)) for n in counts.tolist()], None, timing_only=True)
-    assert checked == list(bench.MODES)
-    assert "original=3.3000 dummy=2.3000 dma=2.8000" in capsys.readouterr().out
+    bench.compare_abc_transfer(pipe, frames, [set(range(n)) for n in counts.tolist()], None, timing_only=timing_only)
+    assert checked == [bench.ORIGINAL, bench.DMA]
+    if timing_only:
+        profile.assert_not_called()
+    else:
+        profile.assert_called_once()
+        assert profile.call_args.args[1] == timed_primes
+    output = capsys.readouterr().out
+    assert "dummy_KV=as_is dummy_output=unchecked" in output
+    assert "original=3.3000 dummy=2.3000 dma=2.8000" in output
     assert len(list(tmp_path.glob("dcp-abc-transfer-*/unprofiled.json"))) == 1

@@ -29,43 +29,21 @@ ORIGINAL, DUMMY, DMA = MODES = ("adjacent", "adjacent_dummy", "host_dma_abc")
 ABC = LAYERS[1:]
 
 
-def capture_arms(pipe, target):
-    original = pipe.capture_group(ORIGINAL, target)
-    # Replace just the three edge.load calls during eager warmup and capture.
-    # The original side stream, fork, done records and consumer waits stay in the graph.
+def capture_dummy(pipe, mode, frame):
+    # Skip the three historical KV loads. An adjacent replay keeps its original fork and joins.
     with ExitStack() as stack:
         noops = [stack.enter_context(patch.object(t, "load", return_value=None)) for t in pipe.transfers[1:]]
-        dummy = pipe.capture_group(ORIGINAL, target)
+        arm = pipe.capture_group(mode, frame)
         assert [noop.call_count for noop in noops] == [2, 2, 2], "expected one call per ABC layer in each forward"
-    dma = pipe.capture_group(DMA, target)
-    return {ORIGINAL: original, DUMMY: dummy, DMA: dma}
+    return arm
 
 
-class SeededPrime:
-    """Restore the captured bytes at miss destinations while preserving the resident planner."""
-
-    def __init__(self, prime, caches, slots, counts):
-        self.prime = prime
-        slots, counts = slots.cpu(), counts.cpu()
-        if counts.shape != (slots.shape[0],) or ((counts < 0) | (counts > slots.shape[1])).any():
-            raise ValueError("invalid miss counts for the target slots")
-        rows = slots[torch.arange(slots.shape[1]) < counts[:, None]].long()
-        if not rows.numel() or rows.unique().numel() != rows.numel():
-            raise ValueError("expected nonempty, distinct target KV slots")
-        self.rows = rows.to(caches[0][0].device)
-        self.planes = []
-        for layer in caches:
-            for plane in layer:
-                dest = plane.view(-1, plane.shape[-1])
-                if rows.min() < 0 or rows.max() >= len(dest):
-                    raise ValueError("target KV slot outside scratch")
-                self.planes.append((dest, dest.index_select(0, self.rows)))
-
-    def replay(self):
-        self.prime.replay()
-        # Called before the timing events / profiler range for each arm. No host KV reads here.
-        for dest, saved in self.planes:
-            dest.index_copy_(0, self.rows, saved)
+def capture_arms(pipe, target):
+    return {
+        ORIGINAL: pipe.capture_group(ORIGINAL, target),
+        DUMMY: capture_dummy(pipe, ORIGINAL, target),
+        DMA: pipe.capture_group(DMA, target),
+    }
 
 
 def report_times(scope, samples, unit):
@@ -188,46 +166,25 @@ def profile_abc(pipe, primes, frame, expected_rows, control, directory):
 def compare_abc_transfer(pipe, frames, expected, control, *, timing_only=False):
     rank = pipe.args.rank
     prime = pipe.capture_group("serial", frames[0])[0]
+    dummy_prime = capture_dummy(pipe, "serial", frames[0])[0]
+    primes = {ORIGINAL: prime, DUMMY: dummy_prime, DMA: prime}
     arms = capture_arms(pipe, frames[1])
     group = pipe.dma_groups[DMA, False]
     assert group.indexer_edge is None and not group.host_dma.direct
-    # Freeze the real target placements before the next prime overwrites the plan.
-    pipe.reset()
-    prime.replay()
-    arms[ORIGINAL][0].replay()
-    torch.npu.synchronize()
-    counts, slots = (tensor.cpu() for tensor in arms[ORIGINAL][2][-2:])
-    error = None
-    try:
-        assert counts.tolist() == [len(lane) for lane in expected]
-        target_prime = SeededPrime(prime, pipe.layer_caches[1:], slots, counts)
-    except Exception as exc:
-        error = f"rank={rank} snapshot of target ABC rows: {exc}"
-    agree_on_error(error, control)
-    # All three arms touch exactly the same rows outside timing. In the real
-    # arms those rows retain the original primed bytes; only the dummy gets target KV.
-    pipe.reset()
-    prime.replay()
-    original_prime = SeededPrime(prime, pipe.layer_caches[1:], slots, counts)
-    primes = {ORIGINAL: original_prime, DUMMY: target_prime, DMA: original_prime}
 
     first = pipe.frame_inputs[frames[1][0].data_ptr()][0]
     reference_hidden = [first.clone() for _ in LAYERS]
     reference = pipe.capture_group("serial", frames[1], reference_hidden=reference_hidden)
     first_cpu = first.cpu()
     for mode, arm in arms.items():
-        # The two real transfers must populate KV from ordinary priming as well.
-        check_replay(
-            pipe,
-            mode,
-            arm,
-            target_prime if mode == DUMMY else prime,
-            expected,
-            reference,
-            reference_hidden,
-            first_cpu,
-            control,
-        )
+        if mode == DUMMY:
+            # Warm the graph with the same unchecked scratch contents it will see during timing.
+            pipe.reset()
+            dummy_prime.replay()
+            arm[0].replay()
+            torch.npu.synchronize()
+        else:
+            check_replay(pipe, mode, arm, prime, expected, reference, reference_hidden, first_cpu, control)
 
     rows_by_rank = [None] * 4
     rows = sum(map(len, expected))
@@ -242,7 +199,7 @@ def compare_abc_transfer(pipe, frames, expected, control, *, timing_only=False):
         (directory / "unprofiled.json").write_text(json.dumps(gathered), encoding="utf-8")
         print(
             f"[ABC_TRANSFER] TP4/DCP4 rows_per_layer_by_rank={rows_by_rank} indexer=original_inline "
-            f"dummy=ABC_only service_TPOT=unmeasured directory={directory}",
+            f"dummy=ABC_only dummy_KV=as_is dummy_output=unchecked service_TPOT=unmeasured directory={directory}",
             flush=True,
         )
         critical = {m: [max(pair) for pair in zip(*(r[m] for r in gathered), strict=True)] for m in MODES}
