@@ -80,6 +80,13 @@ def test_dcp4_staged_scatter_cost(query_first_world, monkeypatch):
 
 
 @torch.inference_mode()
+def test_dcp4_abc_transfer(query_first_world, monkeypatch, pytestconfig):
+    """Keep the inline indexer and compare adjacent AIV copy, dummy copy and staged ABC DMA."""
+    _run_group_window_latency(query_first_world, monkeypatch, host_dma=True, abc_transfer=True,
+                              timing_only=pytestconfig.getoption("--dcp-timing-only"))
+
+
+@torch.inference_mode()
 def test_dcp4_full_topk_vs_resident(query_first_world, monkeypatch, pytestconfig):
     """Compare full top-k reload against miss-only AIV, direct and staged DMA with full scratch."""
     steps = pytestconfig.getoption("--dcp-full-topk-steps")
@@ -91,7 +98,7 @@ def test_dcp4_full_topk_vs_resident(query_first_world, monkeypatch, pytestconfig
 
 def _run_group_window_latency(query_first_world, monkeypatch, profile_from=None, *, window_pair_only=False,
                               host_dma=False, timing_only=False, full_topk_steps=None, full_topk_pages="permuted",
-                              scatter_cost=False):
+                              scatter_cost=False, abc_transfer=False):
     world, control, root = query_first_world
     if world != 4:
         pytest.skip("this comparison uses four TP/DCP ranks")
@@ -107,7 +114,7 @@ def _run_group_window_latency(query_first_world, monkeypatch, profile_from=None,
         torch.npu.config.allow_internal_format = True
         run_group_latency(root, control, profile_from, window_pair_only=window_pair_only, host_dma=host_dma,
                           timing_only=timing_only, full_topk_steps=full_topk_steps, full_topk_pages=full_topk_pages,
-                          scatter_cost=scatter_cost)
+                          scatter_cost=scatter_cost, abc_transfer=abc_transfer)
     finally:
         torch.set_num_threads(threads)
         if internal_format in (b"enable", b"disable"):

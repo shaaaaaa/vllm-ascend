@@ -11,7 +11,7 @@ from statistics import mean, median
 
 from analyze_decode_layer_gaps import CONTROL, is_copy, is_sfa
 from summarize_dcp_group_profile import WAITS, coalesce, collective, compact_name, native_timelines, trace_ranges
-from summarize_sfa_host_dma import CORE, consumer_waits, is_scatter, marked_waits
+from summarize_sfa_host_dma import CORE, consumer_waits, is_mark, is_scatter, marked_waits
 
 LAYERS = ("indexer", "A", "B", "C")
 MODES = ("adjacent", "host_dma")
@@ -51,7 +51,8 @@ def main_ledger(tasks, mode):
     tracks = defaultdict(list)
     for t in tasks:
         tracks[t.stream].append(t)
-    if mode == "adjacent":
+    inline_indexer = mode in ("adjacent", "adjacent_dummy", "host_dma_abc")
+    if inline_indexer:
         roots = [s for s, track in tracks.items() if sum(map(is_copy, track)) == 1]
     else:
         roots = [s for s, track in tracks.items() if sum(map(is_sfa, track)) == 4]
@@ -61,10 +62,19 @@ def main_ledger(tasks, mode):
         return {"unresolved": f"{mode}: main stream candidates {roots}"}
     root = roots[0]
     main = coalesce(tracks[root])
-    names = LAYERS if mode == "host_dma" else LAYERS[1:]
-    ready = sorted(t for t in tasks if (is_scatter(t) if mode == "host_dma" else is_copy(t)) and t.stream != root)
-    if len(ready) != len(names):
-        return {"unresolved": f"{mode}: expected {len(names)} completions, got {len(ready)}"}
+    names = LAYERS[1:] if inline_indexer else LAYERS
+    completion_op = is_scatter if mode in ("host_dma", "host_dma_abc") else is_copy
+    ready = sorted(t for t in tasks if completion_op(t) and t.stream != root)
+    wanted = 0 if mode == "adjacent_dummy" else len(names)
+    if len(ready) != wanted or len({t.stream for t in ready}) > 1:
+        return {"unresolved": f"{mode}: expected {wanted} background completions in FIFO order, got {len(ready)}"}
+    if inline_indexer and (
+        sum(map(is_copy, tasks)) != (4 if mode == "adjacent" else 1)
+        or sum(map(is_scatter, tasks)) != (3 if mode == "host_dma_abc" else 0)
+    ):
+        return {"unresolved": f"{mode}: unexpected fused copy or scatter in target replay"}
+    if mode == "adjacent_dummy":
+        ready = [None] * len(names)
     paired_joins = consumer_waits(main, ready, names)
     joins = set(paired_joins) - {None}
     elapsed = dict.fromkeys(CATEGORIES, 0)
@@ -91,16 +101,39 @@ def main_ledger(tasks, mode):
     # Both captures mark the A/B/C joins immediately before that layer's QKV.
     # Keep their waits, calculation and collectives, including gaps on the main stream.
     abc_us = None
-    abc = paired_joins[-3:]
-    if len(abc) == 3 and all(t is not None for t in abc):
-        bounds = [t.start for t in abc] + [cursor]
+    intervals = [(w.start, w.stop) if w is not None else None for w in paired_joins[-3:]]
+    if mode == "adjacent_dummy" and None in intervals:
+        # An empty side branch may have its wait folded out. The original two
+        # marker writes then directly precede the consumer's QKV DynamicQuant.
+        folded = [(a.stop, b.start) for a, b, q in zip(main, main[1:], main[2:])
+                  if is_mark(a) and is_mark(b) and a.stop <= b.start
+                  and "dynamicquant" in q.name.lower().replace("_", "")]
+        attention = [t for t in main if is_sfa(t)]
+        if len(attention) == 4:
+            for i, (left, right) in enumerate(zip(attention, attention[1:])):
+                options = [span for span in folded if left.stop <= span[0] <= span[1] <= right.start]
+                if intervals[i] is None and len(options) == 1:
+                    intervals[i] = options[0]
+        elif intervals == [None] * 3 and len(folded) == 3:
+            intervals = folded
+    if None not in intervals:
+        bounds = [span[0] for span in intervals] + [cursor]
         if all(lo < hi for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)):
             abc_us = {
                 layer: (hi - lo) / 1000
                 for layer, lo, hi in zip(LAYERS[1:], bounds[:-1], bounds[1:], strict=True)
             }
+    abc_wait = {}
+    for layer, done, span in zip(LAYERS[1:], ready[-3:], intervals, strict=True):
+        if span is not None:
+            arrival, release = span
+            abc_wait[layer] = {
+                "join_us": (release - arrival) / 1000,
+                "pending_us": max(0, done.stop - arrival) / 1000 if done is not None else 0.0,
+                "kernel_us": (done.stop - done.start) / 1000 if done is not None else 0.0,
+            }
     return dict(span_us=(cursor - start)/1000, us={k: n/1000 for k, n in elapsed.items()}, stream=root,
-                assigned_kv_joins=len(joins), expected_kv_joins=len(names), abc_us=abc_us)
+                assigned_kv_joins=len(joins), expected_kv_joins=len(names), abc_us=abc_us, abc_wait=abc_wait)
 
 
 def show(values, field):

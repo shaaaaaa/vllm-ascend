@@ -112,7 +112,7 @@ class QuantizedProjection:
 
 class GroupPipeline(QueryFirstPipeline):
     def __init__(self, args, inputs, sources, dcp_group, *, include_shared=False, host_dma=False,
-                 staged_diagnostics=False):
+                 staged_diagnostics=False, abc_diagnostics=False):
         from vllm_ascend.compilation.sfa_retrieval_overlap import (
             EVENT_WINDOWS,
             CopyGate,
@@ -167,8 +167,10 @@ class GroupPipeline(QueryFirstPipeline):
                     edges(1), width, dma_pool=self.dma_pool, direct_scratch=False, diagnostics=diag,
                     indexer_edge=RetrievalEdge(side, self.transfers[0], self.layer_caches[0], max_aiv_cores=CORES),
                 )
-            # Previous serving schedule: indexer inline, CPU pack and DMA for ABC.
-            self.dma_groups["host_dma_abc", False] = SharedPrefetchGroup(edges(1), width, dma_pool=self.dma_pool)
+            for diag in ((False, True) if abc_diagnostics else (False,)):
+                self.dma_groups["host_dma_abc", diag] = SharedPrefetchGroup(
+                    edges(1), width, dma_pool=self.dma_pool, direct_scratch=False, diagnostics=diag,
+                )
             for layer in range(len(self.transfers)):
                 self.transfers[layer].bind_batch(sources[layer].sources, 0)
         self.adjacent_16 = edges(PIECES)
@@ -582,6 +584,7 @@ def profile_breakdown(directory, pipe, prime, graphs, schedule, control, *, on_r
     raw = directory / "raw" / f"rank{rank}"
     raw.mkdir(parents=True)
     ranges = []
+    primes = prime if isinstance(prime, dict) else dict.fromkeys(graphs, prime)
     # All ranks issue exactly the same HCCL graph sequence. Only the target
     # replay is labelled; reset and the serial prime lie outside its range.
     with torch_npu.profiler.profile(
@@ -594,7 +597,7 @@ def profile_breakdown(directory, pipe, prime, graphs, schedule, control, *, on_r
     ):
         for pair, mode in schedule:
             pipe.reset()
-            prime.replay()
+            primes[mode].replay()
             torch.npu.synchronize()
             dist.barrier(group=control)
             dist.all_reduce(rendezvous)
@@ -624,6 +627,7 @@ def profile_breakdown(directory, pipe, prime, graphs, schedule, control, *, on_r
 
 def measure_graphs(pipe, prime, graphs, control, *, experiments=(MODES, COPY_MODES)):
     samples = {mode: [] for mode in graphs}
+    primes = prime if isinstance(prime, dict) else dict.fromkeys(graphs, prime)
     start, end = (torch.npu.Event(enable_timing=True) for _ in range(2))
     start.record()
     end.record()
@@ -632,7 +636,7 @@ def measure_graphs(pipe, prime, graphs, control, *, experiments=(MODES, COPY_MOD
     for order in itertools.chain.from_iterable(balanced_orders(modes) for modes in experiments):
         for mode in order:
             pipe.reset()
-            prime.replay()
+            primes[mode].replay()
             torch.npu.synchronize()
             dist.barrier(group=control)
             dist.all_reduce(rendezvous)
@@ -680,7 +684,7 @@ def sample_native_dma(pipe, prime, graphs, control, record_sample):
 
 
 def run_group_latency(root, control, profile_from=None, *, window_pair_only=False, host_dma=False, timing_only=False,
-                      full_topk_steps=None, full_topk_pages="permuted", scatter_cost=False):
+                      full_topk_steps=None, full_topk_pages="permuted", scatter_cost=False, abc_transfer=False):
     from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
 
     from vllm_ascend.utils import create_hccl_pg_options
@@ -728,8 +732,14 @@ def run_group_latency(root, control, profile_from=None, *, window_pair_only=Fals
             pages.append(source)
         pipe = GroupPipeline(args, (frames, rows.to(device), ends.to(device)), pages, group,
                              include_shared=window_pair_only or host_dma, host_dma=host_dma,
-                             staged_diagnostics=scatter_cost or full_topk_steps is not None)
+                             staged_diagnostics=scatter_cost or full_topk_steps is not None,
+                             abc_diagnostics=abc_transfer and not timing_only)
         cleanup.callback(pipe.close)
+        if abc_transfer:
+            from benchmark_sfa_abc_transfer import compare_abc_transfer
+
+            compare_abc_transfer(pipe, frames, expected, control, timing_only=timing_only)
+            return
         if scatter_cost:
             from benchmark_sfa_scatter_cost import compare_scatter
 

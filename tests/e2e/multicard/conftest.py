@@ -9,7 +9,7 @@ def pytest_addoption(parser):
     )
     parser.addoption(
         "--dcp-timing-only", action="store_true",
-        help="For the host DMA test, measure paired replays and native DMA counters without collecting MindStudio.",
+        help="Skip MindStudio in the host DMA and ABC transfer tests. The host DMA latency test also samples counters.",
     )
     parser.addoption(
         "--dcp-full-topk-steps", type=int, default=64, metavar="REPLAYS",

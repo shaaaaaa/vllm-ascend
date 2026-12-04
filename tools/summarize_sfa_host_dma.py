@@ -196,7 +196,10 @@ def marked_waits(track):
 def consumer_waits(main, ready, layers):
     # The fixture puts each join inside two writes. Graph and collective
     # instructions can write other words on the very same physical stream.
+    # In the dummy control the fork/join remains, but no data kernel is submitted.
     waits = marked_waits(main)
+    before_qkv = {w for w, marker, op in zip(main, main[1:], main[2:])
+                  if w.kind in WAITS and is_mark(marker) and "dynamicquant" in op.name.lower().replace("_", "")}
     attention = [t for t in main if is_sfa(t)]
     if len(attention) == 4:
         result = []
@@ -204,11 +207,13 @@ def consumer_waits(main, ready, layers):
             i = INDEXER_AND_LAYERS.index(name)
             lo = attention[i - 1].stop if i else main[0].start
             choices = [w for w in waits if lo <= w.start and w.stop <= attention[i].start
-                       and completion.stop <= w.stop + 1000]
+                       and (completion is None or completion.stop <= w.stop + 1000)]
+            if name in LAYERS and len(choices) > 1:
+                choices = [w for w in choices if w in before_qkv]
             result.append(choices[0] if len(choices) == 1 else None)
         return result
     if len(waits) == len(layers):
-        return [w if r.stop <= w.stop + 1000 else None for w, r in zip(waits, ready, strict=True)]
+        return [w if r is None or r.stop <= w.stop + 1000 else None for w, r in zip(waits, ready, strict=True)]
     return [None] * len(layers)
 
 
