@@ -7,6 +7,7 @@ import sys
 import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from importlib.machinery import PathFinder
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -516,6 +517,65 @@ def test_dummy_skips_only_shared_transfers(runtime):
         retrieve(impl, name, "", ids, counts, slots, NS(), context)
         assert impl._full_graph_transfer.load.call_count == int(not impl.skip_topk)
     owner.finish_capture(key)
+
+
+@pytest.mark.parametrize("mode", range(4))
+@pytest.mark.parametrize("old_launcher", [False, True])
+def test_decode_type_controls_only_transfer_settings(monkeypatch, mode, old_launcher):
+    vllm_root = Path(next(iter(PathFinder.find_spec("vllm").submodule_search_locations)))
+    load_module(vllm_root / "v1/core/dsa_shared_pool.py", "vllm.v1.core.dsa_shared_pool", monkeypatch)
+    env = load_module(ROOT / "vllm_ascend/envs.py", "sfa_transfer_type_envs", monkeypatch)
+    monkeypatch.delenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", raising=False)
+    dma = mode in (2, 3)
+    shared = ("SFA_SHARED_RESIDENT_PLAN", "SFA_SHARED_RETRIEVAL_OVERLAP",
+              "SFA_PREFETCH_MULTI_LAYER", "SFA_PREFETCH_HOST_DMA")
+    legacy = dict.fromkeys(shared, str(int(not dma)))
+    legacy.update(SFA_PREFETCH_MAIN_GATE="1", SFA_PREFETCH_MOE_GATE="1",
+                  SFA_PREFETCH_LOW_PRIORITY="1", SFA_PREFETCH_PIECES="8")
+    graph = {"SFA_STAGED_GRAPH": "1", "SFA_FULL_GRAPH": "1",
+             "SFA_STAGED_GRAPH_CAPTURE_SIZES": "4,8,12,16", "DSA_RESIDENT_CACHE": "0"}
+    for key, val in {**legacy, **graph}.items():
+        if old_launcher:
+            monkeypatch.setenv("VLLM_ASCEND_" + key, val)
+        else:
+            monkeypatch.delenv("VLLM_ASCEND_" + key, raising=False)
+    for name in ("SFA_COPY_MAX_AIV_CORES", "SFA_HOST_PACK_THREADS"):
+        monkeypatch.delenv("VLLM_ASCEND_" + name, raising=False)
+    original_graph = [getattr(env, "VLLM_ASCEND_" + name) for name in graph]
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", str(mode))
+    assert [getattr(env, "VLLM_ASCEND_" + name) for name in graph] == original_graph
+    assert mode == env.VLLM_ASCEND_SFA_PREFETCH_TYPE
+    assert all(getattr(env, "VLLM_ASCEND_" + name) is dma for name in shared)
+    assert not env.VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE and not env.VLLM_ASCEND_SFA_PREFETCH_MOE_GATE
+    assert not env.VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY
+    assert env.VLLM_ASCEND_SFA_PREFETCH_PIECES == 1
+    assert env.VLLM_ASCEND_SFA_COPY_MAX_AIV_CORES == 20
+    if dma:
+        assert env.VLLM_ASCEND_SFA_HOST_PACK_THREADS == 16
+        monkeypatch.setenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS", "6")
+        assert env.VLLM_ASCEND_SFA_HOST_PACK_THREADS == 6
+
+
+@pytest.mark.parametrize("mode,expected_copies", [(0, ["indexer", "A", "B", "C"]), (1, ["indexer"])])
+def test_layer_local_types_load_inline_and_compute_every_layer(mode, expected_copies):
+    retrieve = extract(SOURCE, "cross_layer_lmcache_retrieve",
+                       {"_staged_sfa_profile_scope": lambda _: nullcontext()})
+    context = NS(sfa_full_graph_active=True, staged_sfa_graph_key=Key())
+    step = extract(ROOT / "vllm_ascend/ops/mla.py", "sfa_forward_full",
+                   {"get_forward_context": lambda: context,
+                    "_mla_runtime_state": lambda name: (impl, name, (), NS())})
+    data = torch.ones(2, 4)
+    copies, compute = [], []
+    for name in ("indexer", "A", "B", "C"):
+        impl = NS(shared_resident_plan=None, _retrieval_overlap=None, _shared_retrieval_edges=lambda: ({}, {}),
+                  _dummy_shared_kv=(mode == 1 and name != "indexer"), sfa_copy_max_aiv_cores=20,
+                  _full_graph_transfer=NS(load=lambda *args, layer=name, **kw: copies.append(layer)),
+                  cross_layer_graph_pre=lambda *args, **kw: (data,) * 6,
+                  cross_layer_graph_post=lambda layer, *args, prefetch: compute.append((layer, prefetch)))
+        impl.cross_layer_lmcache_retrieve = lambda *args, layer_impl=impl: retrieve(layer_impl, *args)
+        step(data, False, data, name, "", [], [])
+    assert copies == expected_copies
+    assert compute == [(name, None) for name in ("indexer", "A", "B", "C")]
 
 
 def test_ring_capture_has_no_cold_host_pages():

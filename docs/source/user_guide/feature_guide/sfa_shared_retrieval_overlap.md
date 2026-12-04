@@ -22,11 +22,11 @@ workers between settings; capture topology cannot change in a running worker.
 Keep `VLLM_ASCEND_DSA_RESIDENT_EXACT_KERNELS`, model, TP/DP, capture sizes, GC,
 performance logging and request workload identical between runs.
 
-By default, target decode full-graph copies use the automatic AIV grid. The native
+By default, target decode full-graph `sfa_copy` kernels use up to 20 AIVs. The native
 launcher bounds each kernel by the device's vector-core count and its row capacity.
 To cap each copy at 12 AIV cores, set `VLLM_ASCEND_SFA_COPY_MAX_AIV_CORES=12` on D.
 A positive unsigned 32-bit integer applies to serial retrieval, adjacent prefetch
-and grouped prefetch. Unsetting the variable, zero, or text such as `auto`
+and grouped prefetch. An explicit zero or text such as `auto`
 selects the automatic grid. Restart D after changing the setting. Each graph
 records the grid during capture. This setting uses the existing `max_aiv_cores`
 argument in the `dev-lmy` LMCache-Ascend extension. Updating vLLM-Ascend Python
@@ -57,18 +57,18 @@ the vLLM-Ascend and LMCache-Ascend native extensions for circular DMA.
 
 | Type | Indexer layer | Layers sharing that indexer's top-k |
 | --- | --- | --- |
-| 0 | Original `sfa_copy` | Original `sfa_copy` |
-| 1 | Original `sfa_copy` | Skip historical KV transfer, compute with existing scratch for timing |
+| 0 | Original `sfa_copy` | Each layer calls its own `sfa_copy` when it needs KV |
+| 1 | Original `sfa_copy` | Same layer-local schedule, skip A/B/C KV transfer and compute with existing scratch for timing |
 | 2 | Original `sfa_copy` | Host pack, contiguous H2D to staging, device scatter |
 | 3 | Original `sfa_copy` | Host pack and direct H2D to circular scratch |
 
-An explicit type takes precedence over `VLLM_ASCEND_SFA_PREFETCH_HOST_DMA`.
-With the type unset, existing launch files retain their backend. Types 2 and 3
-select the shared multi-layer DMA schedule. For a full-graph D service, select
-circular DMA with the following setting.
+Types 0 and 1 disable shared resident planning and background prefetch.
+Types 2 and 3 enable shared planning and submit the A/B/C transfers at the indexer.
+An explicit type takes precedence over legacy transfer flags, including the
+gate, priority and piece count. Use the existing D graph configuration and
+set the transfer type. With the type unset, the legacy flags control scheduling.
 
 ```bash
-export VLLM_ASCEND_SFA_FULL_GRAPH=1
 export VLLM_ASCEND_SFA_PREFETCH_TYPE=3
 ```
 
@@ -98,8 +98,10 @@ this schedule with `indexer_copy=sfa_copy shared_copy=host_dma_scatter`.
 `VLLM_ASCEND_SFA_HOST_PACK_THREADS=N` uses up to N threads per rank, including
 the DMA submission thread. The worker's CPU affinity and the number of candidate
 rows bound the effective count. Setting 1 selects the single-thread packer.
-With the variable unset, the rank uses up to four threads, with one participant
-per 256 KiB of candidate payload and at least one for any packet. All capture
+Types 2 and 3 default to 16 threads per rank with the same participation rule
+as an explicit thread count. Legacy host DMA with no thread setting uses up
+to four threads, with one participant per 256 KiB of candidate payload and
+at least one for any packet. All capture
 sizes and layer groups on the rank share the helpers. Each helper packs a contiguous
 range of candidate rows into its region of the pinned packet.
 

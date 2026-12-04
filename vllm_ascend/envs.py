@@ -48,7 +48,15 @@ def _strict_binary_env(name: str) -> bool:
     return value == "1"
 
 
+def _sfa_dma_prefetch_flag(name: str, *, strict: bool = False) -> bool:
+    if "VLLM_ASCEND_SFA_PREFETCH_TYPE" in os.environ:
+        return _sfa_prefetch_type() in (2, 3)
+    return _strict_binary_env(name) if strict else bool(int(os.getenv(name, "0")))
+
+
 def _sfa_prefetch_main_gate() -> bool:
+    if "VLLM_ASCEND_SFA_PREFETCH_TYPE" in os.environ:
+        return False
     name = "VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE"
     if name not in os.environ:
         name = "VLLM_ASCEND_SFA_PREFETCH_MOE_GATE"
@@ -57,6 +65,18 @@ def _sfa_prefetch_main_gate() -> bool:
 
 def default_sfa_prefetch_pieces(main_gate: bool) -> int:
     return 8 if main_gate else 1
+
+
+def _sfa_prefetch_pieces() -> int:
+    if "VLLM_ASCEND_SFA_PREFETCH_TYPE" in os.environ:
+        return 1
+    default = default_sfa_prefetch_pieces(_sfa_prefetch_main_gate())
+    return int(os.getenv("VLLM_ASCEND_SFA_PREFETCH_PIECES", str(default)))
+
+
+def _sfa_host_pack_threads() -> int:
+    default = 16 if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") in ("2", "3") else 4
+    return int(os.getenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS", str(default)))
 
 
 def _sfa_copy_max_aiv_cores() -> int:
@@ -217,15 +237,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Share resident planning across structural target indexer groups.
     # 0 (default): per-layer planning; 1: common-slot fixed/bounded decode.
     # Non-sensitive. Read at initialization; changing it requires a restart.
-    "VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN": lambda: bool(
-        int(os.getenv("VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN",
-                      "1" if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") in ("2", "3") else "0"))
+    "VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN": lambda: _sfa_dma_prefetch_flag(
+        "VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN"
     ),
     # Experimental Group-0 prefetch across shared-indexer layers. Non-sensitive.
     # 0 (default): serial; 1: full-graph overlap. Worker restart required.
-    "VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP": lambda: bool(
-        int(os.getenv("VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP",
-                      "1" if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") in ("2", "3") else "0"))
+    "VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP": lambda: _sfa_dma_prefetch_flag(
+        "VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP"
     ),
     # D target full-graph KV copy, serial and prefetched. Non-sensitive. Positive uint32
     # caps AIVs per kernel. Default 20. Explicit zero or text selects the automatic grid.
@@ -233,30 +251,34 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_SFA_COPY_MAX_AIV_CORES": _sfa_copy_max_aiv_cores,
     # D only, non-sensitive. 0 (default) queues one layer ahead. 1 queues
     # all eligible shared consumers at their indexer. Requires overlap and restart.
-    "VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER": lambda: _strict_binary_env("VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER"),
+    "VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER": lambda: _sfa_dma_prefetch_flag(
+        "VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER", strict=True
+    ),
     # D-node full graph. Indexers use sfa_copy. CPU packs each shared consumer's
     # misses for contiguous H2D, followed by device scatter to its K/PE slots.
     # Requires multi-layer prefetch.
-    "VLLM_ASCEND_SFA_PREFETCH_HOST_DMA": lambda: _strict_binary_env("VLLM_ASCEND_SFA_PREFETCH_HOST_DMA"),
+    "VLLM_ASCEND_SFA_PREFETCH_HOST_DMA": lambda: _sfa_dma_prefetch_flag(
+        "VLLM_ASCEND_SFA_PREFETCH_HOST_DMA", strict=True
+    ),
     # D only, non-sensitive. 0 original copy, 1 skip shared consumer copies (timing only),
     # 2 staged host DMA + scatter, 3 direct host DMA into circular scratch.
-    # Explicit selection takes precedence over the legacy HOST_DMA switch. Restart D.
+    # Types 0/1 disable shared planning and prefetch. Types 2/3 queue shared
+    # consumers at the indexer. Explicit selection overrides legacy transfer flags.
     "VLLM_ASCEND_SFA_PREFETCH_TYPE": _sfa_prefetch_type,
     # D only, non-sensitive. Per rank including the DMA submitter. Positive integer,
-    # capped by CPU affinity. Groups share the helpers. Small packets use one thread.
-    "VLLM_ASCEND_SFA_HOST_PACK_THREADS": lambda: int(os.getenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS", "4")),
-    # Pieces per layer transfer. The gated path defaults to 8, ordinary overlap to 1.
-    "VLLM_ASCEND_SFA_PREFETCH_PIECES": lambda: int(
-        os.getenv("VLLM_ASCEND_SFA_PREFETCH_PIECES", str(default_sfa_prefetch_pieces(_sfa_prefetch_main_gate())))
-    ),
+    # capped by CPU affinity and candidate rows. Types 2/3 default to 16, legacy DMA to 4.
+    "VLLM_ASCEND_SFA_HOST_PACK_THREADS": _sfa_host_pack_threads,
+    # Typed paths use one transfer. Legacy gated copies default to 8 pieces.
+    "VLLM_ASCEND_SFA_PREFETCH_PIECES": _sfa_prefetch_pieces,
     # D only. Admit the queued FIFO during qualified decode windows and drain through the current KV consumer.
     "VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE": _sfa_prefetch_main_gate,
     # Compatibility spelling. An explicit MAIN_GATE value takes precedence.
     "VLLM_ASCEND_SFA_PREFETCH_MOE_GATE": _sfa_prefetch_main_gate,
     # 0 keeps the existing priority; 1 sets and reads back the graph-owned
     # prefetch queue's lowest device priority at startup (CANN 9.1).
-    "VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY": lambda: bool(
-        int(os.getenv("VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY", "0"))
+    "VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY": lambda: (
+        "VLLM_ASCEND_SFA_PREFETCH_TYPE" not in os.environ
+        and bool(int(os.getenv("VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY", "0")))
     ),
     # Exact resident union/state-update kernels. 1 (default) enables, 0 selects
     # baseline. Non-sensitive; read before graph capture, worker restart required.
