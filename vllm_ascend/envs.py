@@ -226,8 +226,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # D only, non-sensitive. 0 (default) queues one layer ahead. 1 queues
     # all eligible shared consumers at their indexer. Requires overlap and restart.
     "VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER": lambda: _strict_binary_env("VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER"),
-    # D-node full graph. CPU packs the indexer and its consumers in physical
-    # slot order. H2D writes both final KV planes. Requires multi-layer prefetch.
+    # D-node full graph. Indexers use sfa_copy. CPU packs each shared consumer's
+    # misses for contiguous H2D, followed by device scatter to its K/PE slots.
+    # Requires multi-layer prefetch.
     "VLLM_ASCEND_SFA_PREFETCH_HOST_DMA": lambda: _strict_binary_env("VLLM_ASCEND_SFA_PREFETCH_HOST_DMA"),
     # D only, non-sensitive. Per rank including the DMA submitter. Positive integer,
     # capped by CPU affinity. Groups share the helpers. Small packets use one thread.

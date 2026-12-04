@@ -4712,7 +4712,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             owner = getattr(self, "_retrieval_overlap", None)
             if owner is not None and owner.multi_layer:
                 prefetch_group = owner.indexer_groups[graph_key].get(layer_name)
-        indexer_edge = getattr(prefetch_group, "indexer_edge", None)
+        use_host_dma = getattr(prefetch_group, "host_dma", None) is not None
         outputs = self._cross_layer_pre_compute(
             hidden_states,
             kv_cache[0],
@@ -4750,7 +4750,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             dcp=getattr(attn_metadata, "sfa_dcp", None),
             **({"query_ready": query_ready} if query_ready is not None else {}),
             **({"query_first": True} if query_first else {}),
-            **({"on_misses_ready": prefetch_group.launch_from_plan} if indexer_edge is not None else {}),
+            **({"on_misses_ready": prefetch_group.launch_from_plan} if use_host_dma else {}),
         )
         producer_counts = None
         if (prefetch_group is not None and prefetch_group.copy_plan is not None
@@ -4767,9 +4767,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Preserve startup shape/dtype validation and legacy capture
             # bindings; these buffers are not payloads of the full operator.
             self._ensure_staged_sfa_bridge_buffers(hidden_states)
-        if indexer_edge is not None:
-            if not indexer_edge.pending_join:
-                # The ordinary (non-resident) planner returns a complete payload.
+        if use_host_dma:
+            if not prefetch_group.edges[0].pending_join:
+                # Planners without a publication callback return the complete payload here.
                 prefetch_group.launch_from_plan(*outputs[3:])
         elif prefetch_group is not None:
             selected, counts, slots = outputs[3:]
@@ -4833,12 +4833,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                     incoming, _ = self._shared_retrieval_edges()
                     if layer_name in incoming:
                         return  # Joined before this consumer's current-KV writes.
-                if getattr(owner, "dma_pool", None) is not None:
-                    group = owner.indexer_groups[graph_key].get(layer_name)
-                    if group is not None and group.indexer_edge is not None:
-                        if not group.indexer_edge.pending_join:
-                            raise RuntimeError("indexer DMA was not queued before retrieval")
-                        return
                 capacity = graph_key.request_capacity
                 self._full_graph_transfer.load(
                     selected_packed[:capacity], selected_counts[:capacity], target_slots[:capacity],
@@ -4939,10 +4933,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             return
         rows = self._cp_query_rows(graph_key.token_capacity)
         kv_cache, _, _ = self._cross_layer_kv_cache(layer_name, kv_cache)
-        own = None
-        owner = getattr(self, "_retrieval_overlap", None)
-        if getattr(context, "sfa_full_graph_active", False) and getattr(owner, "dma_pool", None) is not None:
-            own = getattr(owner.indexer_groups[graph_key].get(layer_name), "indexer_edge", None)
         self._cross_layer_post_compute(
             ql_nope[:rows],
             q_pe[:rows],
@@ -4959,7 +4949,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             trace_label="cross_layer",
             prefetch=prefetch,
             dcp=getattr(attn_metadata, "sfa_dcp", None),
-            **({"before_attention": own.join} if own is not None else {}),
             **({"query_gather": query_gather} if query_gather is not None else {}),
         )
 

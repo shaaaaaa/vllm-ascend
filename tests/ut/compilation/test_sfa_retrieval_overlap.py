@@ -443,13 +443,14 @@ def topology(lengths=(4,), dtype=torch.bfloat16, *, max_aiv_cores=0):
     return groups, impls, caches
 
 
-def test_host_dma_queues_indexer_first_and_waits_for_each_layer_independently(runtime):
+def test_host_dma_loads_only_shared_consumers_and_keeps_indexers_inline(runtime):
     module, _ = runtime
     groups, impls, caches = topology((4, 1))
     owner = module.SharedRetrievalOverlap(multi_layer=True)
     received = []
 
     def make_job(edges, *args, **kwargs):
+        assert kwargs["direct"] is False
         return NS(begin=lambda payload: received.append(payload[1].clone()),
                   complete_layer=lambda index, edge: received.append((index, edge.destinations[0].data_ptr())))
 
@@ -458,21 +459,29 @@ def test_host_dma_queues_indexer_first_and_waits_for_each_layer_independently(ru
     # The runner only passes shared groups; g1l0 is a real unshared indexer.
     owner.configure(tuple(impls.items()), groups[:1], caches)
     owner.prepare(key, tuple(impls.items()), groups[:1], max_cube_tokens=1)
-    assert set(owner.indexer_groups[key]) == {"g0l0", "g1l0"}
+    assert set(owner.indexer_groups[key]) == {"g0l0"}
     assert set(owner.incoming[key]) == {"g0l1", "g0l2", "g0l3"}
     ids = torch.arange(8, dtype=torch.int32).reshape(2, 4)
     slots = ids.long()
     counts = torch.tensor([[2, -1], [4, -1]], dtype=torch.int32)[:, 0]
-    for name, group in owner.indexer_groups[key].items():
-        received.clear()
-        group.launch_from_plan(ids, counts, slots)
-        assert received[0].tolist() == [2, 4]
-        assert received[1:] == [(i, edge.destinations[0].data_ptr()) for i, edge in enumerate(group.transfers)]
-        assert group.transfers[0].destinations[0] is caches[name][0]
-        group.indexer_edge.join()
-        assert all(edge.pending_join for edge in group.edges)
-        for edge in group.edges:
+    group = owner.indexer_groups[key]["g0l0"]
+    assert group.indexer_edge is None
+    group.launch_from_plan(ids, counts, slots)
+    assert received[0].tolist() == [2, 4]
+    assert received[1:] == [(i, caches[name][0].data_ptr()) for i, name in enumerate(groups[0].members[1:])]
+
+    retrieve = extract(SOURCE, "cross_layer_lmcache_retrieve",
+                       {"_staged_sfa_profile_scope": lambda _: nullcontext()})
+    context = NS(staged_sfa_graph_key=key, sfa_full_graph_active=True)
+    for name, impl in impls.items():
+        impl._full_graph_transfer = impl._full_graph_transfers[key.request_capacity]
+        impl._shared_retrieval_edges = lambda: owner.edges(key)
+        edge = owner.incoming[key].get(name)
+        if edge is not None:
+            assert edge.pending_join
             edge.join()
+        retrieve(impl, name, "", ids, counts, slots, NS(), context)
+        assert impl._full_graph_transfer.load.call_count == (0 if impl.skip_topk else 1)
     owner.finish_capture(key)
 
 

@@ -68,15 +68,15 @@ export VLLM_ASCEND_SFA_PREFETCH_PIECES=1
 ```
 
 Once the resident planner assigns physical slots, the graph downloads rank-local
-miss IDs, destination slot IDs, counts and CPU source-table handles. The main
-stream continues with the membership update and query preparation. A captured
-host callback wakes the packing worker, which sorts the destinations once.
-It packs the indexer layer first, followed by its shared consumers. For each
-layer it uploads K and PE directly into their final KV planes on a separate
-DMA stream. Adjacent destination slots share one range per plane. Missing rows
-leave the corresponding slots untouched. The ready flag follows both plane
-writes. The indexer waits immediately before local sparse attention. Each
-consumer joins its own completion. The source lease lasts through graph completion.
+miss IDs, counts and CPU source-table handles for the layers sharing that indexer's
+top-k. A captured host callback wakes the packing worker. The indexer loads its own
+historical KV with the original inline `sfa_copy`. For each shared consumer the
+CPU packs the missing K and PE rows into one packet and submits a contiguous H2D
+on the DMA stream. The graph-side stream waits for the packet, scatters it into
+that consumer's physical slots and records its completion. Each consumer joins its
+own event before its first KV access. A standalone indexer also uses `sfa_copy`.
+The source lease lasts through graph completion. The D capture log identifies
+this schedule with `indexer_copy=sfa_copy shared_copy=host_dma_scatter`.
 
 `VLLM_ASCEND_SFA_HOST_PACK_THREADS=N` uses up to N threads per rank, including
 the DMA submission thread. The worker's CPU affinity and the number of candidate
@@ -86,12 +86,12 @@ per 256 KiB of candidate payload and at least one for any packet. All capture
 sizes and layer groups on the rank share the helpers. Each helper packs a contiguous
 range of candidate rows into its region of the pinned packet.
 
-For 16 lanes, 4096 candidate rows per lane, BF16 widths 512/64 and the indexer
-plus three consumers, one four-layer bucket uses 288 MiB of pinned host KV
-storage per rank. Direct H2D needs no device KV staging buffer. Each arena
-has a device ready word and each captured group has a dense counts buffer. The fixed
-metadata download per group is 256 KiB of int32 IDs, 512 KiB of int64 slots,
-64 bytes of counts and 512 bytes of source handles.
+For 16 lanes, 4096 candidate rows per lane, BF16 widths 512/64 and three shared
+consumers, one bucket reserves about 216.75 MiB for pinned host packets and the
+same amount for device staging per rank, including packet headers. Groups at the
+same capture size reuse the arena. The metadata download per group for int32 miss
+IDs is 256 KiB of IDs, 64 bytes of counts and 384 bytes of source handles.
+Destination slots stay on the device for the scatter.
 
 The four-rank test runs twelve balanced rounds on identical inputs. It reports
 the slowest rank per replay for adjacent and grouped AIV prefetch, the previous
