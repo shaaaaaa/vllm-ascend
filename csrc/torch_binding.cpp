@@ -32,6 +32,7 @@
 #include "acl/acl_rt.h"
 #include "ops.h"
 #include "kernels/prepare_sparse_indices_limits.h"
+#include "kernels/dsa_ring_launch.h"
 #include "utils.h"
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
@@ -3859,10 +3860,80 @@ std::vector<at::Tensor> moe_grouped_matmul(
     return y;
 }
 
+#ifdef VLLM_ASCEND_HAS_RING_PLAN
+template<bool Meta>
+void npu_dsa_ring_plan(const at::Tensor &topk, const at::Tensor &boundaries, const at::Tensor &row_requests,
+    const at::Tensor &table, const at::Tensor &indices, const at::Tensor &generations,
+    const at::Tensor &ring, const at::Tensor &control, const at::Tensor &ids,
+    const at::Tensor &header, const at::Tensor &slots, const c10::optional<at::Tensor> &origins,
+    const c10::optional<at::Tensor> &selected_counts, int64_t block_size, int64_t states,
+    int64_t world, int64_t rank) {
+    const auto device = topk.device();
+    auto dense = [&](const at::Tensor &t, at::ScalarType dtype) {
+        TORCH_CHECK(t.device() == device && t.scalar_type() == dtype && t.is_contiguous(),
+                    "Circular SFA tensors must be contiguous on one device with their declared dtype");
+    };
+    for (auto *t : {&topk, &boundaries, &row_requests, &indices, &ring, &ids, &header}) dense(*t, at::kInt);
+    for (auto *t : {&generations, &control, &slots}) dense(*t, at::kLong);
+    TORCH_CHECK(table.dim() == 2 && table.scalar_type() == at::kInt && table.device() == device &&
+                table.size(1) > 0 && table.stride(1) == 1 && table.stride(0) >= table.size(1) &&
+                table.stride(0) <= UINT32_MAX, "Invalid circular SFA block table");
+    auto requests = table.size(0);
+    TORCH_CHECK(requests > 0 && requests <= INT32_MAX && (topk.dim() == 2 ||
+                (topk.dim() == 3 && topk.size(1) == 1)), "Invalid circular SFA request shape");
+    auto k = topk.size(-1), rows = topk.size(0), mtp = rows / requests, width = mtp * k;
+    TORCH_CHECK(rows == requests * mtp && (mtp == 1 || mtp == 2) &&
+                k >= 8 && k <= 2048 && !(k & (k - 1)), "Invalid circular SFA MTP/top-k shape");
+    TORCH_CHECK(states >= requests && states <= INT32_MAX && ring.dim() == 3 &&
+                ring.size(0) >= states + requests && ring.size(1) == 1 && ring.size(2) == 2 * width &&
+                control.sizes() == at::IntArrayRef({ring.size(0), 8}) &&
+                ids.sizes() == at::IntArrayRef({requests, width}) && slots.sizes() == ids.sizes() &&
+                header.sizes() == at::IntArrayRef({requests, 16}), "Invalid circular SFA state or payload geometry");
+    TORCH_CHECK(indices.numel() >= requests && generations.numel() >= requests &&
+                row_requests.numel() == rows && boundaries.numel() == rows,
+                "Invalid circular SFA request metadata");
+    TORCH_CHECK(block_size > 0 && block_size <= INT32_MAX && world > 0 && world <= INT32_MAX &&
+                rank >= 0 && rank < world && origins.has_value() == (world > 1) &&
+                selected_counts.has_value() == (world > 1), "Invalid circular SFA DCP layout");
+    if (world > 1) {
+        dense(*origins, at::kInt);
+        dense(*selected_counts, at::kInt);
+        TORCH_CHECK(origins->numel() >= requests && selected_counts->dim() == 2 &&
+                    selected_counts->size(0) >= rows && selected_counts->size(1) == 16, "Invalid DCP counts/origins");
+    }
+    if constexpr (!Meta) {
+        const c10_npu::OptionalNPUGuard guard(device);
+        const RingPlanLaunch plan{topk.data_ptr(), boundaries.data_ptr(), row_requests.data_ptr(), table.data_ptr(),
+            indices.data_ptr(), generations.data_ptr(), ring.data_ptr(), control.data_ptr(), ids.data_ptr(),
+            header.data_ptr(), slots.data_ptr(), origins ? origins->data_ptr() : nullptr,
+            selected_counts ? selected_counts->data_ptr() : nullptr, static_cast<uint32_t>(requests),
+            static_cast<uint32_t>(k), static_cast<uint32_t>(mtp), static_cast<uint32_t>(table.stride(0)),
+            static_cast<uint32_t>(states), static_cast<uint32_t>(block_size), static_cast<uint32_t>(world),
+            static_cast<uint32_t>(rank), resident_vector_core_count(topk)};
+        aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+        at_npu::native::OpCommand cmd;
+        cmd.Name("npu_dsa_ring_plan_");
+        cmd.SetCustomHandler([plan, stream] {
+            launch_dsa_ring_plan(stream, plan);
+            return 0;
+        });
+        cmd.Run();
+    }
+}
+#endif
+
 } // namespace vllm_ascend
 
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+#ifdef VLLM_ASCEND_HAS_RING_PLAN
+    ops.def("npu_dsa_ring_plan_(Tensor(a!) topk, Tensor boundaries, Tensor row_requests, Tensor block_table, "
+            "Tensor state_indices, Tensor generations, Tensor(b!) ring, Tensor(c!) control, Tensor(d!) miss_ids, "
+            "Tensor(e!) header, Tensor(f!) slots, Tensor? live_origins, Tensor(g!)? selected_counts, "
+            "int block_size, int state_capacity, int world, int rank) -> ()");
+    ops.impl("npu_dsa_ring_plan_", torch::kPrivateUse1, &vllm_ascend::npu_dsa_ring_plan<false>);
+    ops.impl("npu_dsa_ring_plan_", torch::kMeta, &vllm_ascend::npu_dsa_ring_plan<true>);
+#endif
     ops.def("configure_dsa_resident_exact_kernels(bool enabled) -> ()",
             &vllm_ascend::configure_dsa_resident_exact_kernels);
 #ifdef VLLM_ASCEND_HAS_DCP_FREE_SLOTS

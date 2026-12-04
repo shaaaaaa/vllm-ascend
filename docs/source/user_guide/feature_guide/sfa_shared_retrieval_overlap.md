@@ -51,23 +51,40 @@ finished sooner. `candidate_faster_pairs` counts the eight pairwise comparisons.
 
 ### Pack sparse decode KV on the host and upload with DMA
 
-Enable the experimental backend on D workers using the matching LMCache and
-LMCache-Ascend checkouts. Rebuild the vLLM-Ascend and LMCache-Ascend native
-extensions with CANN 8.5.1. The default for `VLLM_ASCEND_SFA_PREFETCH_HOST_DMA` is `0`.
+Set `VLLM_ASCEND_SFA_PREFETCH_TYPE` in the D service environment before startup.
+Use matching vLLM, vLLM-Ascend, LMCache and LMCache-Ascend checkouts. Rebuild
+the vLLM-Ascend and LMCache-Ascend native extensions for circular DMA.
+
+| Type | Indexer layer | Layers sharing that indexer's top-k |
+| --- | --- | --- |
+| 0 | Original `sfa_copy` | Original `sfa_copy` |
+| 1 | Original `sfa_copy` | Skip historical KV transfer, compute with existing scratch for timing |
+| 2 | Original `sfa_copy` | Host pack, contiguous H2D to staging, device scatter |
+| 3 | Original `sfa_copy` | Host pack and direct H2D to circular scratch |
+
+An explicit type takes precedence over `VLLM_ASCEND_SFA_PREFETCH_HOST_DMA`.
+With the type unset, existing launch files retain their backend. Types 2 and 3
+select the shared multi-layer DMA schedule. For a full-graph D service, select
+circular DMA with the following setting.
 
 ```bash
 export VLLM_ASCEND_SFA_FULL_GRAPH=1
-export VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN=1
-export VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP=1
-export VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER=1
-export VLLM_ASCEND_SFA_PREFETCH_HOST_DMA=1
-export VLLM_ASCEND_SFA_HOST_PACK_THREADS=4
-export VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE=0
-export VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY=0
-export VLLM_ASCEND_SFA_PREFETCH_PIECES=1
+export VLLM_ASCEND_SFA_PREFETCH_TYPE=3
 ```
 
-Once the resident planner assigns physical slots, the graph downloads rank-local
+For type 3, each request reserves a contiguous scratch of `2 * C` positions
+per latent layer, with `C = MTP query rows * index_topk`. Each shared-indexer
+group on each rank keeps its own cursor. Only the half outside the circular
+interval `[p, p+C)` provides hits. The planner deduplicates the remaining
+historical tokens across the MTP rows and gives the misses consecutive positions
+from `p`. Zero misses leave the cursor in place. A request with misses emits
+one range per K/PE plane, or two per plane on wrap. The CPU worker batches
+the requests' ranges for each layer and writes directly to that layer's final
+KV slots. The graph logs `indexer_copy=sfa_copy shared_copy=host_dma_ring`.
+DCP plans only the locally owned block stripes. Compare all four types at the
+same batch size and output length, reporting service TPOT per output token.
+
+For type 2, once the resident planner assigns physical slots, the graph downloads rank-local
 miss IDs, counts and CPU source-table handles for the layers sharing that indexer's
 top-k. A captured host callback wakes the packing worker. The indexer loads its own
 historical KV with the original inline `sfa_copy`. For each shared consumer the

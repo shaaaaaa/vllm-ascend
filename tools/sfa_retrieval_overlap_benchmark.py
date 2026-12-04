@@ -30,7 +30,7 @@ def scattered_token_order(width, history):
 
 class Workload:
     def __init__(self, root, requests=8, query_rows=2, layers=4, width=4096, history=4097, chunk=1024, *,
-                 main_gate=False, pieces=None, multi_layer=False):
+                 main_gate=False, pieces=None, multi_layer=False, circular_scratch=False):
         import vllm_ascend.vllm_ascend_C  # noqa: F401
 
         from vllm_ascend import envs
@@ -59,7 +59,10 @@ class Workload:
         self.slots = torch.arange(requests * width, dtype=torch.int64, device=self.device).view(requests, width)
         self.count_storage = torch.zeros((requests, 16), dtype=torch.int32, device=self.device)
         self.counts = self.count_storage[:, 0]
-        self.caches = [tuple(torch.full(((requests * width + 127) // 128, 128, 1, w), -7,
+        scratch_blocks = (requests * width + 127) // 128
+        if circular_scratch:
+            scratch_blocks = 1 + 2 * scratch_blocks  # Physical block zero is reserved by the scheduler.
+        self.caches = [tuple(torch.full((scratch_blocks, 128, 1, w), -7,
                                        device=self.device, dtype=torch.bfloat16) for w in (512, 64))
                        for _ in range(layers)]
         try:

@@ -25,6 +25,12 @@ from typing import Any
 from vllm.v1.core.dsa_shared_pool import layerwise_prefill_bank_count
 
 
+def _sfa_prefetch_type() -> int:
+    # This protocol also determines scheduler scratch size, before workers start.
+    from vllm.v1.core.dsa_shared_pool import dsa_decode_prefetch_type
+    return dsa_decode_prefetch_type()
+
+
 def _strict_bool_env(name: str, default: bool = False) -> bool:
     raw = os.getenv(name, "true" if default else "false")
     normalized = raw.strip().lower()
@@ -212,12 +218,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     # 0 (default): per-layer planning; 1: common-slot fixed/bounded decode.
     # Non-sensitive. Read at initialization; changing it requires a restart.
     "VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN": lambda: bool(
-        int(os.getenv("VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN", "0"))
+        int(os.getenv("VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN",
+                      "1" if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") in ("2", "3") else "0"))
     ),
     # Experimental Group-0 prefetch across shared-indexer layers. Non-sensitive.
     # 0 (default): serial; 1: full-graph overlap. Worker restart required.
     "VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP": lambda: bool(
-        int(os.getenv("VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP", "0"))
+        int(os.getenv("VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP",
+                      "1" if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") in ("2", "3") else "0"))
     ),
     # D target full-graph KV copy, serial and prefetched. Non-sensitive. Positive uint32
     # caps AIVs per kernel. Default 20. Explicit zero or text selects the automatic grid.
@@ -230,6 +238,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # misses for contiguous H2D, followed by device scatter to its K/PE slots.
     # Requires multi-layer prefetch.
     "VLLM_ASCEND_SFA_PREFETCH_HOST_DMA": lambda: _strict_binary_env("VLLM_ASCEND_SFA_PREFETCH_HOST_DMA"),
+    # D only, non-sensitive. 0 original copy, 1 skip shared consumer copies (timing only),
+    # 2 staged host DMA + scatter, 3 direct host DMA into circular scratch.
+    # Explicit selection takes precedence over the legacy HOST_DMA switch. Restart D.
+    "VLLM_ASCEND_SFA_PREFETCH_TYPE": _sfa_prefetch_type,
     # D only, non-sensitive. Per rank including the DMA submitter. Positive integer,
     # capped by CPU affinity. Groups share the helpers. Small packets use one thread.
     "VLLM_ASCEND_SFA_HOST_PACK_THREADS": lambda: int(os.getenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS", "4")),

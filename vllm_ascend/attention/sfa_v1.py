@@ -88,6 +88,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache im
     allocate_sorted_resident_workspace,
     configure_resident_kernels,
     prepare_resident_sharded_union_,
+    prepare_ring_resident_cache_,
     prepare_sorted_resident_cache_fused_,
     resident_shard_count,
     sorted_resident_workspace_prefix,
@@ -552,6 +553,13 @@ def _prepare_sfa_remap_boundary(
         return boundary
 
     buffer = getattr(attn_metadata, "decode_remap_boundary_buffer", None)
+    if is_dummy_run and getattr(attn_metadata, "decode_ring_scratch", False):
+        # Startup graphs have no registered host sources, including with window saves.
+        if buffer is not None:
+            buffer.invalidate()
+        boundary.zero_()
+        attn_metadata.decode_remap_boundary_ready = True
+        return boundary
     if buffer is not None:
         if reuse_unchanged and not is_dummy_run:
             if cached_tokens is None:
@@ -1070,6 +1078,7 @@ class AscendSFAMetadata:
     decode_scratch_base_compact: torch.Tensor | None = None
     decode_scratch_base_cpu: Any = None
     decode_scratch_capacity: int | None = None
+    decode_ring_scratch: bool = False
     decode_target_slot_mapping: torch.Tensor | None = None
     decode_selected_tokens: torch.Tensor | None = None
     decode_selected_counts: torch.Tensor | None = None
@@ -1190,6 +1199,8 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
 
         max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.scratch_capacity = self.decode_threshold * self.index_topk
+        self.decode_ring_scratch = envs.VLLM_ASCEND_SFA_PREFETCH_TYPE == 3
+        self.decode_scratch_capacity = self.scratch_capacity * (2 if self.decode_ring_scratch else 1)
         if self.dsa_shrink_latent:
             max_num_rows = vllm_config.scheduler_config.max_num_batched_tokens
             if not isinstance(max_num_rows, int) or max_num_rows <= 0:
@@ -1429,7 +1440,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         row_offsets_rows = None
         decode_scratch_base_rows = None
         decode_scratch_base_compact = None
-        decode_scratch_capacity = self.scratch_capacity
+        decode_scratch_capacity = self.decode_scratch_capacity
         decode_target_slot_mapping = None
         decode_selected_tokens = None
         decode_selected_counts = None
@@ -2011,6 +2022,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             decode_scratch_base_compact=decode_scratch_base_compact,
             decode_scratch_base_cpu=None,
             decode_scratch_capacity=decode_scratch_capacity,
+            decode_ring_scratch=self.decode_ring_scratch,
             decode_target_slot_mapping=decode_target_slot_mapping,
             decode_selected_tokens=decode_selected_tokens,
             decode_selected_counts=decode_selected_counts,
@@ -2337,6 +2349,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._resident_query_membership = configure_resident_kernels()
         self.shared_resident_plan: SharedResidentPlan | None = None
         self.sfa_copy_max_aiv_cores = envs.VLLM_ASCEND_SFA_COPY_MAX_AIV_CORES
+        self.sfa_prefetch_type = envs.VLLM_ASCEND_SFA_PREFETCH_TYPE
+        self._dummy_shared_kv = self.skip_topk and self.sfa_prefetch_type == 1
         layer_index = (
             parse_layer_idx(self.layer_name)
             if envs.VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN and self.index_cache_enabled and self.layer_name
@@ -3565,6 +3579,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 self.decode_threshold,
                 device=state_device,
                 shard_count=resident_shards,
+                ring=self.sfa_prefetch_type == 3,
             )
             self._sorted_resident_workspace = (
                 allocate_sorted_resident_workspace(
@@ -3572,6 +3587,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     self.decode_threshold,
                     device=state_device,
                     shard_count=resident_shards,
+                    ring=self.sfa_prefetch_type == 3,
                 )
             )
 
@@ -3678,6 +3694,12 @@ class AscendSFAImpl(MLAAttentionImpl):
             # The custom-op arguments are authoritative, including under
             # functionalization; never mutate a hidden replacement buffer.
             state, workspace = self.shared_resident_plan.planner_storage(resident_writes, request_count)
+        if state.ring:
+            return prepare_ring_resident_cache_(
+                topk_indices, split_boundary, row_req_indices, request_block_table,
+                request_state_indices, request_state_generations, state, workspace,
+                block_size=self.block_size, dcp=dcp, on_misses_ready=on_misses_ready,
+            )
         prepare_resident_sharded_union_(
             topk_indices,
             split_boundary,
@@ -3767,10 +3789,11 @@ class AscendSFAImpl(MLAAttentionImpl):
             payload = self._plan_native_dcp_topk(topk, metadata, dcp)
             dcp.last_plan = (shared, payload) if shared is not None else None
         misses, miss_counts, slots = payload
-        wait_for_kv_layer_from_connector(
-            layer_name, selected_tokens=misses, request_ids=metadata.req_ids,
-            target_slot_mapping=slots, selected_token_counts=miss_counts,
-        )
+        if not getattr(self, "_dummy_shared_kv", False):
+            wait_for_kv_layer_from_connector(
+                layer_name, selected_tokens=misses, request_ids=metadata.req_ids,
+                target_slot_mapping=slots, selected_token_counts=miss_counts,
+            )
         return execute_sfa_dcp(
             query, rope, kv_cache, dcp.topk, dcp.counts, metadata.block_table,
             metadata.cum_query_lens, dcp.local_seq_lens, self.scale, get_dcp_group(),
@@ -4828,6 +4851,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             if attn_metadata is None or graph_key is None:
                 return
             if getattr(context, "sfa_full_graph_active", False):
+                if getattr(self, "_dummy_shared_kv", False):
+                    return
                 owner = getattr(self, "_retrieval_overlap", None)
                 if owner is not None:
                     incoming, _ = self._shared_retrieval_edges()
@@ -4865,15 +4890,16 @@ class AscendSFAImpl(MLAAttentionImpl):
                 raise RuntimeError("staged SFA request ids are unavailable")
             request_count = len(request_ids)
             graph_key = context.staged_sfa_graph_key
-            wait_for_kv_layer_from_connector(
-                layer_name,
-                selected_tokens=selected_packed[:request_count],
-                token_start_index=None,
-                request_ids=request_ids,
-                target_slot_mapping=target_slots[:request_count],
-                selected_token_counts=selected_counts[:request_count],
-                payload_event=producer_event,
-            )
+            if not getattr(self, "_dummy_shared_kv", False):
+                wait_for_kv_layer_from_connector(
+                    layer_name,
+                    selected_tokens=selected_packed[:request_count],
+                    token_start_index=None,
+                    request_ids=request_ids,
+                    target_slot_mapping=target_slots[:request_count],
+                    selected_token_counts=selected_counts[:request_count],
+                    payload_event=producer_event,
+                )
             if _LMCACHE_SPARSE_WAIT_SYNC_ONCE and not _lmcache_sparse_wait_sync_once_done:
                 _sync_compute_stream_after_lmcache_sparse_wait()
             if next_layer_name:
@@ -5503,7 +5529,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     resident_writes=resident_writes,
                 )
             _sparse_indices_padding_zeroed = _is_pure_decode
-            if _sel_packed is not None:
+            if _sel_packed is not None and not getattr(self, "_dummy_shared_kv", False):
                 _selected_for_wait = _sel_packed
                 _target_slot_mapping_for_wait = _target_slot_mapping
                 _request_ids_for_wait = attn_metadata.decode_request_ids_compact

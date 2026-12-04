@@ -443,15 +443,17 @@ def topology(lengths=(4,), dtype=torch.bfloat16, *, max_aiv_cores=0):
     return groups, impls, caches
 
 
-def test_host_dma_loads_only_shared_consumers_and_keeps_indexers_inline(runtime):
+@pytest.mark.parametrize("ring", [False, True])
+def test_host_dma_loads_only_shared_consumers_and_keeps_indexers_inline(runtime, ring):
     module, _ = runtime
     groups, impls, caches = topology((4, 1))
-    owner = module.SharedRetrievalOverlap(multi_layer=True)
+    owner = module.SharedRetrievalOverlap(multi_layer=True, ring_dma=ring)
     received = []
 
     def make_job(edges, *args, **kwargs):
-        assert kwargs["direct"] is False
+        assert kwargs["direct"] is ring
         return NS(begin=lambda payload: received.append(payload[1].clone()),
+                  begin_ring=lambda payload, header: received.append(header.clone()),
                   complete_layer=lambda index, edge: received.append((index, edge.destinations[0].data_ptr())))
 
     owner.dma_pool = NS(group=make_job)
@@ -466,8 +468,15 @@ def test_host_dma_loads_only_shared_consumers_and_keeps_indexers_inline(runtime)
     counts = torch.tensor([[2, -1], [4, -1]], dtype=torch.int32)[:, 0]
     group = owner.indexer_groups[key]["g0l0"]
     assert group.indexer_edge is None
-    group.launch_from_plan(ids, counts, slots)
-    assert received[0].tolist() == [2, 4]
+    if ring:
+        header = torch.zeros(2, 16, dtype=torch.int32)
+        header[:, 0].copy_(counts)
+        header[:, 1:4].copy_(torch.tensor([[7, 1, 4], [0, 3, 4]]))
+        group.launch_from_plan(ids, header[:, 0], slots, ring_header=header)
+        assert torch.equal(received[0], header)
+    else:
+        group.launch_from_plan(ids, counts, slots)
+        assert received[0].tolist() == [2, 4]
     assert received[1:] == [(i, caches[name][0].data_ptr()) for i, name in enumerate(groups[0].members[1:])]
 
     retrieve = extract(SOURCE, "cross_layer_lmcache_retrieve",
@@ -483,6 +492,42 @@ def test_host_dma_loads_only_shared_consumers_and_keeps_indexers_inline(runtime)
         retrieve(impl, name, "", ids, counts, slots, NS(), context)
         assert impl._full_graph_transfer.load.call_count == (0 if impl.skip_topk else 1)
     owner.finish_capture(key)
+
+
+def test_dummy_skips_only_shared_transfers(runtime):
+    module, _ = runtime
+    groups, impls, caches = topology((4, 1))
+    owner = module.SharedRetrievalOverlap(multi_layer=True, dummy_shared=True)
+    key = Key()
+    owner.configure(tuple(impls.items()), groups[:1], caches)
+    owner.prepare(key, tuple(impls.items()), groups[:1], max_cube_tokens=128)
+    ids = torch.arange(8, dtype=torch.int32).reshape(2, 4)
+    counts, slots = ids[:, 0].contiguous(), ids.long()
+    owner.indexer_groups[key]["g0l0"].launch(ids, counts, slots)
+    retrieve = extract(SOURCE, "cross_layer_lmcache_retrieve",
+                       {"_staged_sfa_profile_scope": lambda _: nullcontext()})
+    context = NS(staged_sfa_graph_key=key, sfa_full_graph_active=True)
+    for name, impl in impls.items():
+        impl._dummy_shared_kv = impl.skip_topk
+        impl._full_graph_transfer = impl._full_graph_transfers[key.request_capacity]
+        impl._shared_retrieval_edges = lambda: owner.edges(key)
+        if name in owner.incoming[key]:
+            owner.incoming[key][name].join()
+        retrieve(impl, name, "", ids, counts, slots, NS(), context)
+        assert impl._full_graph_transfer.load.call_count == int(not impl.skip_topk)
+    owner.finish_capture(key)
+
+
+def test_ring_capture_has_no_cold_host_pages():
+    prepare = extract(SOURCE, "_prepare_sfa_remap_boundary", {"torch": torch})
+    buffer = Mock()
+    metadata = NS(decode_remap_boundary=torch.full((4,), 24576, dtype=torch.int32),
+                  decode_remap_boundary_ready=False, decode_ring_scratch=True,
+                  decode_remap_boundary_buffer=buffer)
+    result = prepare(metadata, (), is_dummy_run=True, index_topk=2048)
+    assert torch.count_nonzero(result).item() == 0
+    assert metadata.decode_remap_boundary_ready
+    buffer.invalidate.assert_called_once_with()
 
 
 def test_indexer_publishes_one_shared_schedule_before_the_fork(runtime):

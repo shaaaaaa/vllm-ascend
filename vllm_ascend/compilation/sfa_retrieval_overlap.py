@@ -132,6 +132,7 @@ class RetrievalEdge:
     pieces: int = 1
     capture_priority: Any = None
     gate: CopyGate | None = None
+    dummy_shared: bool = False
 
     def __post_init__(self) -> None:
         self.payload = None
@@ -187,6 +188,10 @@ class RetrievalEdge:
 
     def enqueue_on_side(self, copy_plan=None) -> None:
         selected, counts, slots = self.payload
+        if self.dummy_shared:
+            self.done.record(self.stream)
+            self.pending_join = True
+            return
         if self.gate is not None:
             self.transfer.load(
                 selected, counts, slots, max_aiv_cores=self.max_aiv_cores,
@@ -238,7 +243,7 @@ class RetrievalEdge:
             return qkv_projection(*projection_args)
 
 
-def _submit_transfers(edges, copy_plan=None, host_dma=None) -> None:
+def _submit_transfers(edges, copy_plan=None, host_dma=None, ring_header=None) -> None:
     """One graph fork, with a distinct side-stream completion record after each layer."""
     first = edges[0]
     main = torch.npu.current_stream()
@@ -254,7 +259,10 @@ def _submit_transfers(edges, copy_plan=None, host_dma=None) -> None:
     with torch.npu.stream(first.stream):
         first.stream.wait_event(first.start)
         if host_dma is not None:
-            host_dma.begin(first.payload)
+            if ring_header is None:
+                host_dma.begin(first.payload)
+            else:
+                host_dma.begin_ring(first.payload, ring_header)
             for i, edge in enumerate(edges):
                 host_dma.complete_layer(i, edge)
                 edge.done.record(edge.stream)
@@ -271,8 +279,9 @@ class SharedPrefetchGroup:
 
     def __init__(self, edges: tuple[RetrievalEdge, ...], packed_width: int | None = None, *,
                  dma_pool=None, diagnostics=False, single_thread_pack=False, indexer_edge=None,
-                 direct_scratch=True) -> None:
+                 direct_scratch=True, ring_dma=False) -> None:
         self.indexer_edge = indexer_edge
+        self.ring_dma = ring_dma
         if indexer_edge is not None and dma_pool is None:
             raise ValueError("indexer self-prefetch requires host DMA")
         transfers = (indexer_edge, *edges) if indexer_edge is not None else edges
@@ -294,10 +303,11 @@ class SharedPrefetchGroup:
                 raise ValueError("host DMA requires a fixed-width group with unsliced transfers")
             self.host_dma = dma_pool.group(transfers, packed_width, diagnostics=diagnostics,
                                            single_thread_pack=single_thread_pack,
-                                           direct=indexer_edge is not None and direct_scratch)
+                                           direct=ring_dma or (indexer_edge is not None and direct_scratch))
             # The resident planner exposes counts[:, 0] with a padded stride.
             # Give the D2H its own dense buffer, independent of the model bridge.
-            self.dma_counts = torch.empty(self.capacity, dtype=torch.int32, device=first.destinations[0].device)
+            self.dma_counts = (None if ring_dma else
+                               torch.empty(self.capacity, dtype=torch.int32, device=first.destinations[0].device))
         if indexer_edge is not None:
             indexer_edge.layer = 0
         self.packed_width = packed_width
@@ -314,15 +324,18 @@ class SharedPrefetchGroup:
             if edge.gate is not None:
                 edge.gate.prepare_layer(layer)
 
-    def launch_from_plan(self, selected, counts, slots) -> None:
-        self.launch(selected, self.dma_counts, slots, producer_counts=counts[:self.capacity])
+    def launch_from_plan(self, selected, counts, slots, *, ring_header=None) -> None:
+        if self.ring_dma != (ring_header is not None):
+            raise RuntimeError("Ring DMA requires a header from the circular resident planner")
+        self.launch(selected, counts if self.ring_dma else self.dma_counts, slots,
+                    producer_counts=counts[:self.capacity], ring_header=ring_header)
 
-    def launch(self, selected, counts, slots, *, producer_counts=None) -> None:
+    def launch(self, selected, counts, slots, *, producer_counts=None, ring_header=None) -> None:
         payload = (selected[:self.capacity], counts[:self.capacity], slots[:self.capacity])
         for edge in self.transfers:
             edge.bind_payload(payload, edge.destinations)
         plan = None
-        if producer_counts is not None:
+        if producer_counts is not None and ring_header is None:
             if producer_counts.shape != payload[1].shape:
                 raise ValueError("indexer miss counts and the capture capacity differ")
             plan = self.copy_plan
@@ -339,7 +352,7 @@ class SharedPrefetchGroup:
         if self.host_dma is None:
             _submit_transfers(self.edges, plan)
         else:
-            _submit_transfers(self.transfers, plan, self.host_dma)
+            _submit_transfers(self.transfers, plan, self.host_dma, ring_header)
 
 
 @dataclass
@@ -422,11 +435,13 @@ class SharedRetrievalOverlap:
 
     def __init__(self, pieces: int = 1, low_priority: bool = False, *, main_gate: bool = False,
                  multi_layer: bool = False, local_tp4: bool = False, host_dma: bool = False,
-                 pack_threads: int = 4) -> None:
+                 pack_threads: int = 4, ring_dma: bool = False, dummy_shared: bool = False) -> None:
         self.pieces = pieces
         self.low_priority = low_priority
         self.main_gate = main_gate
         self.multi_layer = multi_layer
+        self.ring_dma = ring_dma
+        self.dummy_shared = dummy_shared
         self.dma_pool = None
         if host_dma:
             if not multi_layer or main_gate or low_priority or pieces != 1:
@@ -511,7 +526,7 @@ class SharedRetrievalOverlap:
                         gate.local_tp4 = self.local_tp4
                     edge = RetrievalEdge(
                         self.stream, transfer, destinations, max_aiv_cores=by_name[following].sfa_copy_max_aiv_cores,
-                        pieces=self.pieces, gate=gate,
+                        pieces=self.pieces, gate=gate, dummy_shared=self.dummy_shared,
                     )
                     incoming[following] = outgoing[current] = edge
                 if self.multi_layer:
@@ -537,7 +552,7 @@ class SharedRetrievalOverlap:
                                 state.initialized_cache_capacity = key.request_capacity
                         width = by_name[name]._staged_sfa_bridge_buffers[3].shape[1] if gate or self.dma_pool else None
                         indexer_groups[name] = SharedPrefetchGroup(
-                            edges, width, dma_pool=self.dma_pool, direct_scratch=False,
+                            edges, width, dma_pool=self.dma_pool, direct_scratch=False, ring_dma=self.ring_dma,
                         )
             except BaseException:
                 self.failed = True
@@ -560,7 +575,8 @@ class SharedRetrievalOverlap:
             self.pieces, len(groups), max((len(g.edges) for g in groups), default=0),
             gate.counts["qkv"] if gate else 0, next((e.max_aiv_cores for e in edges), None),
             gate.soc if gate else "", gate.cann if gate else "", dict(gate.counts) if gate else {},
-            "host_dma_scatter" if self.dma_pool is not None else "sfa_copy",
+            "host_dma_ring" if self.ring_dma else "host_dma_scatter" if self.dma_pool is not None
+            else "dummy" if self.dummy_shared else "sfa_copy",
         )
 
     def begin_priority_capture(self, key):

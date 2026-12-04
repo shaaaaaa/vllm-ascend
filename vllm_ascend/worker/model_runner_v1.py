@@ -18,6 +18,7 @@
 #
 
 import math
+import os
 import sys
 import time
 from collections import defaultdict
@@ -69,6 +70,7 @@ from vllm.v1.core.dsa_shared_pool import (
     PrefillLayerRef,
     build_prefill_layer_refs,
     dsa_scratch_blocks_for_topk,
+    dsa_scratch_multiplier,
     dsa_shared_block_layout,
     paired_bank_indexer_block_map,
 )
@@ -594,7 +596,11 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         prefetch_low_priority = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY
         prefetch_main_gate = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE
         prefetch_multi_layer = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER
-        host_dma = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_HOST_DMA
+        prefetch_type = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_TYPE
+        self._sfa_ring_scratch = prefetch_type == 3
+        host_dma = prefetch_type in (2, 3)
+        if host_dma and "VLLM_ASCEND_SFA_PREFETCH_TYPE" in os.environ:
+            prefetch_multi_layer, prefetch_main_gate, prefetch_low_priority, prefetch_pieces = True, False, False, 1
         self._sfa_single_agreement = None
         self._sfa_independent = None
         if envs_ascend.VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP:
@@ -604,7 +610,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
 
             self._sfa_full_graph.retrieval_overlap = SharedRetrievalOverlap(
                 prefetch_pieces, prefetch_low_priority, main_gate=prefetch_main_gate, multi_layer=prefetch_multi_layer,
-                host_dma=host_dma,
+                host_dma=host_dma, ring_dma=prefetch_type == 3, dummy_shared=prefetch_type == 1,
                 pack_threads=envs_ascend.VLLM_ASCEND_SFA_HOST_PACK_THREADS if host_dma else 1,
                 local_tp4=(self.parallel_config.tensor_parallel_size == 4
                            and self.parallel_config.nnodes_within_dp == 1
@@ -904,7 +910,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         self._resident_state_indices = None
         self._resident_state_generations = None
         self._resident_scratch_capacity = (
-            self.decode_threshold * self.dsa_index_topk
+            self.decode_threshold * self.dsa_index_topk * dsa_scratch_multiplier()
         )
         if self.dsa_resident_cache:
             if not (
@@ -1103,16 +1109,12 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     continue
                 eligible_rows.append(row)
                 eligible_request_ids.append(request_ids[row])
-                signatures.append(
-                    tuple(
-                        map(
-                            int,
-                            block_table.block_table.np[
-                                row, :scratch_blocks
-                            ],
-                        )
-                    )
-                )
+                signature = tuple(map(int, block_table.block_table.np[row, :scratch_blocks]))
+                if (getattr(self, "_sfa_ring_scratch", False) and resident_compatible
+                        and remap_frontier and (signature[0] <= 0
+                        or signature != tuple(range(signature[0], signature[0] + scratch_blocks)))):
+                    raise RuntimeError(f"Circular KV scratch is fragmented for request {request_ids[row]}")
+                signatures.append(signature)
             if resident_compatible and inactive_request_ids:
                 # If a preempted/restarted request used to own a resident row,
                 # make a later zero-to-nonzero boundary transition cold even
@@ -4938,7 +4940,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 return native(
                     StagedSFARouteReason.COLD_COMPACT_LAYOUT, *layout_failures
                 )
-        scratch_capacity = query_width * index_topk
+        scratch_capacity = query_width * index_topk * dsa_scratch_multiplier()
         if any(
             frontier != 0 and frontier < scratch_capacity
             for frontier in frontiers

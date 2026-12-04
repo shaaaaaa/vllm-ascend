@@ -152,6 +152,7 @@ def impl(api, index, raw, *, shared=False, mtp=1):
         shared_resident_candidate=True,
         shared_resident_plan=None,
         dsa_resident_cache=True,
+        sfa_prefetch_type=0,
         _resident_query_membership=False,
         decode_threshold=mtp,
         index_topk=2048,
