@@ -6,8 +6,9 @@ Send requests through the existing P/D proxy with --base-url and pass each
 possible decoder's direct API address with --d-url. The proxy starts profiling
 on all listed decoders after every P request in the batch is ready, then submits
 the batch to D. Profiling stops after the full response. This includes D-side
-KV loading and every generation step. The default request has
-exactly 50,000 input tokens and generates 128 output tokens.
+KV loading and every generation step. The default request has exactly 50,000
+input tokens and generates 2 output tokens. With speculative decoding, a
+single decode step can emit multiple tokens.
 
 Run inside the D container and pass --profile-dir to export newly created
 captures into MindStudio trace_view.json files. Without a locally accessible
@@ -465,7 +466,7 @@ def parser():
     cli.add_argument("--tokenizer-url", help="vLLM tokenization URL; defaults to the first --d-url")
     cli.add_argument("--model", help="Served model ID; auto-selected when exactly one is listed")
     cli.add_argument("--prefix-tokens", type=int, default=50000, help="Exact input token count")
-    cli.add_argument("--output-tokens", type=int, default=128, help="Exact generated token count")
+    cli.add_argument("--output-tokens", type=int, default=2, help="Output tokens per request (default: %(default)s)")
     cli.add_argument("--timeout", type=float, default=7200, help="HTTP timeout in seconds")
     cli.add_argument("--output", type=Path, help="New client result directory")
     cli.add_argument("--profile-dir", type=Path, help="Locally visible D profiler root; exports only new captures")

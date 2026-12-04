@@ -189,17 +189,17 @@ def test_default_exact_tokens_and_complete_profile(client_tool, service, tmp_pat
     invoke(client_tool, service, output)
     (payload,) = service.completions
     assert len(payload["prompt"]) == 50000
-    assert payload["max_tokens"] == payload["min_tokens"] == 128
+    assert payload["max_tokens"] == payload["min_tokens"] == 2
     assert payload["ignore_eos"] is True
     assert payload["stream"] is False
     assert payload["add_special_tokens"] is False
     assert service.calls[-3:] == ["/v1/completions", "/start_profile", "/stop_profile"]
-    assert service.events == [*range(128), "stopped"]
+    assert service.events == [0, 1, "stopped"]
     result = json.loads((output / "result.json").read_text())
     assert result["status"] == "captured"
     assert result["profile_start_trigger"] == "proxy_after_prefill"
     assert result["profile_started_at_ns"] == result["profile_start"]["ready_at_ns"]
-    assert result["measurement"]["completion_tokens"] == 128
+    assert result["measurement"]["completion_tokens"] == 2
     assert state_header(service, "x-vllm-profile-routes") == "1"
     assert result["decoder_instances"][0]["profile_dir"] == "/profiles/D0"
     assert (output / "output.txt").read_text() == "answer"
@@ -263,8 +263,8 @@ def test_stop_failure_marks_capture_failed(client_tool, service, tmp_path):
 
 
 def test_short_response_still_stops_profiler(client_tool, service, tmp_path):
-    service.output_count = 7
-    with pytest.raises(RuntimeError, match="128 output tokens"):
+    service.output_count = 1
+    with pytest.raises(RuntimeError, match="2 output tokens"):
         invoke(client_tool, service, tmp_path / "capture")
     assert service.calls[-1] == "/stop_profile"
     assert (tmp_path / "capture/response.json").exists()
