@@ -2705,14 +2705,14 @@ public:
             * capacity_;
 
         uint32_t nextCursor = 0;
-        bool prune = false;
+        uint32_t expiredCount = 0;
         if (ringHeaderStride_ != 0) {
             const uint64_t header = static_cast<uint64_t>(request) * ringHeaderStride_;
             const uint32_t added = static_cast<uint32_t>(ReadGlobalScalarFresh(ringHeader_, header));
             nextCursor = (ringHeader_.GetValue(header + kRingCursor) + added) & (2 * capacity_ - 1);
             currentCount = static_cast<uint32_t>(shardCounts_.GetValue(requestCountOffset + kShardMissCount));
             if (added == capacity_) oldCount = 0;  // The next readable half consists entirely of new IDs.
-            prune = oldCount > 0 && ringHeader_.GetValue(header + kRingExpiredCount) > 0;
+            if (oldCount > 0) expiredCount = static_cast<uint32_t>(ringHeader_.GetValue(header + kRingExpiredCount));
         }
         if constexpr (RESIDENT_EXPERIMENT_SKIP_UNCHANGED) {
             const uint32_t missCount = static_cast<uint32_t>(
@@ -2771,11 +2771,6 @@ public:
         }
         Sync<AscendC::HardEvent::MTE2_S>();
 
-        if (prune) {
-            const uint32_t begin = (nextCursor + capacity_) & (2 * capacity_ - 1);
-            oldCount = KeepReadableSlots(oldTokens, oldSlots, oldCount, begin);
-        }
-
         // Rebuild the sorted resident state in one merge. Finalize consumes
         // each shard's evictable list from the beginning and publishes that
         // prefix length above. Therefore the first selectedEvictCount old
@@ -2786,6 +2781,10 @@ public:
         uint32_t currentIndex = 0;
         uint32_t evictableIndex = 0;
         uint32_t mergedCount = 0;
+        if (ringHeaderStride_ != 0) {
+            const uint32_t begin = (nextCursor + capacity_) & (2 * capacity_ - 1);
+            mergedCount = MergeRingState(oldCount, currentCount, begin, expiredCount);
+        } else
 #if RESIDENT_EXPERIMENT_VECTOR_STATE
         if (VectorStateCapacity() && oldCount + currentCount <= kStateWidth) {
             mergedCount = VectorStateMerge(oldCount, currentCount, selectedEvictCount);
@@ -3047,46 +3046,66 @@ public:
     }
 
 private:
-    // Select the readable half by bit W of (physical_slot - begin). GatherMask preserves
-    // token sort order. All temporaries reuse UB buffers that are dead before the merge.
-    __aicore__ inline uint32_t KeepReadableSlots(AscendC::LocalTensor<int32_t> tokens,
-        AscendC::LocalTensor<int16_t> slots, uint32_t count, uint32_t begin)
+    __aicore__ inline uint32_t MergeRingState(uint32_t oldCount, uint32_t missCount,
+        uint32_t readableBegin, uint32_t expiredCount)
     {
-        if (!count) return 0;
-        const uint32_t width = (count + 63U) & ~63U;
-        auto distance = mergedSlotBuf_.Get<int16_t>();
-        auto selectedSlots = survivorSlotBuf_.Get<int16_t>();
-        auto selectedTokens = survivorTokenBuf_.Get<int32_t>();
-        auto floats = selectedTokens.ReinterpretCast<float>();
-        auto zeros = mergedTokenBuf_.Get<float>();
-        auto keep = selectedMaskBuf_.Get<uint8_t>();
-        Sync<AscendC::HardEvent::MTE2_V>();
-        AscendC::Adds(distance, slots, static_cast<int16_t>(-static_cast<int32_t>(begin)), width);
-        AscendC::Duplicate(selectedSlots, static_cast<int16_t>(capacity_), width);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::And(distance, distance, selectedSlots, width);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Cast(floats, distance, AscendC::RoundMode::CAST_NONE, width);
-        AscendC::Duplicate(zeros, 0.0F, width);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Compare(keep, floats, zeros, AscendC::CMPMODE::EQ, width);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::GatherMaskParams params{};
-        params.repeatTimes = 1;
-        params.src0BlockStride = 1;
-        params.src0RepeatStride = 8;
-        params.src1RepeatStride = 8;
-        uint64_t kept = 0, slotCount = 0;
-        AscendC::GatherMask(selectedTokens, tokens, keep.ReinterpretCast<uint32_t>(), true, count, params, kept);
-        AscendC::GatherMask(selectedSlots, slots, keep.ReinterpretCast<uint16_t>(), true, count, params, slotCount);
-        Sync<AscendC::HardEvent::V_S>();
-        if (kept) {
-            AscendC::DataCopy(tokens, selectedTokens, (static_cast<uint32_t>(kept) + 7U) & ~7U);
-            AscendC::DataCopy(slots, selectedSlots, (static_cast<uint32_t>(kept) + 15U) & ~15U);
-            AscendC::PipeBarrier<PIPE_V>();
-            Sync<AscendC::HardEvent::V_S>();
+#if RESIDENT_EXPERIMENT_VECTOR_STATE
+        // The request-wide expiration count bounds how many entries this shard can drop.
+        if (VectorStateCapacity() && missCount <= kStateWidth && oldCount + missCount <= kStateWidth + expiredCount) {
+            Sync<AscendC::HardEvent::MTE2_V>();
+            const uint32_t kept = expiredCount ? IndexReadableRingSlots(oldCount, readableBegin) : oldCount;
+            if (kept + missCount <= kStateWidth) {
+                if (kept != 0 && kept < oldCount) return MergeSortedInputs<true>(kept, missCount);
+                return MergeSortedInputs<false>(kept, missCount);
+            }
+            // A skewed shard can still exceed the vector merge width. Reuse the
+            // positions already selected for it instead of testing the slots twice.
+            if (kept < oldCount) return MergeRingScalar<true>(kept, missCount, readableBegin, 0);
+            expiredCount = 0;
         }
-        return static_cast<uint32_t>(kept);
+#endif
+        return MergeRingScalar<false>(oldCount, missCount, readableBegin, expiredCount);
+    }
+
+    template<bool IndexedRingSlots>
+    __aicore__ inline uint32_t MergeRingScalar(uint32_t oldCount, uint32_t missCount,
+        uint32_t readableBegin, uint32_t expiredCount)
+    {
+        // Union has already removed hits from the miss input. Merge the two sorted
+        // lists directly. An expired slot is local to this update; this step's hits
+        // may still need the original slot in the attention remap.
+        auto oldIds = oldTokenBuf_.Get<int32_t>();
+        auto oldSlots = oldSlotBuf_.Get<int16_t>();
+        auto missIds = currentTokenBuf_.Get<int32_t>();
+        auto missSlots = priorSlotBuf_.Get<int16_t>();
+        auto ids = mergedTokenBuf_.Get<int32_t>();
+        auto slots = mergedSlotBuf_.Get<int16_t>();
+        uint32_t miss = 0, written = 0;
+        for (uint32_t old = 0; old < oldCount; ++old) {
+            uint32_t pos = old;
+            if constexpr (IndexedRingSlots) {
+                pos = static_cast<uint32_t>(survivorTokenBuf_.Get<int32_t>().GetValue(old)) / sizeof(int32_t);
+            }
+            int16_t slot = oldSlots.GetValue(pos);
+            if constexpr (!IndexedRingSlots) {
+                if (expiredCount && ((static_cast<uint32_t>(slot) - readableBegin) & capacity_)) slot = -1;
+                if (slot == -1) continue;
+            }
+            const int32_t oldId = oldIds.GetValue(pos);
+            while (miss < missCount) {
+                const int32_t missId = missIds.GetValue(miss);
+                if (missId >= oldId) break;
+                ids.SetValue(written, missId);
+                slots.SetValue(written++, missSlots.GetValue(miss++));
+            }
+            ids.SetValue(written, oldId);
+            slots.SetValue(written++, slot);
+        }
+        for (; miss < missCount; ++miss) {
+            ids.SetValue(written, missIds.GetValue(miss));
+            slots.SetValue(written++, missSlots.GetValue(miss));
+        }
+        return written;
     }
 
 #ifdef RESIDENT_DCP_SHARDING
@@ -3104,6 +3123,41 @@ private:
         return capacity_ >= kStateWidth && (capacity_ == kStateWidth || shardCount_ > 1);
     }
     __aicore__ inline uint32_t StateWidth(uint32_t n) { return (n + 63U) & ~63U; }
+    // The vector merge needs random access by retained rank. Index those positions
+    // once; leave the original token and slot arrays in place.
+    __aicore__ inline uint32_t IndexReadableRingSlots(uint32_t count, uint32_t begin)
+    {
+        const uint32_t width = StateWidth(count);
+        auto distance = mergedSlotBuf_.Get<int16_t>();
+        auto halfBit = survivorSlotBuf_.Get<int16_t>();
+        auto positions = mergedTokenBuf_.Get<int32_t>();
+        auto physicalOffsets = survivorTokenBuf_.Get<int32_t>();
+        auto keep = selectedMaskBuf_.Get<uint8_t>();
+        AscendC::Adds(distance, oldSlotBuf_.Get<int16_t>(), static_cast<int16_t>(-static_cast<int32_t>(begin)), width);
+        AscendC::Duplicate(halfBit, static_cast<int16_t>(capacity_), width);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::And(distance, distance, halfBit, width);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(physicalOffsets.ReinterpretCast<float>(), distance, AscendC::RoundMode::CAST_NONE, width);
+        AscendC::Duplicate(positions.ReinterpretCast<float>(), 0.0F, width);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Compare(keep, physicalOffsets.ReinterpretCast<float>(), positions.ReinterpretCast<float>(),
+            AscendC::CMPMODE::EQ, width);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::CreateVecIndex(positions, static_cast<int32_t>(0), width);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(positions, positions, static_cast<int32_t>(sizeof(int32_t)), width);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::GatherMaskParams params{};
+        params.repeatTimes = 1;
+        params.src0BlockStride = 1;
+        params.src0RepeatStride = 8;
+        params.src1RepeatStride = 8;
+        uint64_t kept = 0;
+        AscendC::GatherMask(physicalOffsets, positions, keep.ReinterpretCast<uint32_t>(), true, count, params, kept);
+        Sync<AscendC::HardEvent::V_S>();
+        return static_cast<uint32_t>(kept);
+    }
     __aicore__ inline void StateLess(AscendC::LocalTensor<uint8_t> mask,
         AscendC::LocalTensor<int32_t> a, AscendC::LocalTensor<int32_t> b,
         AscendC::LocalTensor<int32_t> tmp, uint32_t width)
@@ -3127,11 +3181,10 @@ private:
         auto mid = high[kStateWidth]; auto offsets = mid[kStateWidth];
         auto a = offsets[kStateWidth]; auto b = a[kStateWidth];
         auto missing = selectedMaskBuf_.Get<uint8_t>(); auto valid = missing[256];
-        auto less = valid[256]; auto validB = less[256]; auto chooseA = validB[256];
+        auto less = valid[256];
         auto old = oldTokenBuf_.Get<int32_t>(); auto oldSlots = oldSlotBuf_.Get<int16_t>();
-        auto current = currentTokenBuf_.Get<int32_t>(); auto currentSlots = priorSlotBuf_.Get<int16_t>();
+        auto current = currentTokenBuf_.Get<int32_t>();
         auto survivors = survivorTokenBuf_.Get<int32_t>(); auto survivorSlots = survivorSlotBuf_.Get<int16_t>();
-        auto output = mergedTokenBuf_.Get<int32_t>(); auto outputSlots = mergedSlotBuf_.Get<int16_t>();
         uint32_t retained = 0;
         if (oldCount > 0) {
             const uint32_t width = StateWidth(oldCount);
@@ -3185,12 +3238,38 @@ private:
                 AscendC::Gather(oldSlots, survivorSlots, offsets.ReinterpretCast<uint32_t>(), 0, w); AscendC::PipeBarrier<PIPE_V>();
             }
         }
-        const uint32_t total = currentCount + retained;
+        return MergeSortedInputs<false>(retained, currentCount);
+    }
+
+    template<bool IndexedRingSlots>
+    __aicore__ inline uint32_t MergeSortedInputs(uint32_t retained, uint32_t currentCount)
+    {
+        const uint32_t total = retained + currentCount;
         if (total == 0) return 0;
+        auto low = vectorStateBuf_.Get<int32_t>(); auto high = low[kStateWidth];
+        auto mid = high[kStateWidth]; auto offsets = mid[kStateWidth];
+        auto a = offsets[kStateWidth]; auto b = a[kStateWidth];
+        auto valid = selectedMaskBuf_.Get<uint8_t>()[256];
+        auto less = valid[256]; auto validB = less[256]; auto chooseA = validB[256];
+        auto old = oldTokenBuf_.Get<int32_t>(); auto oldSlots = oldSlotBuf_.Get<int16_t>();
+        auto current = currentTokenBuf_.Get<int32_t>(); auto currentSlots = priorSlotBuf_.Get<int16_t>();
+        auto output = mergedTokenBuf_.Get<int32_t>(); auto outputSlots = mergedSlotBuf_.Get<int16_t>();
+        auto ringOffsets = survivorTokenBuf_.Get<int32_t>();
         const uint32_t width = StateWidth(total);
-        if (currentCount == 0 || retained == 0) {
-            AscendC::DataCopy(output, currentCount ? current : old, width);
-            AscendC::DataCopy(outputSlots, currentCount ? currentSlots : oldSlots, width);
+        if (retained == 0) {
+            AscendC::DataCopy(output, current, width);
+            AscendC::DataCopy(outputSlots, currentSlots, width);
+            AscendC::PipeBarrier<PIPE_V>();
+        } else if (currentCount == 0) {
+            if constexpr (IndexedRingSlots) {
+                AscendC::Gather(output, old, ringOffsets.ReinterpretCast<uint32_t>(), 0, retained);
+                AscendC::ShiftRight(offsets, ringOffsets, 1, retained);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Gather(outputSlots, oldSlots, offsets.ReinterpretCast<uint32_t>(), 0, retained);
+            } else {
+                AscendC::DataCopy(output, old, width);
+                AscendC::DataCopy(outputSlots, oldSlots, width);
+            }
             AscendC::PipeBarrier<PIPE_V>();
         } else {
             // Merge-path: find the current/retained partition for each output
@@ -3215,7 +3294,15 @@ private:
                 AscendC::Maxs(offsets, offsets, 0, width); AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Mins(offsets, offsets, static_cast<int32_t>(retained - 1), width); AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Muls(offsets, offsets, 4, width); AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Gather(b, old, offsets.ReinterpretCast<uint32_t>(), 0, width); AscendC::PipeBarrier<PIPE_V>();
+                if constexpr (IndexedRingSlots) {
+                    // At this point the output buffer is free to hold the lookup positions.
+                    AscendC::Gather(output, ringOffsets, offsets.ReinterpretCast<uint32_t>(), 0, width);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Gather(b, old, output.ReinterpretCast<uint32_t>(), 0, width);
+                } else {
+                    AscendC::Gather(b, old, offsets.ReinterpretCast<uint32_t>(), 0, width);
+                }
+                AscendC::PipeBarrier<PIPE_V>();
                 StateLess(less, a, b, offsets, width); StateAnd(less, valid, width); StateAnd(less, validB, width);
                 AscendC::Adds(offsets, mid, 1, width); AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Select(low.ReinterpretCast<float>(), less, offsets.ReinterpretCast<float>(), low.ReinterpretCast<float>(), AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, width);
@@ -3230,7 +3317,15 @@ private:
             AscendC::Mins(offsets, mid, static_cast<int32_t>(retained - 1), width); AscendC::PipeBarrier<PIPE_V>();
             AscendC::Compare(validB, offsets, mid, AscendC::CMPMODE::EQ, width); AscendC::PipeBarrier<PIPE_V>();
             AscendC::Muls(offsets, offsets, 4, width); AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Gather(b, old, offsets.ReinterpretCast<uint32_t>(), 0, width); AscendC::PipeBarrier<PIPE_V>();
+            if constexpr (IndexedRingSlots) {
+                // Keep the original token offset for the corresponding int16 slot below.
+                AscendC::Gather(high, ringOffsets, offsets.ReinterpretCast<uint32_t>(), 0, width);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Gather(b, old, high.ReinterpretCast<uint32_t>(), 0, width);
+            } else {
+                AscendC::Gather(b, old, offsets.ReinterpretCast<uint32_t>(), 0, width);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Duplicate(offsets, static_cast<int32_t>(0x7fffffff), width); AscendC::PipeBarrier<PIPE_V>();
             AscendC::Select(a.ReinterpretCast<float>(), valid, a.ReinterpretCast<float>(), offsets.ReinterpretCast<float>(), AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, width);
             AscendC::Select(b.ReinterpretCast<float>(), validB, b.ReinterpretCast<float>(), offsets.ReinterpretCast<float>(), AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, width); AscendC::PipeBarrier<PIPE_V>();
@@ -3242,8 +3337,14 @@ private:
             AscendC::Muls(offsets, offsets, 2, width); AscendC::PipeBarrier<PIPE_V>();
             AscendC::Gather(a.ReinterpretCast<int16_t>(), currentSlots, offsets.ReinterpretCast<uint32_t>(), 0, width); AscendC::PipeBarrier<PIPE_V>();
             AscendC::Cast(b.ReinterpretCast<float>(), a.ReinterpretCast<int16_t>(), AscendC::RoundMode::CAST_NONE, width); AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mins(offsets, mid, static_cast<int32_t>(retained - 1), width); AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Muls(offsets, offsets, 2, width); AscendC::PipeBarrier<PIPE_V>();
+            if constexpr (IndexedRingSlots) {
+                AscendC::ShiftRight(offsets, high, 1, width);
+            } else {
+                AscendC::Mins(offsets, mid, static_cast<int32_t>(retained - 1), width);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Muls(offsets, offsets, 2, width);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
             AscendC::Gather(a.ReinterpretCast<int16_t>(), oldSlots, offsets.ReinterpretCast<uint32_t>(), 0, width); AscendC::PipeBarrier<PIPE_V>();
             AscendC::Cast(offsets.ReinterpretCast<float>(), a.ReinterpretCast<int16_t>(), AscendC::RoundMode::CAST_NONE, width); AscendC::PipeBarrier<PIPE_V>();
             AscendC::Select(offsets.ReinterpretCast<float>(), chooseA, b.ReinterpretCast<float>(), offsets.ReinterpretCast<float>(), AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, width); AscendC::PipeBarrier<PIPE_V>();

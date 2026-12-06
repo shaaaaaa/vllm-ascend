@@ -69,6 +69,62 @@ def test_ring_plan_exact_wide_token_ids():
         assert top[:, 0, : len(tokens)].cpu().tolist() == [forward, forward[::-1]]
 
 
+def test_ring_merge_skips_expired_slots_across_shards():
+    pytest.importorskip("torch_npu")
+    from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
+        allocate_sorted_resident_state,
+        allocate_sorted_resident_workspace,
+    )
+
+    device = torch.device("npu:0")
+    k, mtp, shards = 2048, 2, 2
+    width = k * mtp
+    capacity = 2 * width
+    cursor = capacity - 67
+    state = allocate_sorted_resident_state(1, 1, mtp, device=device, shard_count=shards, ring=True)
+    work = allocate_sorted_resident_workspace(1, mtp, device=device, shard_count=shards, ring=True)
+    rows = torch.zeros(mtp, dtype=torch.int32, device=device)
+    boundaries = torch.full_like(rows, 2 * capacity)
+    table = torch.ones((1, 1), dtype=torch.int32, device=device)
+    generation = torch.tensor([7], dtype=torch.int64, device=device)
+    state.generations[0, :2] = torch.tensor([7, cursor], dtype=torch.int64, device=device)
+
+    # Physical neighbors alternate shards and are far apart in token-ID order.
+    resident = {(i * 2053) % width: (cursor + width + i) % capacity for i in range(width)}
+    for shard in range(shards):
+        ids = sorted(t for t in resident if t % shards == shard)
+        state.tokens[0, shard, : len(ids)] = torch.tensor(ids, device=device, dtype=torch.int32)
+        state.slots[0, shard, : len(ids)] = torch.tensor([resident[t] for t in ids], device=device, dtype=torch.int16)
+        state.counts[0, shard, 0] = len(ids)
+
+    # The first update fits 2048 outputs/shard only after skipping the expired
+    # slots. The second has an old-only shard and a shard with over 2048 outputs.
+    cases = [
+        ([0, 2053, *range(width, width + 128)], 128),
+        ([0, width + 1, *range(width + 256, width + 272, 2)], 9),
+        ([width + 1, 0], 0),
+    ]
+    for selected, expected_count in cases:
+        raw = torch.full((mtp, 1, k), -1, dtype=torch.int32, device=device)
+        raw[0, 0, : len(selected)] = torch.tensor(selected, dtype=torch.int32, device=device)
+        raw[1, 0, 0] = selected[0]
+        top, misses, counts, _ = _plan(raw, boundaries, rows, table, rows[:1], generation, state, work, block_size=128)
+        new = _shard_order((t for t in selected if t not in resident), shards)
+        assert int(counts.cpu()[0]) == len(new) == expected_count
+        assert misses[0, : len(new)].cpu().tolist() == new
+        resident.update({t: (cursor + i) % capacity for i, t in enumerate(new)})
+        assert top[0, 0, : len(selected)].cpu().tolist() == [resident[t] for t in selected]
+        assert int(top[1, 0, 0].cpu()) == resident[selected[0]]
+        cursor = (cursor + len(new)) % capacity
+        begin = (cursor + width) % capacity
+        resident = {t: s for t, s in resident.items() if (s - begin) % capacity < width}
+        for shard in range(shards):
+            ids = sorted(t for t in resident if t % shards == shard)
+            assert int(state.counts[0, shard, 0].cpu()) == len(ids)
+            assert state.tokens[0, shard, : len(ids)].cpu().tolist() == ids
+            assert state.slots[0, shard, : len(ids)].cpu().tolist() == [resident[t] for t in ids]
+
+
 @pytest.mark.parametrize("world,rank", [(1, 0), (4, 2)])
 def test_ring_graph_kv_parity(world, rank):
     pytest.importorskip("torch_npu")
