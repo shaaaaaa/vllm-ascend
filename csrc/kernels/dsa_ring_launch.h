@@ -9,9 +9,9 @@ struct RingPlanLaunch {
     uint32_t requests, topk_width, mtp, table_stride, state_capacity, block_size, world, rank, cores;
 };
 struct RingIndexLaunch {
-    void *state_slots, *state_counts, *mapping, *counts, *prior, *new_tokens, *new_positions, *merge_slots;
+    void *mapping, *counts, *prior;
     uint32_t shards, state_rows;
 };
-void launch_sorted_ring_plan(void *stream, const RingPlanLaunch &plan, const RingIndexLaunch &index, bool assign);
+void finish_ring_misses(void *stream, const RingPlanLaunch &plan, const RingIndexLaunch &index);
 void launch_dsa_ring_plan(void *stream, const RingPlanLaunch &plan);
 }  // namespace vllm_ascend

@@ -11,30 +11,31 @@ from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache im
 
 
 @pytest.mark.parametrize("publish", [False, True])
-def test_ring_reuses_union_storage_and_starts_dma_on_assignment(monkeypatch, publish):
+def test_ring_publishes_once_with_physical_slot_tags(monkeypatch, publish):
     from types import SimpleNamespace
 
     cpu = torch.device("cpu")
     state = allocate_sorted_resident_state(1, 1, 2, device=cpu, ring=True)
     work = allocate_sorted_resident_workspace(1, 2, device=cpu, ring=True)
     width, shards = 4096, 8
-    assert state.tokens.shape == state.slots.shape == (2, 1, width + 16 * (shards - 1))
-    assert state.counts.shape == (2, shards, 16)
+    assert state.tokens.shape == (2, 1, 2 * width)
+    assert state.slots.shape == state.counts.shape == (2, 1, 1)
     assert work.shard_packed.shape == (1, 1, 1)
     assert work.shard_mapping.shape == (1, shards, width)
     calls = []
 
     def op(*args):
-        assert args[6] is state.tokens and args[-2][0] is state.slots
-        assert args[-2][4] is work.prior_slots
-        calls.append(args[-1])
+        assert args[6] is state.tokens
+        expected = (work.shard_mapping, work.shard_counts, work.prior_slots)
+        assert all(a is b for a, b in zip(args[-1], expected, strict=True))
+        calls.append("misses")
 
     def ready(ids, counts, slots, *, ring_header):
         assert ids is work.miss_tokens and slots is work.target_slots
         assert ring_header is work.miss_counts and counts.data_ptr() == ring_header.data_ptr()
         calls.append("dma")
 
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_dsa_ring_plan_", SimpleNamespace(sorted=op), raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_dsa_ring_plan_", SimpleNamespace(offset=op), raising=False)
     topk = torch.empty((2, 1, 2048), dtype=torch.int32)
     rows = torch.zeros(2, dtype=torch.int32)
     result = prepare_ring_resident_cache_(
@@ -50,7 +51,7 @@ def test_ring_reuses_union_storage_and_starts_dma_on_assignment(monkeypatch, pub
         on_misses_ready=ready if publish else None,
     )
     assert result[0] is topk
-    assert calls == ([1, "dma", 2] if publish else [0])
+    assert calls == (["misses", "dma"] if publish else ["misses"])
 
 
 @pytest.mark.parametrize(

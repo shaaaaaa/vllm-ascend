@@ -76,8 +76,13 @@ For type 3, each request reserves a contiguous scratch of `2 * C` positions
 per latent layer, with `C = MTP query rows * index_topk`. Each shared-indexer
 group on each rank keeps its own cursor. Only the half outside the circular
 interval `[p, p+C)` provides hits. The planner deduplicates the remaining
-historical tokens across the MTP rows and gives the misses consecutive positions
-from `p`. Zero misses leave the cursor in place. A request with misses emits
+historical tokens across the MTP rows. Miss `i` gets scratch position
+`(p+i) % (2*C)`. The planner appends the miss token IDs themselves to its ring
+of slot tags and advances `p` by the miss count. Zero misses leave the cursor in place.
+The captured graph downloads the per-request headers and source handles. A CPU
+worker reads each count and downloads just that request's valid int32 miss IDs on
+its own DMA stream. For 128 total misses across 16 requests this is 512 bytes of
+IDs per group. The worker packs K and PE in the same order. A request with misses emits
 one range per K/PE plane, or two per plane on wrap. The CPU worker batches
 the requests' ranges for each layer and writes directly to that layer's final
 KV slots. The graph logs `indexer_copy=sfa_copy shared_copy=host_dma_ring`.
@@ -105,7 +110,7 @@ at least one for any packet. All capture
 sizes and layer groups on the rank share the helpers. Each helper packs a contiguous
 range of candidate rows into its region of the pinned packet.
 
-For 16 lanes, 4096 candidate rows per lane, BF16 widths 512/64 and three shared
+For type 2 with 16 lanes, 4096 candidate rows per lane, BF16 widths 512/64 and three shared
 consumers, one bucket reserves about 216.75 MiB for pinned host packets and the
 same amount for device staging per rank, including packet headers. Groups at the
 same capture size reuse the arena. The metadata download per group for int32 miss

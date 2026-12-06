@@ -200,9 +200,10 @@ def allocate_sorted_resident_state(
     shard_count = _resolve_resident_shard_count(mtp, shard_count)
     scratch_capacity = mtp * INDEX_TOPK
     state_rows = state_capacity + max_active_requests
-    # Sorted ring keys cover just the readable half. Each shard starts on a 32-byte boundary.
+    # Type 3 stores one token tag per physical KV slot. generations[:, 1:3]
+    # hold the next write offset and the number of valid tags in the readable half.
     state_shape = (
-        (state_rows, 1, scratch_capacity + (shard_count - 1) * 16)
+        (state_rows, 1, 2 * scratch_capacity)
         if ring
         else (state_rows, shard_count, scratch_capacity)
     )
@@ -213,16 +214,12 @@ def allocate_sorted_resident_state(
             device=device,
         ),
         slots=torch.empty(
-            state_shape,
+            (state_rows, 1, 1) if ring else state_shape,
             dtype=torch.int16,
             device=device,
         ),
         counts=torch.zeros(
-            (
-                state_rows,
-                shard_count,
-                RESIDENT_COUNT_CACHELINE_INTS,
-            ),
+            (state_rows, 1, 1) if ring else (state_rows, shard_count, RESIDENT_COUNT_CACHELINE_INTS),
             dtype=torch.int32,
             device=device,
         ),
@@ -251,20 +248,20 @@ def allocate_sorted_resident_workspace(
     shard_count = _resolve_resident_shard_count(mtp, shard_count)
     capacity = mtp * INDEX_TOPK
     shard_shape = (request_count, shard_count, capacity)
+    sorted_table_shape = (request_count, 1, 1) if ring else shard_shape
     count_shape = (
         request_count,
         shard_count,
         RESIDENT_COUNT_CACHELINE_INTS,
     )
     return SortedResidentWorkspace(
-        # Ring assignment uses the original-position map. Only the sorted eviction planner reads packed keys.
-        shard_packed=torch.empty((request_count, 1, 1) if ring else shard_shape, dtype=torch.int32, device=device),
+        shard_packed=torch.empty(sorted_table_shape, dtype=torch.int32, device=device),
         shard_mapping=torch.empty(shard_shape, dtype=torch.int16, device=device),
         shard_counts=torch.zeros(count_shape, dtype=torch.int32, device=device),
         prior_slots=torch.empty(shard_shape, dtype=torch.int16, device=device),
-        shard_miss_tokens=torch.empty(shard_shape, dtype=torch.int32, device=device),
-        shard_miss_positions=torch.empty(shard_shape, dtype=torch.int16, device=device),
-        shard_evictable_slots=torch.empty(shard_shape, dtype=torch.int16, device=device),
+        shard_miss_tokens=torch.empty(sorted_table_shape, dtype=torch.int32, device=device),
+        shard_miss_positions=torch.empty(sorted_table_shape, dtype=torch.int16, device=device),
+        shard_evictable_slots=torch.empty(sorted_table_shape, dtype=torch.int16, device=device),
         miss_tokens=torch.empty(
             (request_count, capacity),
             dtype=torch.int32,
@@ -322,8 +319,7 @@ def prepare_ring_resident_cache_(
     on_misses_ready=None,
 ):
     """One fixed-shape plan shared by the indexer and all its consumers."""
-    op = torch.ops._C_ascend.npu_dsa_ring_plan_.sorted
-    args = (
+    torch.ops._C_ascend.npu_dsa_ring_plan_.offset(
         topk,
         boundaries,
         row_requests,
@@ -341,24 +337,11 @@ def prepare_ring_resident_cache_(
         state.dummy_state_base,
         1 if dcp is None else dcp.world_size,
         0 if dcp is None else dcp.rank,
-        [
-            state.slots,
-            state.counts,
-            workspace.shard_mapping,
-            workspace.shard_counts,
-            workspace.prior_slots,
-            workspace.shard_miss_tokens,
-            workspace.shard_miss_positions,
-            workspace.shard_evictable_slots,
-        ],
+        [workspace.shard_mapping, workspace.shard_counts, workspace.prior_slots],
     )
     payload = workspace.miss_tokens, workspace.miss_counts[:, 0], workspace.target_slots
     if on_misses_ready is not None:
-        op(*args, 1)
         on_misses_ready(*payload, ring_header=workspace.miss_counts)
-        op(*args, 2)
-    else:
-        op(*args, 0)
     return topk, *payload
 
 

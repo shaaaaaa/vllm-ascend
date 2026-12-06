@@ -14,10 +14,10 @@ DSA_RING_INLINE uint32_t align_slots(uint32_t count) {
     return (count + 15U) & ~15U;
 }
 
-// Union has already matched each original position to a sorted entry and its
-// previous logical slot. Assign each miss once, in first-appearance order.
+// Emit misses in first-appearance order. The same ordinal directly gives the
+// attention index, the indexer copy destination, and the CPU DMA destination.
 template<class Tokens, class Mapping, class Entries, class Destinations>
-DSA_RING_INLINE uint32_t assign_slots(Tokens queries, Mapping mapping, Entries entries,
+DSA_RING_INLINE uint32_t finish_misses(Tokens queries, Mapping mapping, Entries entries,
     Tokens misses, Destinations destinations, const uint32_t *starts, uint32_t shard_count,
     uint32_t k, uint32_t mtp, uint32_t cursor, const int32_t *split, const bool *active,
     int32_t base, uint32_t block_size, uint32_t world, uint32_t rank, int32_t origin,
@@ -60,27 +60,4 @@ DSA_RING_INLINE uint32_t assign_slots(Tokens queries, Mapping mapping, Entries e
     return n;
 }
 
-// Moving p by n drops old logical slots [0,n). Old survivors and additions
-// are already sorted by token in the original union's two output lists.
-template<class Tokens, class Slots, class Assigned>
-DSA_RING_INLINE uint32_t advance_index(Tokens old_tokens, Slots old_slots, uint32_t old_count,
-    Tokens new_tokens, Slots new_positions, uint32_t new_count, Assigned assigned,
-    uint32_t width, uint32_t cursor, uint32_t n, Tokens output_tokens, Slots output_slots) {
-    const uint32_t mask = 2 * width - 1;
-    uint32_t i = 0, j = 0, out = 0;
-    while (true) {
-        while (i < old_count && static_cast<uint32_t>(old_slots.GetValue(i)) < n) ++i;
-        while (j < new_count && assigned.GetValue(new_positions.GetValue(j)) == unresolved) ++j;
-        if (i == old_count && j == new_count) break;
-        if (j == new_count || (i < old_count && old_tokens.GetValue(i) < new_tokens.GetValue(j))) {
-            output_tokens.SetValue(out, old_tokens.GetValue(i));
-            output_slots.SetValue(out++, static_cast<int16_t>(old_slots.GetValue(i++) - n));
-        } else {
-            const uint32_t physical = assigned.GetValue(new_positions.GetValue(j)) & slot_bits;
-            output_tokens.SetValue(out, new_tokens.GetValue(j++));
-            output_slots.SetValue(out++, static_cast<int16_t>((physical - (cursor + n + width)) & mask));
-        }
-    }
-    return out;
-}
 }  // namespace dsa_ring

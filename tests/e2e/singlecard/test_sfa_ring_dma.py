@@ -128,6 +128,7 @@ def test_ring_graph_kv_parity(world, rank):
             torch.npu.synchronize()
             header = workspace.miss_counts.cpu()
             remapped = top.cpu().view(lanes, mtp, k)
+            metadata = state.tokens.cpu().view(-1, cap)
             expected_ranges = 0
             for lane in range(lanes):
                 prior = cursor[lane]
@@ -155,12 +156,17 @@ def test_ring_graph_kv_parity(world, rank):
                             expected = _row_signature(w, source, lane, layer, plane)
                             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 assert header[lane, :4].tolist() == [misses, prior, 1 + lane * cap // block, block]
+                appended = (torch.arange(misses) + prior) % cap
+                assert metadata[lane, appended].tolist() == [tags[lane][i] for i in appended.tolist()]
                 wraps += prior + misses > cap
                 expected_ranges += 2 * (1 + (prior + misses > cap)) if misses else 0
                 cursor[lane] = (prior + misses) % cap
             assert group.host_dma.job.dma_ranges() == [expected_ranges] * 3
+            id_bytes, worker_download_us = group.host_dma.job.miss_id_d2h()
+            assert id_bytes == int(header[:, 0].sum()) * raw.element_size()
+            assert worker_download_us >= 0
             if step == 1:
-                assert expected_ranges == 0
+                assert (expected_ranges, id_bytes, worker_download_us) == (0, 0, 0)
         if world == 1:
             assert wraps > 0
     finally:

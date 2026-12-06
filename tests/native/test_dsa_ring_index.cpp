@@ -24,15 +24,14 @@ template<class T> View<T> view(std::vector<T> &v) { return {v.data()}; }
 static void exercise(int k, int mtp, int shards, int world, int rank, int rounds, int seed) {
     const int width = mtp * k, cap = 2 * width, block = 128, base = 15;
     std::mt19937 gen(seed);
-    std::vector<int> tags(cap, -1), previous(width, -1);
-    using Index = std::map<int, int16_t>;
-    std::vector<Index> index(shards);
+    std::vector<int> tags(cap, -1), physical_tags(cap, -1), previous(width, -1);
+    unsigned valid = 0;
     unsigned p = 0, wraps = 0, zero = 0;
     for (int step = 0; step < rounds; ++step) {
         bool warm = step % 89 != 0;
         if (!warm) {
             std::fill(tags.begin(), tags.end(), -1);
-            index.assign(shards, {});
+            valid = 0;  // The old generation's physical bytes may stay in the ring.
             p = 0;
         }
         const bool active[2] = {step % 23 != 3, step % 11 != 2};
@@ -73,16 +72,16 @@ static void exercise(int k, int mtp, int shards, int world, int rank, int rounds
         uint32_t starts[8] = {};
         std::vector<int16_t> mappings(shards * width, -1);
         std::vector<uint16_t> assigned(width + 16 * (shards-1), dsa_ring::unresolved);
-        std::vector<std::vector<int>> new_ids(shards);
-        std::vector<std::vector<int16_t>> new_pos(shards);
+        std::map<int, int16_t> readable;
+        for (unsigned j = width - valid; j < unsigned(width); ++j)
+            readable.emplace(physical_tags[(p + width + j) % cap], static_cast<int16_t>(j));
         for (int s = 0; s < shards; ++s) {
             if (s) starts[s] = starts[s-1] + dsa_ring::align_slots(selected[s-1].size());
             int ordinal = 0;
             std::map<int,int> pos;
             for (int t : selected[s]) {
                 pos[t] = ordinal;
-                if (index[s].count(t)) assigned[starts[s] + ordinal] = index[s][t];
-                else { new_ids[s].push_back(t); new_pos[s].push_back(ordinal); }
+                if (readable.count(t)) assigned[starts[s] + ordinal] = readable[t];
                 ++ordinal;
             }
             for (int i = 0; i < width; ++i) {
@@ -90,32 +89,19 @@ static void exercise(int k, int mtp, int shards, int world, int rank, int rounds
                     mappings[s * width + i] = pos[raw[i]];
             }
         }
-        uint32_t n = dsa_ring::assign_slots(view(output), view(mappings), view(assigned), view(ids),
+        uint32_t n = dsa_ring::finish_misses(view(output), view(mappings), view(assigned), view(ids),
             view(targets), starts, shards, k, mtp, p, split, active, base, block, world, rank, cap, kept);
         assert(n == ref_n && expected == output);
         assert(std::equal(kept, kept + mtp, ref_kept));
         assert(std::equal(ids.begin(), ids.begin()+n, ref_ids.begin()));
         assert(std::equal(targets.begin(), targets.begin()+n, ref_targets.begin()));
-        for (int s = 0; s < shards; ++s) {
-            std::vector<int> old_tokens, next_tokens(width);
-            std::vector<int16_t> old_slots, next_slots(width);
-            for (auto [t,j] : index[s]) { old_tokens.push_back(t); old_slots.push_back(j); }
-            const auto size = dsa_ring::advance_index(view(old_tokens), view(old_slots), old_slots.size(),
-                view(new_ids[s]), view(new_pos[s]), new_ids[s].size(), View<uint16_t>{assigned.data()+starts[s]},
-                width, p, n, view(next_tokens), view(next_slots));
-            assert(std::is_sorted(next_tokens.begin(), next_tokens.begin()+size));
-            index[s].clear();
-            for (size_t i=0; i < size; ++i) assert(index[s].emplace(next_tokens[i],next_slots[i]).second);
-        }
+        for (unsigned i = 0; i < n; ++i) physical_tags[(p + i) % cap] = ids[i];
+        valid = std::min<unsigned>(width, valid + n);
         zero += !n;
         wraps += p + n >= static_cast<unsigned>(cap);
         p = (p+n) % cap;
-        std::vector<Index> expected_index(shards);
-        for (int j=0; j < width; ++j) {
-            const int token = tags[(p+width+j)%cap];
-            if (token >= 0) expected_index[token%shards][token] = j;
-        }
-        assert(index == expected_index);
+        for (unsigned j = width - valid; j < unsigned(width); ++j)
+            assert(tags[(p + width + j) % cap] == physical_tags[(p + width + j) % cap]);
     }
     assert(wraps && zero);
 }

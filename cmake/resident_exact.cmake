@@ -21,7 +21,7 @@ function(generate_resident_variant variant output)
             "dsa_resident_sorted_membership_update_${variant}_kernel" source "${source}")
     endif()
     if(variant STREQUAL "ring")
-        # The same position-preserving union/intersection with compact half-ring metadata.
+        # Reuse the positional union and vector intersection against physical ring tags.
         string(APPEND defines "#define RESIDENT_RING_UNION 1\n")
     endif()
     if(variant STREQUAL "dcp_free_slots")

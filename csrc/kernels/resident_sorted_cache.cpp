@@ -304,20 +304,18 @@ public:
             requestStateIndices, requestCount_);
         requestStateGenerations_.SetGlobalBuffer(
             requestStateGenerations, requestCount_);
-        const uint64_t stateShardElements = static_cast<uint64_t>(stateRowCount_)
 #ifdef RESIDENT_RING_UNION
-            * (shardCapacity_ + (shardCount_ - 1) * kInt16PerDataBlock);
+        stateTokens_.SetGlobalBuffer(stateTokens, static_cast<uint64_t>(stateRowCount_) * 2 * requestWidth_);
 #else
-            * shardCount_ * shardCapacity_;
-#endif
-        stateTokens_.SetGlobalBuffer(
-            stateTokens, stateShardElements);
+        const uint64_t stateShardElements = static_cast<uint64_t>(stateRowCount_) * shardCount_ * shardCapacity_;
+        stateTokens_.SetGlobalBuffer(stateTokens, stateShardElements);
         stateSlots_.SetGlobalBuffer(
             stateSlots, stateShardElements);
         stateCounts_.SetGlobalBuffer(
             stateCounts,
             static_cast<uint64_t>(stateRowCount_)
                 * shardCountRequestStride_);
+#endif
         stateGenerations_.SetGlobalBuffer(
             stateGenerations,
             static_cast<uint64_t>(stateRowCount_)
@@ -326,6 +324,7 @@ public:
             priorSlots,
             static_cast<uint64_t>(requestCount_) * shardCount_
                 * shardCapacity_);
+#ifndef RESIDENT_RING_UNION
         shardMissTokens_.SetGlobalBuffer(
             shardMissTokens,
             static_cast<uint64_t>(requestCount_) * shardCount_
@@ -338,6 +337,7 @@ public:
             shardEvictableSlots,
             static_cast<uint64_t>(requestCount_) * shardCount_
                 * shardCapacity_);
+#endif
 
         const uint32_t rowBytes = rowWidth_ * sizeof(int32_t);
         const uint32_t requestBytes =
@@ -690,6 +690,22 @@ public:
             return;
         }
 
+#ifdef RESIDENT_RING_UNION
+        const int32_t state = ReadGlobalScalarFresh(requestStateIndices_, request);
+        const int64_t generation = ReadGlobalScalarFresh(requestStateGenerations_, request);
+        const bool real = state >= 0 && static_cast<uint32_t>(state) < dummyStateBase_ && generation >= 0;
+        const uint64_t ctl = static_cast<uint64_t>(real ? state : 0) * generationStride_;
+        const bool warm = real && ReadGlobalScalarFresh(stateGenerations_, ctl) == generation;
+        auto prior = compactIndices.ReinterpretCast<int16_t>()[shardCapacity_];
+        FindRingHits(real ? state : 0, warm ? stateGenerations_.GetValue(ctl + 2) : 0,
+                     warm ? stateGenerations_.GetValue(ctl + 1) : 0, shard, sortedTokens, rank, prior);
+        Sync<AscendC::HardEvent::S_MTE3>();
+        Sync<AscendC::HardEvent::V_MTE3>();
+        AscendC::DataCopy(shardMapping_[mappingOffset], mapping, requestWidth_);
+        CopyLocalToGlobalExact(priorSlots_[shardOffset], prior, rank);
+        Sync<AscendC::HardEvent::MTE3_S>();
+        shardCounts_.SetValue(countOffset + kShardCurrentCount, static_cast<int32_t>(rank));
+#else
         // The compact-index storage is dead after sorting. Reuse its two
         // int16 halves for old resident slots and intersection output; reuse
         // compact-token storage for old resident tokens. This fuses the old
@@ -720,9 +736,6 @@ public:
                 static_cast<uint64_t>(safeState)
                 * generationStride_);
         const bool generationMatches =
-#ifdef RESIDENT_RING_UNION
-            requestedGeneration >= 0 &&
-#endif
             realState && storedGeneration == requestedGeneration;
         const uint64_t stateCountOffset =
             static_cast<uint64_t>(safeState)
@@ -733,17 +746,9 @@ public:
                   ReadGlobalScalarFresh(
                       stateCounts_, stateCountOffset))
             : 0U;
-#ifdef RESIDENT_RING_UNION
-        // Each sorted entry holds a logical slot in the readable half.
-        // Packed shard prefixes occupy at most width + 15 lanes per shard boundary.
-        const uint32_t stateStride = shardCapacity_ + (shardCount_ - 1) * kInt16PerDataBlock;
-        const uint32_t shardStart = oldCount ? ReadGlobalScalarFresh(stateCounts_, stateCountOffset + 1) : 0;
-        const uint64_t stateShardOffset = static_cast<uint64_t>(safeState) * stateStride + shardStart;
-#else
         const uint64_t stateShardOffset =
             (static_cast<uint64_t>(safeState) * shardCount_ + shard)
             * shardCapacity_;
-#endif
         if (oldCount > 0) {
             CopyGlobalToLocalExact(
                 oldTokens,
@@ -776,10 +781,8 @@ public:
                 while (
                     oldIndex < oldCount &&
                     oldTokens.GetValue(oldIndex) < token) {
-#ifndef RESIDENT_RING_UNION
                     shardEvictableSlots.SetValue(
                         evictableCount++, oldSlots.GetValue(oldIndex));
-#endif
                     ++oldIndex;
                 }
                 int16_t slot = static_cast<int16_t>(-1);
@@ -796,30 +799,24 @@ public:
                 priorSlots.SetValue(currentIndex, slot);
             }
         }
-#ifndef RESIDENT_RING_UNION
         while (oldIndex < oldCount) {
             shardEvictableSlots.SetValue(
                 evictableCount++, oldSlots.GetValue(oldIndex));
             ++oldIndex;
         }
-#endif
         }
-#ifndef RESIDENT_RING_UNION
         if (!generationMatches) {
             WriteGlobalScalarVisible(
                 stateCounts_, stateCountOffset,
                 static_cast<int32_t>(0));
         }
-#endif
 
         Sync<AscendC::HardEvent::S_MTE3>();
         Sync<AscendC::HardEvent::V_MTE3>();
-#ifndef RESIDENT_RING_UNION
         if (rank > 0) {
             CopyLocalToGlobalExact(
                 shardPacked_[shardOffset], sortedTokens, rank);
         }
-#endif
 #if RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
         // In this variant the existing int16 workspace stores one 0..3
         // ownership value per union entry; only the count prefix is defined.
@@ -873,11 +870,69 @@ public:
 #endif
         // SetValue updates the per-core DCache first. Publish the completed
         // cacheline so finalize blocks on other cores observe this launch.
+#endif
         PublishGlobalCacheLine(shardCounts_, countOffset);
     }
 
 private:
 #ifdef RESIDENT_RING_UNION
+    // The positional union has already sorted the current query shard. Search the
+    // physical tags in that sorted target using the baseline's vector lower_bound.
+    __aicore__ inline void FindRingHits(uint32_t state, uint32_t valid, uint32_t cursor,
+        uint32_t shard, AscendC::LocalTensor<int32_t> sorted, uint32_t count,
+        AscendC::LocalTensor<int16_t> prior)
+    {
+        if (count == 0) return;
+        AscendC::Duplicate(prior, static_cast<int16_t>(-1), (count + 15U) & ~15U);
+        const uint32_t capacity = 2 * requestWidth_;
+        const uint64_t base = static_cast<uint64_t>(state) * capacity;
+        auto raw = compactTokenBuf_.Get<int32_t>();
+        auto keys = sortTmpBuf_.Get<int32_t>(), positions = keys[shardCapacity_];
+        auto work = workBuf_.Get<int32_t>(), indices = indexBuf_.Get<int32_t>();
+        auto mask = shardMaskBuf_.Get<uint8_t>();
+        AscendC::GatherMaskParams params{};
+        params.repeatTimes = 1;
+        params.src0BlockStride = 1;
+        params.src0RepeatStride = 8;
+        params.src1RepeatStride = 8;
+        for (uint32_t done = 0; done < valid;) {
+            const uint32_t physical = (cursor - valid + done) & (capacity - 1);
+            uint32_t n = valid - done;
+            if (n > capacity - physical) n = capacity - physical;
+            if (n > rowWidth_) n = rowWidth_;
+            const uint32_t padded = IntersectionWidth(n);
+            Sync<AscendC::HardEvent::S_V>();
+            Sync<AscendC::HardEvent::V_MTE2>();
+            AscendC::DataCopyPad(raw, stateTokens_[base + physical],
+                AscendC::DataCopyParams{1, static_cast<uint16_t>(n * sizeof(int32_t)), 0, 0}, {});
+            Sync<AscendC::HardEvent::MTE2_V>();
+            AscendC::ShiftRight(work, raw, static_cast<int32_t>(shardBits_), padded);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Muls(work, work, static_cast<int32_t>(shardCount_), padded);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Sub(work, raw, work, padded);
+            AscendC::Duplicate(indices, static_cast<int32_t>(shard), padded);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Compare(mask, work, indices, AscendC::CMPMODE::EQ, padded);
+            AscendC::CreateVecIndex(indices, static_cast<int32_t>(requestWidth_ - valid + done), padded);
+            AscendC::PipeBarrier<PIPE_V>();
+            uint64_t selected = 0, positionCount = 0;
+            AscendC::GatherMask(keys, raw, mask.ReinterpretCast<uint32_t>(), true, n, params, selected);
+            AscendC::GatherMask(positions, indices, mask.ReinterpretCast<uint32_t>(), true, n, params, positionCount);
+            AscendC::PipeBarrier<PIPE_V>();
+            if (selected) {
+                IntersectionMasks(keys, static_cast<uint32_t>(selected), sorted, count);
+                Sync<AscendC::HardEvent::V_S>();
+                for (uint32_t i = 0; i < selected; ++i) {
+                    if (mask.GetValue(i >> 3) & (1U << (i & 7))) {
+                        prior.SetValue(work.GetValue(i), static_cast<int16_t>(positions.GetValue(i)));
+                    }
+                }
+            }
+            done += n;
+        }
+    }
+
     __aicore__ inline int32_t DecodeRingSortKey(uint32_t bits)
     {
         return static_cast<int32_t>(bits < 0x80000000U ? 0x7f000000U - bits : bits - 0x80800000U + 0x40000000U);
