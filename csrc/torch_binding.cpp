@@ -62,6 +62,9 @@ extern decltype(::vllm_ascend::dsa_resident_sorted_plan_no_remap_impl) dsa_resid
 extern decltype(::vllm_ascend::dsa_resident_sorted_update_debug_impl) dsa_resident_sorted_update_debug_impl;
 }
 
+namespace resident_ring {
+extern decltype(::vllm_ascend::dsa_resident_sharded_union_impl) dsa_resident_sharded_union_impl;
+}
 namespace resident_membership {
 extern decltype(::vllm_ascend::dsa_resident_sharded_union_impl) dsa_resident_sharded_union_impl;
 extern decltype(::vllm_ascend::dsa_resident_sorted_plan_impl) dsa_resident_sorted_plan_impl;
@@ -3861,13 +3864,13 @@ std::vector<at::Tensor> moe_grouped_matmul(
 }
 
 #ifdef VLLM_ASCEND_HAS_RING_PLAN
-template<bool Meta>
-void npu_dsa_ring_plan(const at::Tensor &topk, const at::Tensor &boundaries, const at::Tensor &row_requests,
+template<bool Meta, bool Sorted>
+void run_ring_plan(const at::Tensor &topk, const at::Tensor &boundaries, const at::Tensor &row_requests,
     const at::Tensor &table, const at::Tensor &indices, const at::Tensor &generations,
     const at::Tensor &ring, const at::Tensor &control, const at::Tensor &ids,
     const at::Tensor &header, const at::Tensor &slots, const c10::optional<at::Tensor> &origins,
     const c10::optional<at::Tensor> &selected_counts, int64_t block_size, int64_t states,
-    int64_t world, int64_t rank) {
+    int64_t world, int64_t rank, at::TensorList index, int64_t phase) {
     const auto device = topk.device();
     auto dense = [&](const at::Tensor &t, at::ScalarType dtype) {
         TORCH_CHECK(t.device() == device && t.scalar_type() == dtype && t.is_contiguous(),
@@ -3884,8 +3887,26 @@ void npu_dsa_ring_plan(const at::Tensor &topk, const at::Tensor &boundaries, con
     auto k = topk.size(-1), rows = topk.size(0), mtp = rows / requests, width = mtp * k;
     TORCH_CHECK(rows == requests * mtp && (mtp == 1 || mtp == 2) &&
                 k >= 8 && k <= 2048 && !(k & (k - 1)), "Invalid circular SFA MTP/top-k shape");
+    int64_t shards = 1, ring_width = 2 * width;
+    if constexpr (Sorted) {
+        TORCH_CHECK(phase >= 0 && phase <= 2, "Invalid ring planning phase");
+        TORCH_CHECK(index.size() == 8 && index[2].dim() == 3 && k == 2048,
+                    "Sorted SFA requires the original 2048-wide union and eight index tensors");
+        shards = index[2].size(1);
+        TORCH_CHECK(shards >= 1 && shards <= 8 && !(shards & (shards - 1)), "Invalid ring shard count");
+        ring_width = width + 16 * (shards - 1);
+        dense(index[0], at::kShort);
+        dense(index[1], at::kInt);
+        TORCH_CHECK(index[0].sizes() == ring.sizes() &&
+                    index[1].sizes() == at::IntArrayRef({ring.size(0), shards, 16}), "Invalid packed ring index");
+        for (int i = 2; i < 8; ++i) {
+            dense(index[i], i == 3 || i == 5 ? at::kInt : at::kShort);
+            TORCH_CHECK(index[i].sizes() == at::IntArrayRef({requests, shards, i == 3 ? 16 : width}),
+                        "Invalid circular resident union workspace ", i);
+        }
+    }
     TORCH_CHECK(states >= requests && states <= INT32_MAX && ring.dim() == 3 &&
-                ring.size(0) >= states + requests && ring.size(1) == 1 && ring.size(2) == 2 * width &&
+                ring.size(0) >= states + requests && ring.size(1) == 1 && ring.size(2) == ring_width &&
                 control.sizes() == at::IntArrayRef({ring.size(0), 8}) &&
                 ids.sizes() == at::IntArrayRef({requests, width}) && slots.sizes() == ids.sizes() &&
                 header.sizes() == at::IntArrayRef({requests, 16}), "Invalid circular SFA state or payload geometry");
@@ -3912,13 +3933,60 @@ void npu_dsa_ring_plan(const at::Tensor &topk, const at::Tensor &boundaries, con
             static_cast<uint32_t>(rank), resident_vector_core_count(topk)};
         aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
         at_npu::native::OpCommand cmd;
-        cmd.Name("npu_dsa_ring_plan_");
-        cmd.SetCustomHandler([plan, stream] {
-            launch_dsa_ring_plan(stream, plan);
-            return 0;
-        });
+        if constexpr (Sorted) {
+            const RingIndexLaunch x{index[0].data_ptr(), index[1].data_ptr(), index[2].data_ptr(),
+                index[3].data_ptr(), index[4].data_ptr(), index[5].data_ptr(), index[6].data_ptr(),
+                index[7].data_ptr(), static_cast<uint32_t>(shards),
+                static_cast<uint32_t>(ring.size(0))};
+            // The original DCP vector filter uses 128-token blocks and power-of-two ranks.
+            // Other layouts keep the full union and apply exact ownership at slot assignment.
+            uint32_t bits = 0;
+            if (block_size == 128 && !(world & (world - 1)))
+                for (auto size = world; size > 1; size >>= 1) ++bits;
+            cmd.Name("npu_dsa_ring_plan_.sorted");
+            cmd.SetCustomHandler([plan, x, stream, bits, phase] {
+                if (phase != 2) {
+                    resident_ring::dsa_resident_sharded_union_impl(stream, plan.topk, plan.boundaries, plan.row_requests,
+                        nullptr, x.mapping, x.counts, plan.indices, plan.generations, plan.ring, x.state_slots,
+                        x.state_counts, plan.control, x.prior, x.new_tokens, x.new_positions, x.merge_slots,
+                        plan.requests, x.state_rows, plan.state_capacity, plan.mtp, plan.topk_width, x.shards,
+                        plan.mtp * plan.topk_width, 16, 16 * x.shards, 8, plan.cores, bits, plan.rank);
+                    launch_sorted_ring_plan(stream, plan, x, true);
+                }
+                if (phase != 1) launch_sorted_ring_plan(stream, plan, x, false);
+                return 0;
+            });
+        } else {
+            cmd.Name("npu_dsa_ring_plan_");
+            cmd.SetCustomHandler([plan, stream] {
+                launch_dsa_ring_plan(stream, plan);
+                return 0;
+            });
+        }
         cmd.Run();
     }
+}
+
+template<bool Meta>
+void npu_dsa_ring_plan(const at::Tensor &topk, const at::Tensor &boundaries, const at::Tensor &row_requests,
+    const at::Tensor &table, const at::Tensor &indices, const at::Tensor &generations,
+    const at::Tensor &ring, const at::Tensor &control, const at::Tensor &ids,
+    const at::Tensor &header, const at::Tensor &slots, const c10::optional<at::Tensor> &origins,
+    const c10::optional<at::Tensor> &selected_counts, int64_t block_size, int64_t states,
+    int64_t world, int64_t rank) {
+    run_ring_plan<Meta, false>(topk, boundaries, row_requests, table, indices, generations, ring, control, ids, header, slots,
+        origins, selected_counts, block_size, states, world, rank, {}, 0);
+}
+
+template<bool Meta>
+void npu_dsa_sorted_ring_plan(const at::Tensor &topk, const at::Tensor &boundaries, const at::Tensor &row_requests,
+    const at::Tensor &table, const at::Tensor &indices, const at::Tensor &generations,
+    const at::Tensor &ring, const at::Tensor &control, const at::Tensor &ids,
+    const at::Tensor &header, const at::Tensor &slots, const c10::optional<at::Tensor> &origins,
+    const c10::optional<at::Tensor> &selected_counts, int64_t block_size, int64_t states,
+    int64_t world, int64_t rank, at::TensorList index, int64_t phase) {
+    run_ring_plan<Meta, true>(topk, boundaries, row_requests, table, indices, generations, ring, control, ids, header, slots,
+        origins, selected_counts, block_size, states, world, rank, index, phase);
 }
 #endif
 
@@ -3933,6 +4001,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "int block_size, int state_capacity, int world, int rank) -> ()");
     ops.impl("npu_dsa_ring_plan_", torch::kPrivateUse1, &vllm_ascend::npu_dsa_ring_plan<false>);
     ops.impl("npu_dsa_ring_plan_", torch::kMeta, &vllm_ascend::npu_dsa_ring_plan<true>);
+    ops.def("npu_dsa_ring_plan_.sorted(Tensor(a!) topk, Tensor boundaries, Tensor row_requests, Tensor block_table, "
+            "Tensor state_indices, Tensor generations, Tensor(b!) ring, Tensor(c!) control, Tensor(d!) miss_ids, "
+            "Tensor(e!) header, Tensor(f!) slots, Tensor? live_origins, Tensor(g!)? selected_counts, "
+            "int block_size, int state_capacity, int world, int rank, Tensor(h!)[] index, int phase=0) -> ()");
+    ops.impl("npu_dsa_ring_plan_.sorted", torch::kPrivateUse1, &vllm_ascend::npu_dsa_sorted_ring_plan<false>);
+    ops.impl("npu_dsa_ring_plan_.sorted", torch::kMeta, &vllm_ascend::npu_dsa_sorted_ring_plan<true>);
 #endif
     ops.def("configure_dsa_resident_exact_kernels(bool enabled) -> ()",
             &vllm_ascend::configure_dsa_resident_exact_kernels);

@@ -11,6 +11,37 @@ import torch
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def test_ring_plan_exact_wide_token_ids():
+    pytest.importorskip("torch_npu")
+    from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
+        allocate_sorted_resident_state,
+        allocate_sorted_resident_workspace,
+        prepare_ring_resident_cache_,
+    )
+    from vllm_ascend.utils import enable_custom_op
+
+    assert enable_custom_op()
+    device = torch.device("npu:0")
+    state = allocate_sorted_resident_state(1, 1, 2, device=device, ring=True)
+    work = allocate_sorted_resident_workspace(1, 2, device=device, ring=True)
+    tokens = [2**30, 2**30 + 8, 2**30 + 16, 2**30 - 8, 2**24, 2**24 + 1, 2**31 - 2]
+    raw = torch.full((2, 1, 2048), -1, dtype=torch.int32)
+    raw[0, 0, : len(tokens)] = torch.tensor(tokens)
+    raw[1, 0, : len(tokens)] = torch.tensor(tokens[::-1])
+    rows = torch.zeros(2, dtype=torch.int32, device=device)
+    bounds = torch.full_like(rows, 2**31 - 1)
+    table = torch.ones((1, 1), dtype=torch.int32, device=device)
+    for expected_count in (len(tokens), 0):
+        top, misses, counts, _ = prepare_ring_resident_cache_(
+            raw.to(device), bounds, rows, table, rows[:1], rows[:1].long(), state, work, block_size=128
+        )
+        assert int(counts.cpu()[0]) == expected_count
+        if expected_count:
+            assert misses[0, :expected_count].cpu().tolist() == tokens
+        forward = list(range(len(tokens)))
+        assert top[:, 0, : len(tokens)].cpu().tolist() == [forward, forward[::-1]]
+
+
 @pytest.mark.parametrize("world,rank", [(1, 0), (4, 2)])
 def test_ring_graph_kv_parity(world, rank):
     pytest.importorskip("torch_npu")

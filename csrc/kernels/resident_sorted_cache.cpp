@@ -62,7 +62,7 @@ constexpr uint32_t kShardEvictableCount = 2;
 constexpr uint32_t kShardOldCount = 3;
 constexpr uint32_t kShardSelectedEvictCount = 4;
 
-#ifdef RESIDENT_DCP_SHARDING
+#if defined(RESIDENT_DCP_SHARDING) || defined(RESIDENT_RING_UNION)
 constexpr uint32_t kDcpBlockBits = 7;
 constexpr uint32_t kDcpBlockSize = 1U << kDcpBlockBits;
 constexpr uint32_t kDcpCountStride = 16;
@@ -220,7 +220,7 @@ __aicore__ inline void CopyGlobalToLocalExact(
 // to one shard-local union entry.
 class DSAResidentShardedUnionKernel {
 public:
-#ifdef RESIDENT_DCP_SHARDING
+#if defined(RESIDENT_DCP_SHARDING) || defined(RESIDENT_RING_UNION)
     __aicore__ inline void InitDcp(uint32_t bits, uint32_t rank)
     {
         dcpBits_ = bits;
@@ -266,7 +266,11 @@ public:
         shardCountStride_ = shardCountStride;
         shardCountRequestStride_ = shardCountRequestStride;
         generationStride_ = generationStride;
+#ifdef RESIDENT_RING_UNION
+        deduplicate_ = true;  // Also preserve duplicate suppression within one query row.
+#else
         deduplicate_ = rowsPerRequest_ > 1;
+#endif
         uint32_t shifted = shardCount_;
         while (shifted > 1) {
             ++shardBits_;
@@ -282,10 +286,12 @@ public:
         rowReqIndices_.SetGlobalBuffer(
             rowReqIndices,
             static_cast<uint64_t>(requestCount_) * rowsPerRequest_);
+#ifndef RESIDENT_RING_UNION
         shardPacked_.SetGlobalBuffer(
             shardPacked,
             static_cast<uint64_t>(requestCount_) * shardCount_
                 * shardCapacity_);
+#endif
         shardMapping_.SetGlobalBuffer(
             shardMapping,
             static_cast<uint64_t>(requestCount_) * shardCount_
@@ -298,9 +304,12 @@ public:
             requestStateIndices, requestCount_);
         requestStateGenerations_.SetGlobalBuffer(
             requestStateGenerations, requestCount_);
-        const uint64_t stateShardElements =
-            static_cast<uint64_t>(stateRowCount_) * shardCount_
-            * shardCapacity_;
+        const uint64_t stateShardElements = static_cast<uint64_t>(stateRowCount_)
+#ifdef RESIDENT_RING_UNION
+            * (shardCapacity_ + (shardCount_ - 1) * kInt16PerDataBlock);
+#else
+            * shardCount_ * shardCapacity_;
+#endif
         stateTokens_.SetGlobalBuffer(
             stateTokens, stateShardElements);
         stateSlots_.SetGlobalBuffer(
@@ -420,6 +429,9 @@ public:
         uint32_t validRows = 0;
         int32_t boundaries[2] = {};
 #endif
+#ifdef RESIDENT_RING_UNION
+        bool wideTokenIds = false;
+#endif
         bool paddingZeroReady = false;
         bool paddingWritePending = false;
         for (uint32_t mtpRow = 0; mtpRow < rowsPerRequest_; ++mtpRow) {
@@ -462,6 +474,9 @@ public:
                 + static_cast<uint64_t>(mtpRow) * rowWidth_;
             const int32_t boundary =
                 ReadGlobalScalarFresh(splitBoundary_, row);
+#ifdef RESIDENT_RING_UNION
+            wideTokenIds |= boundary > (1 << 24);
+#endif
 #if RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
             if (shard == 0) {
                 validRows |= 1U << mtpRow;
@@ -527,9 +542,11 @@ public:
                 beforeBoundaryMask.ReinterpretCast<uint16_t>(),
                 rowWidth_ / 16);
             AscendC::PipeBarrier<PIPE_V>();
-#ifdef RESIDENT_DCP_SHARDING
-            KeepDcpOwner(selectedMask, shardMask, input, work, indices,
-                dcpBits_, dcpRank_, rowWidth_);
+#if defined(RESIDENT_DCP_SHARDING) || defined(RESIDENT_RING_UNION)
+            if (dcpBits_ > 0) {
+                KeepDcpOwner(selectedMask, shardMask, input, work, indices,
+                    dcpBits_, dcpRank_, rowWidth_);
+            }
 #endif
 #if RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
             // Sort32/MrgSort4 carry the payload as opaque uint32 bits.
@@ -582,12 +599,23 @@ public:
         }
 
         const uint32_t sortElements = SortElementCount(compactEnd);
-        AscendC::Cast(
-            src,
-            compactTokens,
-            AscendC::RoundMode::CAST_NONE,
-            sortElements);
-        AscendC::Muls(src, src, -1.0F, sortElements);
+#ifdef RESIDENT_RING_UNION
+        // Sort32 uses float keys. Preserve exact int32 identities even for
+        // histories above float32's consecutive-integer range.
+        if (wideTokenIds) {
+            Sync<AscendC::HardEvent::V_S>();
+            auto keyBits = src.ReinterpretCast<uint32_t>();
+            for (uint32_t i = 0; i < sortElements; ++i) {
+                const uint32_t t = static_cast<uint32_t>(compactTokens.GetValue(i));
+                keyBits.SetValue(i, t < 0x40000000U ? 0x7f000000U - t : 0x80800000U + (t - 0x40000000U));
+            }
+            Sync<AscendC::HardEvent::S_V>();
+        } else
+#endif
+        {
+            AscendC::Cast(src, compactTokens, AscendC::RoundMode::CAST_NONE, sortElements);
+            AscendC::Muls(src, src, -1.0F, sortElements);
+        }
         AscendC::DataCopy(
             srcInt[sortElements], compactIndices, sortElements);
         AscendC::PipeBarrier<PIPE_V>();
@@ -635,8 +663,10 @@ public:
             int32_t previous = -1;
             for (uint32_t i = 0; i < selectedElements; ++i) {
                 const int32_t token =
-                    -static_cast<int32_t>(
-                        src.GetValue(kPairWidth * i));
+#ifdef RESIDENT_RING_UNION
+                    wideTokenIds ? DecodeRingSortKey(srcInt.GetValue(kPairWidth * i)) :
+#endif
+                    -static_cast<int32_t>(src.GetValue(kPairWidth * i));
                 const uint32_t original = static_cast<uint32_t>(
                     sortedInt.GetValue(kPairWidth * i + 1));
                 if (i == 0 || token != previous) {
@@ -690,6 +720,9 @@ public:
                 static_cast<uint64_t>(safeState)
                 * generationStride_);
         const bool generationMatches =
+#ifdef RESIDENT_RING_UNION
+            requestedGeneration >= 0 &&
+#endif
             realState && storedGeneration == requestedGeneration;
         const uint64_t stateCountOffset =
             static_cast<uint64_t>(safeState)
@@ -700,9 +733,17 @@ public:
                   ReadGlobalScalarFresh(
                       stateCounts_, stateCountOffset))
             : 0U;
+#ifdef RESIDENT_RING_UNION
+        // Each sorted entry holds a logical slot in the readable half.
+        // Packed shard prefixes occupy at most width + 15 lanes per shard boundary.
+        const uint32_t stateStride = shardCapacity_ + (shardCount_ - 1) * kInt16PerDataBlock;
+        const uint32_t shardStart = oldCount ? ReadGlobalScalarFresh(stateCounts_, stateCountOffset + 1) : 0;
+        const uint64_t stateShardOffset = static_cast<uint64_t>(safeState) * stateStride + shardStart;
+#else
         const uint64_t stateShardOffset =
             (static_cast<uint64_t>(safeState) * shardCount_ + shard)
             * shardCapacity_;
+#endif
         if (oldCount > 0) {
             CopyGlobalToLocalExact(
                 oldTokens,
@@ -735,8 +776,10 @@ public:
                 while (
                     oldIndex < oldCount &&
                     oldTokens.GetValue(oldIndex) < token) {
+#ifndef RESIDENT_RING_UNION
                     shardEvictableSlots.SetValue(
                         evictableCount++, oldSlots.GetValue(oldIndex));
+#endif
                     ++oldIndex;
                 }
                 int16_t slot = static_cast<int16_t>(-1);
@@ -753,24 +796,30 @@ public:
                 priorSlots.SetValue(currentIndex, slot);
             }
         }
+#ifndef RESIDENT_RING_UNION
         while (oldIndex < oldCount) {
             shardEvictableSlots.SetValue(
                 evictableCount++, oldSlots.GetValue(oldIndex));
             ++oldIndex;
         }
+#endif
         }
+#ifndef RESIDENT_RING_UNION
         if (!generationMatches) {
             WriteGlobalScalarVisible(
                 stateCounts_, stateCountOffset,
                 static_cast<int32_t>(0));
         }
+#endif
 
         Sync<AscendC::HardEvent::S_MTE3>();
         Sync<AscendC::HardEvent::V_MTE3>();
+#ifndef RESIDENT_RING_UNION
         if (rank > 0) {
             CopyLocalToGlobalExact(
                 shardPacked_[shardOffset], sortedTokens, rank);
         }
+#endif
 #if RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
         // In this variant the existing int16 workspace stores one 0..3
         // ownership value per union entry; only the count prefix is defined.
@@ -828,6 +877,12 @@ public:
     }
 
 private:
+#ifdef RESIDENT_RING_UNION
+    __aicore__ inline int32_t DecodeRingSortKey(uint32_t bits)
+    {
+        return static_cast<int32_t>(bits < 0x80000000U ? 0x7f000000U - bits : bits - 0x80800000U + 0x40000000U);
+    }
+#endif
 #if RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
     __aicore__ inline uint32_t VectorDeduplicateAndTag(
         AscendC::LocalTensor<float> src, AscendC::LocalTensor<float> tmp,
@@ -1045,6 +1100,8 @@ private:
                 AscendC::PipeBarrier<PIPE_V>();
             }
         }
+#ifndef RESIDENT_RING_UNION
+        // Circular writes retire a prefix by slot. Only the baseline eviction policy uses this reverse search.
         if (oldCount > 0) {
             const uint32_t width = IntersectionWidth(oldCount);
             IntersectionMasks(old, oldCount, current, count);
@@ -1060,6 +1117,7 @@ private:
                 AscendC::PipeBarrier<PIPE_V>();
             }
         }
+#endif
         Sync<AscendC::HardEvent::V_S>();
     }
 #endif
@@ -1327,7 +1385,7 @@ private:
     uint32_t shardCountRequestStride_ = 0;
     uint32_t generationStride_ = 0;
     uint32_t shardBits_ = 0;
-#ifdef RESIDENT_DCP_SHARDING
+#if defined(RESIDENT_DCP_SHARDING) || defined(RESIDENT_RING_UNION)
     uint32_t dcpBits_ = 0;
     uint32_t dcpRank_ = 0;
 #endif
@@ -3680,7 +3738,7 @@ dsa_resident_sharded_union_kernel(
     uint32_t shardCountStride,
     uint32_t shardCountRequestStride,
     uint32_t generationStride
-#ifdef RESIDENT_DCP_SHARDING
+#if defined(RESIDENT_DCP_SHARDING) || defined(RESIDENT_RING_UNION)
     , uint32_t dcpBits, uint32_t dcpRank
 #endif
     )
@@ -3697,12 +3755,13 @@ dsa_resident_sharded_union_kernel(
         requestCount, stateRowCount, dummyStateBase,
         rowsPerRequest, rowWidth, shardCount, shardCapacity,
         shardCountStride, shardCountRequestStride, generationStride);
-#ifdef RESIDENT_DCP_SHARDING
+#if defined(RESIDENT_DCP_SHARDING) || defined(RESIDENT_RING_UNION)
     op.InitDcp(dcpBits, dcpRank);
 #endif
     op.Process();
 }
 
+#ifndef RESIDENT_RING_UNION
 #if !RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
 extern "C" __global__ __aicore__ void
 dsa_resident_sorted_read_probe_kernel(
@@ -3910,6 +3969,8 @@ dsa_resident_sorted_remap_kernel(
 }
 #endif
 
+#endif  // RESIDENT_RING_UNION
+
 }  // namespace
 
 namespace vllm_ascend {
@@ -3980,12 +4041,13 @@ void dsa_resident_sharded_union_impl(
         requestCount, stateRowCount, dummyStateBase, rowsPerRequest,
         rowWidth, shardCount, shardCapacity, shardCountStride,
         shardCountRequestStride, generationStride
-#ifdef RESIDENT_DCP_SHARDING
+#if defined(RESIDENT_DCP_SHARDING) || defined(RESIDENT_RING_UNION)
         , dcpBits, dcpRank
 #endif
         );
 }
 
+#ifndef RESIDENT_RING_UNION
 void dsa_resident_sorted_plan_impl(
     void* stream,
     void* topkIndices,
@@ -4290,5 +4352,7 @@ void dsa_resident_sorted_finalize_debug_impl(
 }
 
 #endif
+
+#endif  // RESIDENT_RING_UNION
 
 }  // namespace vllm_ascend

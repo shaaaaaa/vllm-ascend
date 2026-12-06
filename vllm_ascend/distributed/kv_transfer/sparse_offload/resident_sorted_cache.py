@@ -200,21 +200,27 @@ def allocate_sorted_resident_state(
     shard_count = _resolve_resident_shard_count(mtp, shard_count)
     scratch_capacity = mtp * INDEX_TOPK
     state_rows = state_capacity + max_active_requests
+    # Sorted ring keys cover just the readable half. Each shard starts on a 32-byte boundary.
+    state_shape = (
+        (state_rows, 1, scratch_capacity + (shard_count - 1) * 16)
+        if ring
+        else (state_rows, shard_count, scratch_capacity)
+    )
     return SortedResidentState(
         tokens=torch.empty(
-            (state_rows, 1, 2 * scratch_capacity) if ring else (state_rows, shard_count, scratch_capacity),
+            state_shape,
             dtype=torch.int32,
             device=device,
         ),
         slots=torch.empty(
-            (state_rows, 1, 1) if ring else (state_rows, shard_count, scratch_capacity),
+            state_shape,
             dtype=torch.int16,
             device=device,
         ),
         counts=torch.zeros(
             (
                 state_rows,
-                1 if ring else shard_count,
+                shard_count,
                 RESIDENT_COUNT_CACHELINE_INTS,
             ),
             dtype=torch.int32,
@@ -244,16 +250,15 @@ def allocate_sorted_resident_workspace(
         raise ValueError("request count must be positive")
     shard_count = _resolve_resident_shard_count(mtp, shard_count)
     capacity = mtp * INDEX_TOPK
-    # Circular planning uses only the three published arrays. Keep the shared
-    # custom-op tensor list stable with one placeholder per request.
-    shard_shape = (request_count, 1, 1) if ring else (request_count, shard_count, capacity)
+    shard_shape = (request_count, shard_count, capacity)
     count_shape = (
         request_count,
-        1 if ring else shard_count,
+        shard_count,
         RESIDENT_COUNT_CACHELINE_INTS,
     )
     return SortedResidentWorkspace(
-        shard_packed=torch.empty(shard_shape, dtype=torch.int32, device=device),
+        # Ring assignment uses the original-position map. Only the sorted eviction planner reads packed keys.
+        shard_packed=torch.empty((request_count, 1, 1) if ring else shard_shape, dtype=torch.int32, device=device),
         shard_mapping=torch.empty(shard_shape, dtype=torch.int16, device=device),
         shard_counts=torch.zeros(count_shape, dtype=torch.int32, device=device),
         prior_slots=torch.empty(shard_shape, dtype=torch.int16, device=device),
@@ -303,20 +308,57 @@ def sorted_resident_workspace_prefix(
 
 
 def prepare_ring_resident_cache_(
-    topk, boundaries, row_requests, block_table, state_indices, generations,
-    state, workspace, *, block_size, dcp=None, on_misses_ready=None,
+    topk,
+    boundaries,
+    row_requests,
+    block_table,
+    state_indices,
+    generations,
+    state,
+    workspace,
+    *,
+    block_size,
+    dcp=None,
+    on_misses_ready=None,
 ):
     """One fixed-shape plan shared by the indexer and all its consumers."""
-    torch.ops._C_ascend.npu_dsa_ring_plan_(
-        topk, boundaries, row_requests, block_table, state_indices, generations,
-        state.tokens, state.generations, workspace.miss_tokens, workspace.miss_counts,
-        workspace.target_slots, None if dcp is None else dcp.live_origins,
-        None if dcp is None else dcp.selected_counts, block_size, state.dummy_state_base,
-        1 if dcp is None else dcp.world_size, 0 if dcp is None else dcp.rank,
+    op = torch.ops._C_ascend.npu_dsa_ring_plan_.sorted
+    args = (
+        topk,
+        boundaries,
+        row_requests,
+        block_table,
+        state_indices,
+        generations,
+        state.tokens,
+        state.generations,
+        workspace.miss_tokens,
+        workspace.miss_counts,
+        workspace.target_slots,
+        None if dcp is None else dcp.live_origins,
+        None if dcp is None else dcp.selected_counts,
+        block_size,
+        state.dummy_state_base,
+        1 if dcp is None else dcp.world_size,
+        0 if dcp is None else dcp.rank,
+        [
+            state.slots,
+            state.counts,
+            workspace.shard_mapping,
+            workspace.shard_counts,
+            workspace.prior_slots,
+            workspace.shard_miss_tokens,
+            workspace.shard_miss_positions,
+            workspace.shard_evictable_slots,
+        ],
     )
     payload = workspace.miss_tokens, workspace.miss_counts[:, 0], workspace.target_slots
     if on_misses_ready is not None:
+        op(*args, 1)
         on_misses_ready(*payload, ring_header=workspace.miss_counts)
+        op(*args, 2)
+    else:
+        op(*args, 0)
     return topk, *payload
 
 
