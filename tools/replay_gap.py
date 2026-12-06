@@ -17,16 +17,20 @@ QUEUED = "after submit, before device dispatch"
 START = "device dispatch to first target kernel"
 WAITS = {"EVENT_WAIT", "NOTIFY_WAIT", "CAPTURE_WAIT", "MEM_WAIT_VALUE", "STREAM_WAIT"}
 OTHER_ISSUER_TASKS = {"AI_CPU", "DSA_SQE"}
+TENSOR_OPS = ("aten::fill_", "aten::zero_", "aten::copy_", "aten::select", "aten::slice")
 
 
 class Activity:
-    def __init__(self):
+    def __init__(self, submit_detail=False):
         self.scopes = defaultdict(set)
         self.apis = defaultdict(set)
         self.dispatch = defaultdict(set)
         self.host = defaultdict(list)
         self.issuer = defaultdict(list)
         self.stack = defaultdict(list)
+        self.submit_detail = submit_detail
+        self.tensor_calls = defaultdict(list)
+        self.acl_calls = defaultdict(list)
 
     def observe(self, event, name, args):
         phase = event.get("ph")
@@ -53,6 +57,7 @@ class Activity:
                 or api == "aclmdlriexecuteasync"
                 or "synchronize" in api
                 or category == "cpu_op"
+                or (self.submit_detail and name.startswith("AscendCL@"))
             )
             if phase == "B":
                 self.stack[key].append((prof.ns(event["ts"]), name, args, tid, category) if relevant else None)
@@ -74,6 +79,11 @@ class Activity:
                 self.issuer[pid, lane, kind].append((lo, hi))
             return
         api = name.rsplit("@", 1)[-1].lower()
+        if self.submit_detail and hi > lo:
+            if category == "cpu_op" and api in TENSOR_OPS:
+                self.tensor_calls[tid, api].append((lo, hi))
+            if name.startswith("AscendCL@"):
+                self.acl_calls[tid].append((lo, hi))
         if name == prof.HOST_TARGET:
             self.scopes[tid].add((lo, hi))
         elif api == "aclmdlriexecuteasync":
@@ -89,7 +99,7 @@ class Activity:
             elif category == "cpu_op":
                 if any(word in api for word in ("mtp", "draft", "reject", "sample", "sampling")):
                     family = "caller MTP or sampling op"
-                elif api in ("aten::fill_", "aten::zero_", "aten::copy_", "aten::select", "aten::slice"):
+                elif api in TENSOR_OPS:
                     family = "caller tensor fill/copy/select/slice"
                 else:
                     family = "other caller CPU op"
@@ -123,14 +133,31 @@ def partition(lo, hi, activities, rest_label, result):
         result[label] += left.prefix[-1] - rest.prefix[-1]
         left = rest
     result[rest_label] += left.prefix[-1]
+    return left
 
 
-def scan(folder):
+def count_tensor_calls(stats, tid, lo, hi, calls):
+    """Count whole caller scopes. A call crossing either window boundary is reported separately."""
+    if hi <= lo:
+        return
+    for name in TENSOR_OPS:
+        spans, ends = calls.get((tid, name), ((), ()))
+        left, right = bisect_left(spans, (lo,)), bisect_left(spans, (hi,))
+        complete = 0
+        for begin, end in spans[left:right]:
+            if end <= hi:
+                complete += 1
+                stats[name, "ns"] += end - begin
+        stats[name, "calls"] += complete
+        stats[name, "partial"] += right - bisect_right(ends, lo) - complete
+
+
+def scan(folder, submit_detail=False):
     path = folder if folder.is_file() else prof.exported_trace(folder)
     if not path or not path.is_file():
         raise ValueError(f"No exported trace in {folder}")
     print(f"[READ] {path}", file=sys.stderr, flush=True)
-    activity = Activity()
+    activity = Activity(submit_detail)
     found = []
     for pid, (core, comm, moves) in prof.read_hardware(path, worker_calls=activity).items():
         candidates = prof.discover(core, 78)
@@ -160,6 +187,19 @@ def scan(folder):
     device_spans, queued_spans = {}, defaultdict(list)
     other_hccl = prof.span(comm.rows)
     device_compute = prof.Intervals((t.start, t.end) for track in core.values() for t in track)
+    extra = defaultdict(Counter) if submit_detail else None
+    if submit_detail:
+        calls = {}
+        for key, spans in activity.tensor_calls.items():
+            unique = sorted(set(spans))
+            calls[key] = unique, sorted(end for _, end in unique)
+        runtime = {tid: prof.Intervals(spans) for tid, spans in activity.acl_calls.items()}
+        activity.tensor_calls.clear()
+        activity.acl_calls.clear()
+        other_dma = prof.span(t for track in moves.values() for t in track.rows if t.op == "dma")
+        device_busy = prof.Intervals(
+            pair for times in (device_compute, other_hccl, other_dma) for pair in zip(times.starts, times.ends)
+        )
     for lane in {d[1] for d in dispatches}:
         rows = [
             (f"submit stream {kind}", prof.Intervals(activity.issuer.get((pid, lane, kind), ())))
@@ -230,11 +270,23 @@ def scan(folder):
         stages.update(row)
         queued_spans[lane].append((y, d))
         detail = Counter()
-        partition(a, x, host_spans.get(tid, ()), "before submit, outside named caller ops", detail)
+        outside = partition(a, x, host_spans.get(tid, ()), "before submit, outside named caller ops", detail)
         partition(y, d, device_spans[lane], "after submit, remaining device timeline", detail)
         reasons.update(detail)
         if any(shapes[prev][:3]) and any(shapes[cur][:3]):
-            by_shape[shapes[prev], shapes[cur]].append((row, detail))
+            key = (shapes[prev], shapes[cur])
+            by_shape[key].append((row, detail))
+            if submit_detail:
+                stats = extra[key]
+                stats["previous target duration"] += prev.end - prev.start
+                stats["previous target start to next host submit"] += host_begin - prev.start
+                stats["target start to next target start"] += cur.start - prev.start
+                count_tensor_calls(stats, tid, a, x, calls)
+                rest = outside.subtract(runtime[tid]) if tid in runtime else outside
+                on_device = rest.intersect(device_busy)
+                stats["caller in AscendCL API"] += outside.prefix[-1] - rest.prefix[-1]
+                stats["rank active in compute, collective or DMA"] += on_device
+                stats["no caller ACL API or tracked rank activity"] += rest.prefix[-1] - on_device
     wall = all_gaps.prefix[-1]
     excluded_ns = all_gaps.intersect(excluded)
     unresolved = wall - excluded_ns - sum(stages.values())
@@ -262,7 +314,45 @@ def scan(folder):
         kept=len(kept),
         by_shape=by_shape,
         kernels=kernels,
+        submit_detail=extra,
     )
+
+
+def print_submit_detail(before, after, shared, count):
+    def weighted(capture):
+        totals = Counter()
+        for key in shared:
+            weight = len(before["by_shape"][key]) / count / len(capture["by_shape"][key])
+            for metric, value in capture["submit_detail"][key].items():
+                totals[metric] += weight * value
+        return totals
+
+    old, new = weighted(before), weighted(after)
+
+    def show(tags):
+        for tag in tags:
+            print(f"  {tag:<44} {old[tag] / 1e6:.3f} -> {new[tag] / 1e6:.3f}  {(new[tag] - old[tag]) / 1e6:+.3f}")
+
+    print("[CADENCE] same previous/next shapes, baseline -> type3, ms/transition")
+    show(("previous target duration", "previous target start to next host submit", "target start to next target start"))
+    print("[OUTSIDE] before submit, outside named caller ops, ms/transition (ACL first, then device activity)")
+    show(
+        (
+            "caller in AscendCL API",
+            "rank active in compute, collective or DMA",
+            "no caller ACL API or tracked rank activity",
+        )
+    )
+    print("[TENSOR] submit thread, complete calls only; inclusive times can nest")
+    print("  op             calls/gap B/T    us/call B/T       ms/gap B/T       partial calls/gap B/T")
+    for name in TENSOR_OPS:
+        cells = []
+        for data in (old, new):
+            n, ns = data[name, "calls"], data[name, "ns"]
+            cells.append(
+                (f"{n:.2f}", f"{ns / n / 1000:.2f}" if n else "n/a", f"{ns / 1e6:.3f}", f"{data[name, 'partial']:.2f}")
+            )
+        print(f"  {name:<14} " + "   ".join(f"{a}/{b}" for a, b in zip(*cells)))
 
 
 def compare(before, after):
@@ -325,14 +415,23 @@ def compare(before, after):
         for tag, value in detail.most_common(3):
             if value / count >= 1000:
                 print(f"  same-shape gap growth: {tag} {value / count / 1e6:+.3f} ms/gap")
+        if before["submit_detail"] is not None and after["submit_detail"] is not None:
+            print_submit_detail(before, after, shared, count)
+    elif before["submit_detail"] is not None or after["submit_detail"] is not None:
+        print("[CADENCE] no matching linked transitions with identifiable shapes")
 
 
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("baseline", type=Path)
     args.add_argument("candidate", type=Path)
+    args.add_argument(
+        "--submit-detail",
+        action="store_true",
+        help="show start-to-start cadence and separate caller op counts from latency",
+    )
     pair = args.parse_args()
     try:
-        compare(scan(pair.baseline), scan(pair.candidate))
+        compare(scan(pair.baseline, pair.submit_detail), scan(pair.candidate, pair.submit_detail))
     except (ValueError, OSError) as error:
         sys.exit(str(error))
