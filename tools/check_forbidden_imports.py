@@ -47,6 +47,12 @@ CHECK_IMPORTS = {
         pattern=r"^\s*(?:import\s+re(?:$|\s|,)|from\s+re\s+import)",
         tip="Replace 'import re' with 'import regex as re' or 'import regex'.",
         allowed_pattern=re.compile(r"^\s*import\s+regex(\s*|\s+as\s+re\s*)$"),
+        # These offline trace tools must run with the system Python on the profile host.
+        allowed_files={
+            "tools/compare_decode_host_dma.py",
+            "tools/decode_lite.py",
+            "tools/replay_gap.py",
+        },
     ),
     "triton": ForbiddenImport(
         pattern=r"^(from|import)\s+triton(\s|\.|$)",
