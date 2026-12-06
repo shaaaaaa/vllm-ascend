@@ -44,7 +44,10 @@ def policy(monkeypatch):
               parallel_config=NS(pipeline_parallel_size=1, prefill_context_parallel_size=1,
                                  decode_context_parallel_size=1))
     validator_ns = dict(json=json, logger=Mock())
-    definitions(ROOT.parent / "LMCache-NPU/lmcache/v1/config_base.py",
+    lmcache = ROOT.parent / "LMCache"
+    if not lmcache.is_dir():
+        lmcache = ROOT.parent / "LMCache-NPU"
+    definitions(lmcache / "lmcache/v1/config_base.py",
                 {"validate_and_set_config_value"}, validator_ns)
     config_module = ModuleType("lmcache.v1.config_base")
     config_module.validate_and_set_config_value = validator_ns["validate_and_set_config_value"]
@@ -73,6 +76,7 @@ def policy(monkeypatch):
     runner.cache_config, runner.parallel_config = vllm.cache_config, vllm.parallel_config
     runner.use_sparse = runner.dsa_unbundle = runner.dsa_shared_pool = True
     runner.dsa_shrink_latent, runner.layerwise_prefill_p_node = 2, False
+    monkeypatch.delenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", raising=False)
     monkeypatch.delenv("LMCACHE_DSA_KV_POLICY_THRESHOLD", raising=False)
     return NS(runner=runner, config=config, vllm=vllm, connector=runtime,
               cls=connector_cls, events=events, ns=ns, factory=factory)
@@ -179,6 +183,9 @@ def test_graph_pool_setup_failure_cannot_leave_profiling_validation_bypass(polic
 
 @pytest.fixture
 def decoder_dcp(policy, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT.parent / "vllm"))
+    from vllm.v1.core.dsa_shared_pool import dsa_scratch_multiplier
+
     config, vllm = policy.config, policy.vllm
     config.decoder_storage_mode, config.enable_async_loading = "process", True
     config.local_cpu = config.shared_cpu_cache_strict = True
@@ -211,6 +218,7 @@ def decoder_dcp(policy, monkeypatch):
         VLLM_ASCEND_ENABLE_DSA_LATENT_OFFLOAD=False, VLLM_ASCEND_DSA_USE_ADAPTER_CACHE=False,
     )
     ns.update(
+        dsa_scratch_multiplier=dsa_scratch_multiplier,
         envs_ascend=envs, INDEX_TOPK=2048, AscendDeviceType=NS(A2="A2"), CUDAGraphMode=NS(NONE=None),
         staged_sfa_graph_configured=lambda _: False,
         get_ascend_device_type=lambda: "A2", enable_sp=lambda _: False, enable_custom_op=lambda: True,
@@ -281,6 +289,44 @@ def test_decoder_dcp_selects_split_backend_before_storage_and_rechecks_live_poli
     del ctx.vllm._dsa_decoder_dcp_policy
     assert backend.get_builder_cls() is cp.AscendSFACPMetadataBuilder
     assert backend.get_impl_cls() is cp.AscendSFACPImpl
+
+
+@pytest.mark.parametrize(("prefetch_type", "scratch"), [("0", 4096), ("1", 4096), ("2", 4096), ("3", 8192)])
+def test_decoder_dcp4_mtp_scratch_matches_prefetch_type(decoder_dcp, monkeypatch, prefetch_type, scratch):
+    ctx = decoder_dcp
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", prefetch_type)
+    ctx.vllm.parallel_config.data_parallel_size = 4
+    ctx.vllm.kv_transfer_config.kv_role = "kv_both"
+    ctx.vllm.model_config.enforce_eager = False
+    ctx.vllm.model_config.uses_mrope, ctx.vllm.model_config.uses_xdrope_dim = False, 0
+    ctx.vllm.num_speculative_tokens = 1
+    ctx.worker.speculative_config = NS(
+        method="mtp", num_speculative_tokens=1, draft_tensor_parallel_size=4,
+        parallel_drafting=False, disable_padded_drafter_batch=False, draft_model_config=ctx.vllm.model_config,
+    )
+    ctx.envs.VLLM_ASCEND_SFA_FULL_GRAPH = True
+    uses_host_dma = prefetch_type in ("2", "3")
+    ctx.envs.VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP = uses_host_dma
+    ctx.envs.VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN = uses_host_dma
+    ctx.ns["staged_sfa_graph_configured"] = lambda _: True
+
+    ctx.worker._configure_dsa_decoder_dcp()
+    assert ctx.vllm._dsa_decoder_dcp_policy == (scratch, 0)
+    assert ctx.runner._get_dsa_compact_startup_policy() == (scratch, 0)
+    engine = ctx.connector._lmcache_engine
+    engine._dsa_dcp_size, engine._dsa_scratch_capacity = 4, scratch
+    ctx.runner.dcp_size = 4
+    ctx.runner._validate_dsa_compact_startup_policy(NS(kv_cache_groups=[
+        NS(kv_cache_spec=NS(dsa_compact_startup_scratch_tokens=scratch, dsa_dcp_size=4)),
+        NS(kv_cache_spec=NS(dsa_dcp_size=1)),
+    ]))
+
+    del ctx.vllm._dsa_decoder_dcp_policy
+    wrong_scratch = 4096 if scratch == 8192 else 8192
+    monkeypatch.setattr(ctx.cls, "get_dsa_compact_startup_policy", Mock(return_value=(wrong_scratch, 0)))
+    with pytest.raises(ValueError, match=rf"expected {scratch} scratch tokens.*got \({wrong_scratch}, 0\)"):
+        ctx.worker._configure_dsa_decoder_dcp()
+    assert not hasattr(ctx.vllm, "_dsa_decoder_dcp_policy")
 
 
 @pytest.mark.parametrize(("owner", "field", "value", "message"), [

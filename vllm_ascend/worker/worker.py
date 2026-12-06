@@ -42,6 +42,7 @@ from vllm.tasks import SupportedTask
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.v1.core.dsa_shared_pool import dsa_scratch_multiplier
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
@@ -550,12 +551,16 @@ class NPUWorker(WorkerBase):
         connector = KVConnectorFactory.get_connector_class(transfer)
         probe = getattr(connector, "get_dsa_compact_startup_policy", None)
         policy = probe(config) if callable(probe) else None
+        expected_scratch_tokens = INDEX_TOPK * (1 + config.num_speculative_tokens) * dsa_scratch_multiplier()
         if (
             not isinstance(policy, tuple) or len(policy) != 2
             or any(type(value) is not int for value in policy)
-            or policy[0] != INDEX_TOPK * (1 + config.num_speculative_tokens) or policy[1] < 0
+            or policy[0] != expected_scratch_tokens or policy[1] < 0
         ):
-            raise ValueError("Decoder DCP requires an LMCache receiver with a valid compact startup policy")
+            raise ValueError(
+                "Decoder DCP requires an LMCache receiver with a valid compact startup policy "
+                f"(expected {expected_scratch_tokens} scratch tokens and a nonnegative dense threshold, got {policy!r})"
+            )
         config._dsa_decoder_dcp_policy = policy
 
     def _init_device(self):
