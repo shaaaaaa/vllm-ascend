@@ -11,12 +11,38 @@ import torch
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def _plan(
+    top, boundaries, rows, table, states, generations, state, workspace, *, block_size, dcp=None, on_misses_ready=None
+):
+    from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
+        prepare_resident_sharded_union_,
+        prepare_sorted_resident_cache_fused_,
+    )
+
+    mtp = top.shape[0] // table.shape[0]
+    prepare_resident_sharded_union_(top, boundaries, rows, states, generations, state, workspace, mtp=mtp, dcp=dcp)
+    return top, *prepare_sorted_resident_cache_fused_(
+        top,
+        table,
+        states,
+        generations,
+        state,
+        workspace,
+        block_size=block_size,
+        dcp=dcp,
+        on_misses_ready=on_misses_ready,
+    )
+
+
+def _shard_order(tokens, shards):
+    return sorted(set(tokens), key=lambda token: (token % shards, token))
+
+
 def test_ring_plan_exact_wide_token_ids():
     pytest.importorskip("torch_npu")
     from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
         allocate_sorted_resident_state,
         allocate_sorted_resident_workspace,
-        prepare_ring_resident_cache_,
     )
     from vllm_ascend.utils import enable_custom_op
 
@@ -32,13 +58,14 @@ def test_ring_plan_exact_wide_token_ids():
     bounds = torch.full_like(rows, 2**31 - 1)
     table = torch.ones((1, 1), dtype=torch.int32, device=device)
     for expected_count in (len(tokens), 0):
-        top, misses, counts, _ = prepare_ring_resident_cache_(
+        top, misses, counts, _ = _plan(
             raw.to(device), bounds, rows, table, rows[:1], rows[:1].long(), state, work, block_size=128
         )
         assert int(counts.cpu()[0]) == expected_count
+        order = _shard_order(tokens, work.shard_packed.shape[1])
         if expected_count:
-            assert misses[0, :expected_count].cpu().tolist() == tokens
-        forward = list(range(len(tokens)))
+            assert misses[0, :expected_count].cpu().tolist() == order
+        forward = [order.index(token) for token in tokens]
         assert top[:, 0, : len(tokens)].cpu().tolist() == [forward, forward[::-1]]
 
 
@@ -52,7 +79,6 @@ def test_ring_graph_kv_parity(world, rank):
         ResidentDcpLayout,
         allocate_sorted_resident_state,
         allocate_sorted_resident_workspace,
-        prepare_ring_resident_cache_,
     )
 
     sys.path.insert(0, str(ROOT / "tools"))
@@ -91,11 +117,11 @@ def test_ring_graph_kv_parity(world, rank):
 
         def enqueue():
             top.copy_(raw)
-            _, ids, n, slots = prepare_ring_resident_cache_(
+            _, ids, n, slots = _plan(
                 top,
                 boundaries,
                 rows,
-                table,
+                table[:, :1],  # Each request supplies its first contiguous block, with the original row stride.
                 states,
                 generations,
                 state,
@@ -128,23 +154,29 @@ def test_ring_graph_kv_parity(world, rank):
             torch.npu.synchronize()
             header = workspace.miss_counts.cpu()
             remapped = top.cpu().view(lanes, mtp, k)
-            metadata = state.tokens.cpu().view(-1, cap)
+            metadata, state_slots, state_counts = state.tokens.cpu(), state.slots.cpu(), state.counts.cpu()
+            device_misses = workspace.miss_tokens.cpu()
+            device_targets = workspace.target_slots.cpu()
+            shards = metadata.shape[1]
             expected_ranges = 0
             for lane in range(lanes):
                 prior = cursor[lane]
                 eligible_slots = ((prior + width + j) % cap for j in range(width))
                 good = {tags[lane][s]: s for s in eligible_slots if tags[lane][s] >= 0}
-                misses = 0
-                for q in range(mtp):
-                    source = input_rows[lane * mtp + q].long()
-                    source = source[source // block % world == rank]
-                    slots = []
-                    for token in source.tolist():
-                        if token not in good:
-                            slot = (prior + misses) % cap
-                            good[token], tags[lane][slot] = slot, token
-                            misses += 1
-                        slots.append(good[token])
+                per_query = [
+                    [t for t in input_rows[lane * mtp + q].tolist() if t // block % world == rank] for q in range(mtp)
+                ]
+                new = _shard_order((t for query in per_query for t in query if t not in good), shards)
+                misses = len(new)
+                assert device_misses[lane, :misses].tolist() == new
+                appended = [(prior + i) % cap for i in range(misses)]
+                assert device_targets[lane, :misses].tolist() == [block + lane * cap + s for s in appended]
+                for token, slot in zip(new, appended, strict=True):
+                    good[token], tags[lane][slot] = slot, token
+                for q, query in enumerate(per_query):
+                    query = _shard_order(query, shards) if world > 1 else query
+                    source = torch.tensor(query, dtype=torch.long)
+                    slots = [good[token] for token in query]
                     assert remapped[lane, q, : len(slots)].tolist() == slots
                     assert remapped[lane, q, len(slots) :].eq(-1).all()
                     if layout is not None:
@@ -156,11 +188,26 @@ def test_ring_graph_kv_parity(world, rank):
                             expected = _row_signature(w, source, lane, layer, plane)
                             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 assert header[lane, :4].tolist() == [misses, prior, 1 + lane * cap // block, block]
-                appended = (torch.arange(misses) + prior) % cap
-                assert metadata[lane, appended].tolist() == [tags[lane][i] for i in appended.tolist()]
                 wraps += prior + misses > cap
                 expected_ranges += 2 * (1 + (prior + misses > cap)) if misses else 0
                 cursor[lane] = (prior + misses) % cap
+                assert state.generations[lane, 1].item() == cursor[lane]
+                readable = {(cursor[lane] - width + j) % cap for j in range(width)}
+                for shard in range(shards):
+                    expected = sorted(
+                        (tags[lane][slot], slot)
+                        for slot in readable
+                        if tags[lane][slot] >= 0 and tags[lane][slot] % shards == shard
+                    )
+                    count = int(state_counts[lane, shard, 0])
+                    actual = list(
+                        zip(
+                            metadata[lane, shard, :count].tolist(),
+                            state_slots[lane, shard, :count].tolist(),
+                            strict=True,
+                        )
+                    )
+                    assert actual == expected
             assert group.host_dma.job.dma_ranges() == [expected_ranges] * 3
             id_bytes, worker_download_us = group.host_dma.job.miss_id_d2h()
             assert id_bytes == int(header[:, 0].sum()) * raw.element_size()

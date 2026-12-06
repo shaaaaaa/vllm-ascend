@@ -200,13 +200,9 @@ def allocate_sorted_resident_state(
     shard_count = _resolve_resident_shard_count(mtp, shard_count)
     scratch_capacity = mtp * INDEX_TOPK
     state_rows = state_capacity + max_active_requests
-    # Type 3 stores one token tag per physical KV slot. generations[:, 1:3]
-    # hold the next write offset and the number of valid tags in the readable half.
-    state_shape = (
-        (state_rows, 1, 2 * scratch_capacity)
-        if ring
-        else (state_rows, shard_count, scratch_capacity)
-    )
+    # The sorted index covers at most one top-k union, including in ring mode.
+    # Ring slots are physical offsets in [0, 2 * scratch_capacity).
+    state_shape = (state_rows, shard_count, scratch_capacity)
     return SortedResidentState(
         tokens=torch.empty(
             state_shape,
@@ -214,12 +210,12 @@ def allocate_sorted_resident_state(
             device=device,
         ),
         slots=torch.empty(
-            (state_rows, 1, 1) if ring else state_shape,
+            state_shape,
             dtype=torch.int16,
             device=device,
         ),
         counts=torch.zeros(
-            (state_rows, 1, 1) if ring else (state_rows, shard_count, RESIDENT_COUNT_CACHELINE_INTS),
+            (state_rows, shard_count, RESIDENT_COUNT_CACHELINE_INTS),
             dtype=torch.int32,
             device=device,
         ),
@@ -242,26 +238,25 @@ def allocate_sorted_resident_workspace(
     shard_count: int | None = None,
     ring: bool = False,
 ) -> SortedResidentWorkspace:
-    """Allocate fixed-address workspaces for MTP=1 or MTP=2."""
+    """Allocate the common fixed-address planner workspace for linear and circular KV slots."""
     if request_count <= 0:
         raise ValueError("request count must be positive")
     shard_count = _resolve_resident_shard_count(mtp, shard_count)
     capacity = mtp * INDEX_TOPK
     shard_shape = (request_count, shard_count, capacity)
-    sorted_table_shape = (request_count, 1, 1) if ring else shard_shape
     count_shape = (
         request_count,
         shard_count,
         RESIDENT_COUNT_CACHELINE_INTS,
     )
     return SortedResidentWorkspace(
-        shard_packed=torch.empty(sorted_table_shape, dtype=torch.int32, device=device),
+        shard_packed=torch.empty(shard_shape, dtype=torch.int32, device=device),
         shard_mapping=torch.empty(shard_shape, dtype=torch.int16, device=device),
         shard_counts=torch.zeros(count_shape, dtype=torch.int32, device=device),
         prior_slots=torch.empty(shard_shape, dtype=torch.int16, device=device),
-        shard_miss_tokens=torch.empty(sorted_table_shape, dtype=torch.int32, device=device),
-        shard_miss_positions=torch.empty(sorted_table_shape, dtype=torch.int16, device=device),
-        shard_evictable_slots=torch.empty(sorted_table_shape, dtype=torch.int16, device=device),
+        shard_miss_tokens=torch.empty(shard_shape, dtype=torch.int32, device=device),
+        shard_miss_positions=torch.empty(shard_shape, dtype=torch.int16, device=device),
+        shard_evictable_slots=torch.empty(shard_shape, dtype=torch.int16, device=device),
         miss_tokens=torch.empty(
             (request_count, capacity),
             dtype=torch.int32,
@@ -302,47 +297,6 @@ def sorted_resident_workspace_prefix(
         miss_counts=workspace.miss_counts[:request_count],
         target_slots=workspace.target_slots[:request_count],
     )
-
-
-def prepare_ring_resident_cache_(
-    topk,
-    boundaries,
-    row_requests,
-    block_table,
-    state_indices,
-    generations,
-    state,
-    workspace,
-    *,
-    block_size,
-    dcp=None,
-    on_misses_ready=None,
-):
-    """One fixed-shape plan shared by the indexer and all its consumers."""
-    torch.ops._C_ascend.npu_dsa_ring_plan_.offset(
-        topk,
-        boundaries,
-        row_requests,
-        block_table,
-        state_indices,
-        generations,
-        state.tokens,
-        state.generations,
-        workspace.miss_tokens,
-        workspace.miss_counts,
-        workspace.target_slots,
-        None if dcp is None else dcp.live_origins,
-        None if dcp is None else dcp.selected_counts,
-        block_size,
-        state.dummy_state_base,
-        1 if dcp is None else dcp.world_size,
-        0 if dcp is None else dcp.rank,
-        [workspace.shard_mapping, workspace.shard_counts, workspace.prior_slots],
-    )
-    payload = workspace.miss_tokens, workspace.miss_counts[:, 0], workspace.target_slots
-    if on_misses_ready is not None:
-        on_misses_ready(*payload, ring_header=workspace.miss_counts)
-    return topk, *payload
 
 
 def prepare_resident_sharded_union_(
@@ -554,13 +508,18 @@ def prepare_sorted_resident_cache_fused_(
         workspace,
     )
     payload = workspace.miss_tokens, workspace.miss_counts[:, 0], workspace.target_slots
+    if state.ring:
+        op = partial(op, circular=True)
     if on_misses_ready is None:
         _run_sorted_resident_plan_(op, *args, block_size=block_size)
     else:
         # Finalize writes all three frozen inputs for the DMA FIFO. The update
         # remaps top-k and publishes membership while the worker fetches KV.
         _run_sorted_resident_plan_(partial(op, phase=1), *args, block_size=block_size)
-        on_misses_ready(*payload)
+        if state.ring:
+            on_misses_ready(*payload, ring_header=workspace.miss_counts)
+        else:
+            on_misses_ready(*payload)
         _run_sorted_resident_plan_(partial(op, phase=2), *args, block_size=block_size)
     return payload
 

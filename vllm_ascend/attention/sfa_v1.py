@@ -88,7 +88,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache im
     allocate_sorted_resident_workspace,
     configure_resident_kernels,
     prepare_resident_sharded_union_,
-    prepare_ring_resident_cache_,
     prepare_sorted_resident_cache_fused_,
     resident_shard_count,
     sorted_resident_workspace_prefix,
@@ -3694,12 +3693,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             # The custom-op arguments are authoritative, including under
             # functionalization; never mutate a hidden replacement buffer.
             state, workspace = self.shared_resident_plan.planner_storage(resident_writes, request_count)
-        if state.ring:
-            return prepare_ring_resident_cache_(
-                topk_indices, split_boundary, row_req_indices, request_block_table,
-                request_state_indices, request_state_generations, state, workspace,
-                block_size=self.block_size, dcp=dcp, on_misses_ready=on_misses_ready,
-            )
         prepare_resident_sharded_union_(
             topk_indices,
             split_boundary,

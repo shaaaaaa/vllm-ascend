@@ -2,56 +2,62 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
+    ResidentDcpLayout,
     allocate_sorted_resident_state,
     allocate_sorted_resident_workspace,
-    prepare_ring_resident_cache_,
+    prepare_resident_sharded_union_,
+    prepare_sorted_resident_cache_fused_,
     resident_shard_count,
     sorted_resident_workspace_prefix,
 )
 
 
 @pytest.mark.parametrize("publish", [False, True])
-def test_ring_publishes_once_with_physical_slot_tags(monkeypatch, publish):
-    from types import SimpleNamespace
-
+@pytest.mark.parametrize("mode", ["position", "membership", "dcp"])
+def test_ring_uses_original_union_and_publishes_its_miss_ids(monkeypatch, mode, publish):
     cpu = torch.device("cpu")
     state = allocate_sorted_resident_state(1, 1, 2, device=cpu, ring=True)
-    work = allocate_sorted_resident_workspace(1, 2, device=cpu, ring=True)
-    width, shards = 4096, 8
-    assert state.tokens.shape == (2, 1, 2 * width)
-    assert state.slots.shape == state.counts.shape == (2, 1, 1)
-    assert work.shard_packed.shape == (1, 1, 1)
-    assert work.shard_mapping.shape == (1, shards, width)
+    work = allocate_sorted_resident_workspace(1, 2, device=cpu)
+    top = torch.zeros((2, 1, 2048), dtype=torch.int32)
+    rows = torch.zeros(2, dtype=torch.int32)
+    table = rows[:1].reshape(1, 1)
+    dcp = ResidentDcpLayout(4, 2, rows[:1], torch.zeros((2, 16), dtype=torch.int32)) if mode == "dcp" else None
     calls = []
 
-    def op(*args):
-        assert args[6] is state.tokens
-        expected = (work.shard_mapping, work.shard_counts, work.prior_slots)
-        assert all(a is b for a, b in zip(args[-1], expected, strict=True))
-        calls.append("misses")
+    def union(*args, **kwargs):
+        assert args[8] is state.tokens and args[9] is state.slots
+        assert args[13] is work.shard_miss_tokens and args[14] is work.shard_miss_positions
+        assert kwargs == ({"dcp_size": 4, "dcp_rank": 2} if dcp is not None else {})
+        calls.append("union")
+
+    def plan(*args, circular, phase=0, **kwargs):
+        assert circular and args[12] is work.shard_miss_tokens
+        assert args[15] is work.miss_tokens and args[16] is work.miss_counts
+        calls.append(phase)
 
     def ready(ids, counts, slots, *, ring_header):
         assert ids is work.miss_tokens and slots is work.target_slots
         assert ring_header is work.miss_counts and counts.data_ptr() == ring_header.data_ptr()
         calls.append("dma")
 
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_dsa_ring_plan_", SimpleNamespace(offset=op), raising=False)
-    topk = torch.empty((2, 1, 2048), dtype=torch.int32)
-    rows = torch.zeros(2, dtype=torch.int32)
-    result = prepare_ring_resident_cache_(
-        topk,
-        rows,
-        rows,
-        rows.view(1, 2),
+    union_name = {"position": "sharded", "membership": "membership", "dcp": "dcp"}[mode]
+    plan_name = {"position": "sorted", "membership": "membership", "dcp": "dcp"}[mode]
+    monkeypatch.setattr(torch.ops._C_ascend, f"npu_dsa_resident_{union_name}_union_", union, raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, f"npu_dsa_resident_{plan_name}_plan_", plan, raising=False)
+    options = {"dcp": dcp, "query_membership": mode == "membership"}
+    prepare_resident_sharded_union_(top, rows, rows, rows[:1], rows[:1].long(), state, work, mtp=2, **options)
+    prepare_sorted_resident_cache_fused_(
+        top,
+        table,
         rows[:1],
         rows[:1].long(),
         state,
         work,
         block_size=128,
         on_misses_ready=ready if publish else None,
+        **options,
     )
-    assert result[0] is topk
-    assert calls == (["misses", "dma"] if publish else ["misses"])
+    assert calls == (["union", 1, "dma", 2] if publish else ["union", 0])
 
 
 @pytest.mark.parametrize(

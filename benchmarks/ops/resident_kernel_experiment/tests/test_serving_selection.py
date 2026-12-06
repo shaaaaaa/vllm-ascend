@@ -133,7 +133,8 @@ def test_configuration_failure_is_not_cached(monkeypatch):
 
 
 @pytest.mark.parametrize("resident,shared", [(False, False), (False, True), (True, False), (True, True)])
-def test_ascend_startup_selection_precedes_deferred_allocation(resident, shared):
+@pytest.mark.parametrize("prefetch_type", [0, 3])
+def test_ascend_startup_selection_precedes_deferred_allocation(resident, shared, prefetch_type):
     """Exercise the actual merged constructor section, including shared deferral."""
     import ast
     from types import SimpleNamespace
@@ -158,11 +159,13 @@ def test_ascend_startup_selection_precedes_deferred_allocation(resident, shared)
     impl = SimpleNamespace(
         dsa_resident_cache=resident,
         index_cache_enabled=True,
+        skip_topk=False,
         layer_name="model.layers.0",
         initialize_sorted_resident_cache=lambda: events.append("allocate"),
     )
     ns = dict(self=impl, configure_resident_kernels=configure,
-              envs=SimpleNamespace(VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN=shared),
+              envs=SimpleNamespace(VLLM_ASCEND_SFA_SHARED_RESIDENT_PLAN=shared,
+                                   VLLM_ASCEND_SFA_COPY_MAX_AIV_CORES=20, VLLM_ASCEND_SFA_PREFETCH_TYPE=prefetch_type),
               hf_text_config=SimpleNamespace(num_hidden_layers=2), hf_config=None,
               parse_layer_idx=lambda _: 0)
     tree = ast.parse("from __future__ import annotations")
@@ -170,4 +173,5 @@ def test_ascend_startup_selection_precedes_deferred_allocation(resident, shared)
     exec(compile(ast.fix_missing_locations(tree), str(source), "exec"), ns)
     assert events == (["configure"] if resident else []) + ([] if shared else ["allocate"])
     assert impl.shared_resident_candidate == shared
+    assert impl.sfa_prefetch_type == prefetch_type
     assert impl._resident_query_membership is resident

@@ -70,8 +70,6 @@ set(VLLM_ASCEND_CUSTOM_OP_EXCLUDE_310P
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/prepare_sparse_indices_staged.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/resident_sorted_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/resident_sorted_cache_coordinated.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/dsa_ring_plan.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/dsa_ring_index.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/mla_preprocess/op_kernel/mla_preprocess_kernel.cpp
 )
 
@@ -94,8 +92,8 @@ endif()
 if(NOT SOC_VERSION MATCHES "ascend310p.*")
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/resident_exact.cmake)
     list(APPEND VLLM_ASCEND_CUSTOM_OP ${RESIDENT_EXACT_SOURCE} ${RESIDENT_MEMBERSHIP_SOURCE}
-        ${RESIDENT_DCP_SOURCE} ${RESIDENT_DCP_FREE_SLOTS_SOURCE} ${RESIDENT_RING_SOURCE})
-    set_property(SOURCE csrc/torch_binding.cpp APPEND PROPERTY COMPILE_DEFINITIONS VLLM_ASCEND_HAS_DCP_FREE_SLOTS VLLM_ASCEND_HAS_RING_PLAN)
+        ${RESIDENT_DCP_SOURCE} ${RESIDENT_DCP_FREE_SLOTS_SOURCE})
+    set_property(SOURCE csrc/torch_binding.cpp APPEND PROPERTY COMPILE_DEFINITIONS VLLM_ASCEND_HAS_DCP_FREE_SLOTS)
 endif()
 
 ascendc_library(vllm_ascend_kernels SHARED

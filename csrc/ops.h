@@ -330,7 +330,7 @@ namespace vllm_ascend {
     uint32_t block_table_width,
     uint32_t block_size,
     uint32_t core_count, uint32_t dcp_bits, uint32_t dcp_rank,
-    void* live_origins, void* selected_counts, uint32_t phase);
+    void* live_origins, void* selected_counts, uint32_t phase, bool circular);
 
   extern void dsa_resident_sorted_plan_no_remap_impl(
     void* stream,
@@ -366,7 +366,7 @@ namespace vllm_ascend {
     uint32_t block_table_width,
     uint32_t block_size,
     uint32_t core_count, uint32_t dcp_bits, uint32_t dcp_rank,
-    void* live_origins, void* selected_counts, uint32_t phase);
+    void* live_origins, void* selected_counts, uint32_t phase, bool circular);
 
   extern void dsa_resident_finalize_coordinator_impl(
     void* stream,
