@@ -77,12 +77,13 @@ per latent layer, with `C = MTP query rows * index_topk`. Each shared-indexer
 group on each rank keeps its own cursor. Only the half outside the circular
 interval `[p, p+C)` provides hits. The planner deduplicates the remaining
 historical tokens across the MTP rows. Miss `i` gets scratch position
-`(p+i) % (2*C)`. The planner appends the miss token IDs themselves to its ring
-of slot tags and advances `p` by the miss count. Zero misses leave the cursor in place.
-The captured graph downloads the per-request headers and source handles. A CPU
-worker reads each count and downloads just that request's valid int32 miss IDs on
-its own DMA stream. For 128 total misses across 16 requests this is 512 bytes of
-IDs per group. The worker packs K and PE in the same order. A request with misses emits
+`(p+i) % (2*C)`. The planner advances `p` by the miss count and updates the
+sorted token-to-slot index for the next readable half.
+On every replay the captured graph downloads the full int32 miss-ID buffer once
+per shared-indexer group, followed by the per-request headers and source handles.
+With 16 request lanes and 4096 IDs per lane the ID transfer is 256 KiB, including
+on a zero-miss replay. The CPU worker uses each request's miss count to pack only
+its valid K and PE rows for all three layers. A request with misses emits
 one range per K/PE plane, or two per plane on wrap. The CPU worker batches
 the requests' ranges for each layer and writes directly to that layer's final
 KV slots. The graph logs `indexer_copy=sfa_copy shared_copy=host_dma_ring`.

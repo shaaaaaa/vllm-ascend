@@ -210,10 +210,10 @@ def test_ring_graph_kv_parity(world, rank):
                     assert actual == expected
             assert group.host_dma.job.dma_ranges() == [expected_ranges] * 3
             id_bytes, worker_download_us = group.host_dma.job.miss_id_d2h()
-            assert id_bytes == int(header[:, 0].sum()) * raw.element_size()
-            assert worker_download_us >= 0
+            assert id_bytes == workspace.miss_tokens.numel() * workspace.miss_tokens.element_size()
+            assert worker_download_us == 0
             if step == 1:
-                assert (expected_ranges, id_bytes, worker_download_us) == (0, 0, 0)
+                assert expected_ranges == 0
         if world == 1:
             assert wraps > 0
     finally:
