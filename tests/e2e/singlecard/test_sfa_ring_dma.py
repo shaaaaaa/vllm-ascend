@@ -38,6 +38,25 @@ def _shard_order(tokens, shards):
     return sorted(set(tokens), key=lambda token: (token % shards, token))
 
 
+@pytest.mark.parametrize("planner", ["sorted", "membership", "dcp"])
+def test_resident_plan_meta_registration(planner):
+    pytest.importorskip("torch_npu")
+    from vllm_ascend import vllm_ascend_C  # noqa: F401
+
+    op = getattr(torch.ops._C_ascend, f"npu_dsa_resident_{planner}_plan_").default
+    tensors = {
+        arg.name: torch.empty(0, device="meta", dtype=torch.int32)
+        for arg in op._schema.arguments
+        if arg.type.kind() == "TensorType"
+    }
+    miss_counts = torch.empty((1, 16), device="meta", dtype=torch.int32)
+    args = dict(tensors, miss_counts=miss_counts, block_size=128, dummy_state_base=1)
+    if planner == "dcp":
+        args.update(fused_remap=True, dcp_size=4, dcp_rank=0)
+    for options in ({}, {"phase": 1, "circular": True}, {"phase": 2, "circular": True}):
+        assert op(**args, **options)._cdata == miss_counts._cdata
+
+
 def test_ring_plan_exact_wide_token_ids():
     pytest.importorskip("torch_npu")
     from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
