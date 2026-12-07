@@ -21,6 +21,37 @@ from test_sfa_row_layout_cache import common as row_common
 from torch.utils._python_dispatch import TorchDispatchMode
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_ring_signature_tracks_row_replacement_and_survives_tail_append():
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+    ns = dict(np=np, torch=torch, get_pcp_group=lambda: group, get_dcp_group=lambda: group)
+    definitions(ROOT.parent / "vllm/vllm/v1/utils.py", {"CpuGpuBuffer"}, ns)
+    definitions(ROOT / "vllm_ascend/worker/block_table.py", {"BlockTable"}, ns)
+    table = ns["BlockTable"](128, 2, 12, 16, False, torch.device("cpu"), [128])
+    table.add_row([11, 12, 13], 0)
+    table.add_row([21, 22, 23], 1)
+    original = table.ring_scratch_signature(0, 3, "first")
+    table.append_row([71, 99], 0)
+    table.commit_block_table(2)
+    assert table.ring_scratch_signature(0, 3, "first") is original
+    table.swap_row(0, 1)
+    assert table.ring_scratch_signature(0, 3, "second") == (21, 22, 23)
+    table.move_row(0, 1)
+    assert table.ring_scratch_signature(1, 3, "moved") == (21, 22, 23)
+    table.add_row([11, 12], 0)
+    with pytest.raises(RuntimeError, match="fragmented"):
+        table.ring_scratch_signature(0, 3, "restarted")
+    table.append_row([13], 0)
+    assert table.ring_scratch_signature(0, 3, "restarted") == original
+    table.block_table.np[0, 2] = 15
+    table.commit_block_table(2, force=True)
+    with pytest.raises(RuntimeError, match="fragmented"):
+        table.ring_scratch_signature(0, 3, "restarted")
+    table.clear()
+    assert not table._ring_signatures and table.block_table.cpu.eq(0).all() and table.block_table.gpu.eq(0).all()
+
+
 KERNEL = ROOT / "vllm_ascend/ops/triton/spec_decode/async_mtp.py"
 RUNNER = ROOT / "vllm_ascend/worker/sfa_async_mtp.py"
 

@@ -3,7 +3,9 @@
 """Managed source tables with real transfer math and allocator ownership."""
 
 import ast
+import sys
 import weakref
+from dataclasses import dataclass
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -180,6 +182,76 @@ def test_finish_keeps_only_identity_history_not_sources_or_allocations(managed):
     new = a.source(a.owner(), ptr=3000)
     a.bind([new], ["old"])
     assert a.transfers[0].ptrs[0, 0] == 3000
+
+
+def test_ring_binds_all_captured_device_readers_and_publishes_only_changed_sources(managed, monkeypatch):
+    a = managed
+    a.graph.clear()
+    a.context.staged_sfa_graph_dummy_run = True
+    path = ROOT.parent / "LMCache-Ascend/lmcache_ascend/v1/npu_connector/host_dma.py"
+    dma = load_module(path, "tested_ring_host_dma", monkeypatch)
+    snapshots = []
+    native = NS(publish=lambda stage: snapshots.append(stage.clone()))
+    monkeypatch.setitem(sys.modules, "lmcache_ascend", NS(c_ops=NS(HostDmaSourceTable=lambda *args: native)))
+    pool = dma.HostDmaPool(1, ring=True)
+    a.graph.retrieval_overlap = NS(dma_pool=pool, ring_dma=True, clear=pool.clear, stream=None)
+    # One of the registered DMA layers also reads device tables on another key.
+    extra = type(a.transfers[0])(
+        (torch.zeros(2, 16, 1, 8), torch.zeros(2, 16, 1, 2)),
+        torch.zeros(4, 4, dtype=torch.int32), 256, 1024, request_capacity=4
+    )
+    transfers = (*a.transfers, extra)
+    a.graph.register_transfers(4, transfers)
+    pool.register_sources(4, ((1, transfers[1]), (2, extra)))
+    a.graph.run(lambda: "host path")
+
+    @dataclass(frozen=True)
+    class SecondKey(Key):
+        variant: int = 1
+
+    a.context.staged_sfa_graph_key = SecondKey(4)
+    extra.load.__globals__["sparse_graph_kv_transfer"] = Mock()
+    selected = torch.zeros(4, 1, dtype=torch.int32)
+    a.graph.run(lambda: extra.load(selected, selected[:, 0], selected))
+    a.graph.seal((Key(4), SecondKey(4)))
+    a.context.staged_sfa_graph_dummy_run = False
+    assert a.graph._device_source_layers[4] == ((0, transfers[0]), (2, extra))
+    assert all(t.valid_tokens is transfers[0].valid_tokens for t in transfers)
+    for t in transfers:
+        monkeypatch.setattr(t, "bind_batch", Mock(wraps=t.bind_batch))
+    table = pool.source_tables[4]
+
+    def source(pointer):
+        value = a.source(a.owner(), ptr=pointer)
+        value.layers = (*value.layers, value.layers[0])
+        value.host_dma_pointer_loader = Mock(return_value=torch.full((3, 1), pointer, dtype=torch.int64))
+        value.physical_chunk_token_counts, value.host_dma_descriptors = (), None
+        return value
+
+    first, second = source(1000), source(2000)
+    a.bind([first, second])
+    stage = table.last_upload
+    assert a.graph.source_bindings[4].host_dma_staging is None
+    assert a.bind([first, second]) is False and len(snapshots) == 1
+    a.bind([second, first])
+    a.bind([first])
+    assert table.last_upload is stage and len(snapshots) == 3
+    torch.testing.assert_close(snapshots[0][:, [1, 0]], snapshots[1][:, :2])
+    torch.testing.assert_close(snapshots[0][:, 0], snapshots[2][:, 0])
+    assert snapshots[2][:, 1:].eq(0).all()
+    transfers[1].bind_batch.assert_not_called()
+    assert transfers[1].ptrs.eq(0).all()
+    assert transfers[0].bind_batch.call_args.kwargs["bind_limits"]
+    assert not extra.bind_batch.call_args.kwargs["bind_limits"]
+    assert extra.ptrs[0, 0] == 1000 and extra.ptrs[:, 4:].eq(0).all()
+    assert extra.valid_tokens.flatten().tolist() == [256, 0, 0, 0]
+    bad = source(3000)
+    bad.layers[1].chunk_ptrs_npu = torch.zeros(1, dtype=torch.float32)
+    with pytest.raises(ValueError, match="contiguous int64"):
+        a.bind([second, bad])
+    torch.testing.assert_close(stage, snapshots[-1])
+    a.bind([second])
+    assert extra.ptrs[0, 0] == 2000 and len(snapshots) == 4
 
 
 def test_idle_binding_clears_sources_but_preserves_inflight_owners(managed):

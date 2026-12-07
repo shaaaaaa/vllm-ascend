@@ -1079,19 +1079,22 @@ def feeder_id_payload(downloads, layers, marker):
     for i, t in enumerate(downloads, 1):
         total += t.size
         ends[total] = i
-    # GLM type 3 exports 16 int32 header words and one 64-bit handle per
-    # lane/layer. The full miss table has MTP (1 or 2) x 2048 int32 entries.
+    # The CPU-resident source table leaves only full IDs and the 16-word
+    # header. Earlier captures also downloaded one handle per lane/layer.
     matches = []
-    for width in (0, 2048, 4096):
-        lanes, remainder = divmod(total, width * 4 + 64 + layers * 8)
-        ids = lanes * width * 4
-        if (
-            lanes
-            and not remainder
-            and ids in ends
-            and all(ids + lanes * (64 + layer * 8) in ends for layer in range(layers + 1))
-        ):
-            matches.append(("full" if width else "prefix", downloads[: ends[ids]]))
+    for handles in (layers, 0):
+        widths = (0, 2048, 4096) if handles else (2048, 4096)
+        for width in widths:
+            lanes, remainder = divmod(total, width * 4 + 64 + handles * 8)
+            ids = lanes * width * 4
+            if (
+                lanes
+                and not remainder
+                and ids in ends
+                and all(ids + lanes * (64 + layer * 8) in ends for layer in range(handles + 1))
+            ):
+                protocol = "full" if width else "prefix"
+                matches.append((protocol if handles else "full_cpu_sources", downloads[: ends[ids]]))
     return matches[0] if len(matches) == 1 else (None, None)
 
 
@@ -1142,7 +1145,7 @@ def ring_feeder(rep, rows, lane, layer_groups):
     return groups
 
 
-def ring_packets(rows, acks, metadata_end):
+def ring_packets(rows, acks, metadata_end, *, known_worker=False):
     """Identify layer publications independently of the mixed ID/KV burst before A."""
     packets, burst = [], []
     for task in rows:
@@ -1163,6 +1166,9 @@ def ring_packets(rows, acks, metadata_end):
                 return None
             packets.append((burst, task))
             burst = []
+    if known_worker and len(packets) == 1 and not packets[0][0] and not burst:
+        # A single final ready value releases all GE waits in an empty group.
+        return packets * len(acks)
     return packets if len(packets) == len(acks) and not burst else None
 
 
@@ -1248,7 +1254,9 @@ def ring_stages(rep, tracks, known, worker_calls=None, known_id_mode=None):
         # before membership update, so the finalize end is the DMA-ready anchor.
         planners = {bisect.bisect_left(rep.sfa_times, t.start): t for t in rep.main if t.op == "resident_finalize"}
     rings.group_count = len(jobs)
-    for downloads, acks, feeder_mode, full_ids in jobs:
+    for downloads, acks, protocol, full_ids in jobs:
+        cpu_sources = protocol == "full_cpu_sources"
+        feeder_mode = "full" if cpu_sources else protocol
         rings.metadata.extend(downloads)
         rings.records.update((layer, addr) for layer, _, addr in acks)
         early = max(t.end for t in downloads)
@@ -1264,7 +1272,12 @@ def ring_stages(rep, tracks, known, worker_calls=None, known_id_mode=None):
         for lane, track in tracks.items():
             if lane in (side, rep.stream) or (len(established) == 1 and lane not in established):
                 continue
-            packets = ring_packets(track.inside(early - SKEW_NS, late + SKEW_NS), acks, early)
+            packets = ring_packets(
+                track.inside(early - SKEW_NS, late + SKEW_NS),
+                acks,
+                early,
+                known_worker=cpu_sources and established == {lane},
+            )
             if packets is not None:
                 candidates.append((lane, packets))
         if len(candidates) != 1:

@@ -20,7 +20,6 @@ def builder():
         "np": np,
         "torch": torch,
         "AscendAttentionState": SimpleNamespace(DecodeOnly="decode", SpecDecoding="spec"),
-        "envs": SimpleNamespace(VLLM_ASCEND_MTP_DW_DEEP_DIAG=False),
         "get_cos_and_sin_mla": lambda pos, _: (pos[:, None], pos[:, None]),
         "staged_sfa_connector_supports_sparse_load": lambda: True,
     }
@@ -31,6 +30,8 @@ def builder():
     definitions(PATH, {"build"}, namespace, class_name="AscendSFAMetadataBuilder")
     result = type("RealRowBuilder", (), {"build": namespace["build"]})()
     result.dsa_shrink_latent, result.decode_threshold, result.scratch_capacity = 2, 2, 16
+    result.decode_ring_scratch = False
+    result.decode_scratch_capacity = result.scratch_capacity
     result._dsa_max_num_rows, result._dsa_max_num_reqs = 32, 8
     result.enable_dsa_cp = False
     result.dsa_cp_decoder = False
@@ -176,9 +177,9 @@ def test_cache_matches_fresh_build_across_layout_switches(full_graph):
                     torch.testing.assert_close(value, expected_fields[name], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("path", ["prefill", "cold", "wide", "diagnostic"])
+@pytest.mark.parametrize("path", ["prefill", "cold", "wide", "other_attention_state"])
 def test_noneligible_layouts_keep_rebuilding(path):
-    subject, namespace = builder()
+    subject, _ = builder()
     item = common()
     subject.build(0, item)
     if path == "prefill":
@@ -189,14 +190,12 @@ def test_noneligible_layouts_keep_rebuilding(path):
     elif path == "wide":
         item = common((3, 1, 1))
     else:
-        namespace["envs"].VLLM_ASCEND_MTP_DW_DEEP_DIAG = True
+        item.attn_state = "prefill"
     subject.build(0, item)
     versions = tuple(t._version for t in row_buffers(subject))
-    actual = subject.build(0, item)
+    subject.build(0, item)
     assert subject._dsa_general_layout_signature is None
     assert all(t._version > version for t, version in zip(row_buffers(subject), versions))
-    if path == "diagnostic":
-        assert actual.decode_current_positions_cpu[:4].tolist() == [1024, 2048, 2049, 3072]
 
 
 def test_legacy_native_boundary_writes_remain_consistent_on_cache_hit():

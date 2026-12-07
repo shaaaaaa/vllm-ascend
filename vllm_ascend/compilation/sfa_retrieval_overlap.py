@@ -448,7 +448,7 @@ class SharedRetrievalOverlap:
                 raise ValueError("host DMA requires MULTI_LAYER=1, MAIN_GATE=0, LOW_PRIORITY=0 and PIECES=1")
             from lmcache_ascend.v1.npu_connector.host_dma import HostDmaPool
 
-            self.dma_pool = HostDmaPool(pack_threads)
+            self.dma_pool = HostDmaPool(pack_threads, ring=True) if ring_dma else HostDmaPool(pack_threads)
         self.local_tp4 = local_tp4
         if self.pieces < 1:
             raise ValueError("VLLM_ASCEND_SFA_PREFETCH_PIECES must be positive")

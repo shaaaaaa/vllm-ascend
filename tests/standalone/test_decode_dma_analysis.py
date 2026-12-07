@@ -15,6 +15,23 @@ def event(name, pid, lane, start, duration, **args):
     return {"ph": "X", "pid": pid, "tid": lane, "name": name, "ts": start, "dur": duration, "args": args}
 
 
+@pytest.mark.parametrize("handles", [0, 3])
+def test_ring_metadata_with_cpu_or_downloaded_source_table(handles):
+    sizes = [131072, 131072, 1024] + [128] * handles
+    tasks = [full.Task(i, i + 1, 89, 47, i, "dma", "", size=size, direction="D2H") for i, size in enumerate(sizes)]
+    assert full.feeder_id_payload(tasks, 3, None) == ("full" if handles else "full_cpu_sources", tasks[:2])
+    assert full.feeder_id_payload(tasks + [tasks[0]], 3, None) == (None, None)
+
+
+def test_one_empty_ring_publication_covers_three_consumers_on_identified_worker():
+    ready = full.Task(11000, 12000, 89, 47, 2, "write", "")
+    acks = [(layer, 14000 + layer * 100, None) for layer in range(3)]
+    assert full.ring_packets([ready], acks, 10000) is None
+    assert full.ring_packets([ready], acks, 10000, known_worker=True) == [([], ready)] * 3
+    late = ready._replace(start=15500, end=16000)
+    assert full.ring_packets([late], acks, 10000, known_worker=True) is None
+
+
 @pytest.mark.parametrize("dispatch_id, linked", [(42, True), (43, False)])
 def test_replay_submitted_before_previous_target_finishes(tmp_path, dispatch_id, linked):
     rows = []

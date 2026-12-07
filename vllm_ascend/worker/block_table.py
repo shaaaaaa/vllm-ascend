@@ -83,6 +83,7 @@ class BlockTable:
         self.block_table = self._make_buffer(max_num_reqs * duplicate_size, logical_table_size, dtype=torch.int32)
         self._block_table_dirty = True
         self.num_blocks_per_row = np.zeros(max_num_reqs, dtype=np.int32)
+        self._ring_signatures: dict[int, tuple[int, ...]] = {}
         self.slot_mapping = self._make_buffer(
             self.max_num_batched_tokens + 2 * self.pcp_world_size * self.max_num_reqs, dtype=torch.int32
         )
@@ -109,17 +110,21 @@ class BlockTable:
         self._block_table_dirty = True
 
     def add_row(self, block_ids: list[int], row_idx: int) -> None:
+        self._ring_signatures.pop(row_idx, None)
         self.num_blocks_per_row[row_idx] = 0
         self._block_table_dirty = True
         self.append_row(block_ids, row_idx)
 
     def move_row(self, src: int, tgt: int) -> None:
+        self._ring_signatures.pop(tgt, None)
         num_blocks = self.num_blocks_per_row[src]
         self.block_table.np[tgt, :num_blocks] = self.block_table.np[src, :num_blocks]
         self.num_blocks_per_row[tgt] = num_blocks
         self._block_table_dirty = True
 
     def swap_row(self, src: int, tgt: int) -> None:
+        self._ring_signatures.pop(src, None)
+        self._ring_signatures.pop(tgt, None)
         num_blocks_src = self.num_blocks_per_row[src]
         num_blocks_tgt = self.num_blocks_per_row[tgt]
         self.num_blocks_per_row[src] = num_blocks_tgt
@@ -204,6 +209,9 @@ class BlockTable:
                 np.add(block_numbers * self.block_size, block_offsets, out=self.slot_mapping.np[: req_indices.shape[0]])
 
     def commit_block_table(self, num_reqs: int, force: bool = False) -> None:
+        if force:
+            # Startup/idle preparation can replace rows directly in the CPU buffer.
+            self._ring_signatures.clear()
         if not (force or self._block_table_dirty):
             return
         self.block_table.copy_to_gpu(num_reqs)
@@ -213,9 +221,25 @@ class BlockTable:
         self.slot_mapping.copy_to_gpu(num_tokens)
 
     def clear(self) -> None:
-        self.block_table.fill_(0)
+        self._ring_signatures.clear()
+        self.block_table.gpu.fill_(0)
         self.block_table.cpu.fill_(0)
         self._block_table_dirty = False
+
+    def ring_scratch_signature(self, row: int, blocks: int, request_id: str) -> tuple[int, ...]:
+        signature = self._ring_signatures.get(row)
+        if signature is None or len(signature) != blocks:
+            signature = tuple(map(int, self.block_table.np[row, :blocks]))
+            if (
+                self.num_blocks_per_row[row] < blocks
+                or not signature
+                or signature[0] <= 0
+                or signature != tuple(range(signature[0], signature[0] + blocks))
+            ):
+                raise RuntimeError(f"Circular KV scratch is fragmented for request {request_id}")
+            # append_row only writes after the complete, validated prefix.
+            self._ring_signatures[row] = signature
+        return signature
 
     def _convert_physical_to_logical_blocks(self, physical_blocks: np.ndarray) -> np.ndarray:
         """Convert physical block IDs to logical block IDs."""

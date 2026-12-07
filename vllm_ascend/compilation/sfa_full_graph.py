@@ -106,6 +106,7 @@ class SFAFullGraph:
         self.source_bindings: dict[int, SFASourceBinding] = {}
         self.source_binding_count = 0
         self._transfer_bundles: dict[int, tuple] = {}
+        self._device_source_layers: dict[int, tuple] = {}
         self._table_history: dict[int, tuple] = {}
         self._generation = 0
         self.retired_sources: list[SFASourceBinding] = []
@@ -128,6 +129,7 @@ class SFAFullGraph:
         self.replay_count = 0
         self.source_bindings.clear()
         self._transfer_bundles.clear()
+        self._device_source_layers.clear()
         self._table_history.clear()
         self.source_binding_count = 0
         self._generation += 1
@@ -190,6 +192,12 @@ class SFAFullGraph:
             )
         ):
             planner = None
+        elif getattr(self.retrieval_overlap, "ring_dma", False):
+            # A request has the same logical length at every layer. Establish
+            # this alias before any graph captures the bounds tensor's address.
+            for transfer in transfers[1:]:
+                if transfer.valid_tokens.device == first.valid_tokens.device:
+                    transfer.valid_tokens = first.valid_tokens
         self._transfer_bundles[capacity] = transfers, planner
 
     def get_transfers(self, capacity: int) -> tuple[Any, ...]:
@@ -266,11 +274,28 @@ class SFAFullGraph:
                 overlap = self.retrieval_overlap
                 pool = overlap.dma_pool if overlap is not None else None
                 table = pool.source_tables.get(capacity) if pool is not None else None
+                cpu_sources = getattr(table, "native", None) is not None
                 if table is not None:
-                    binding.host_dma_staging = table.prepare_upload(sources, lanes)
-                    table.upload(binding.host_dma_staging)
-                for layer_id, transfer in enumerate(bundle[0] if bundle is not None else transfers()):
-                    if table is not None:
+                    stage = table.prepare_upload(sources, lanes)
+                    if not cpu_sources:
+                        binding.host_dma_staging = stage
+                    table.upload(stage)
+                device_layers = self._device_source_layers.get(capacity)
+                if device_layers is None:
+                    device_layers = enumerate(bundle[0] if bundle is not None else transfers())
+                previous_limits = None
+                for layer_id, transfer in device_layers:
+                    if cpu_sources:
+                        limits = transfer.valid_tokens
+                        transfer.bind_batch(
+                            sources,
+                            layer_id,
+                            lanes=lanes,
+                            bind_host_dma=False,
+                            bind_limits=limits is not previous_limits,
+                        )
+                        previous_limits = limits
+                    elif table is not None:
                         transfer.bind_batch(sources, layer_id, lanes=lanes, bind_host_dma=False)
                     elif lanes is None:
                         transfer.bind_batch(sources, layer_id)
@@ -308,6 +333,18 @@ class SFAFullGraph:
         if self._stream is not None:
             torch.npu.synchronize()
             self._stream = None
+        overlap = self.retrieval_overlap
+        pool = getattr(overlap, "dma_pool", None)
+        if pool is not None:
+            for capacity, table in pool.source_tables.items():
+                if getattr(table, "native", None) is not None:
+                    # Include readers from every captured key sharing this capacity.
+                    # The host table validates its sources when constructing a descriptor.
+                    self._device_source_layers[capacity] = tuple(
+                        (i, t)
+                        for i, t in enumerate(self.get_transfers(capacity))
+                        if id(t) not in table.row_by_transfer or t.device_source_read
+                    )
         self.sealed = True
         return len(self.entries)
 

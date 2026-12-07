@@ -1107,14 +1107,14 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                         )
                     inactive_request_ids.append(request_ids[row])
                     continue
+                if not resident_compatible:
+                    continue
                 eligible_rows.append(row)
                 eligible_request_ids.append(request_ids[row])
-                signature = tuple(map(int, block_table.block_table.np[row, :scratch_blocks]))
-                if (getattr(self, "_sfa_ring_scratch", False) and resident_compatible
-                        and remap_frontier and (signature[0] <= 0
-                        or signature != tuple(range(signature[0], signature[0] + scratch_blocks)))):
-                    raise RuntimeError(f"Circular KV scratch is fragmented for request {request_ids[row]}")
-                signatures.append(signature)
+                if getattr(self, "_sfa_ring_scratch", False) and remap_frontier:
+                    signatures.append(block_table.ring_scratch_signature(row, scratch_blocks, request_ids[row]))
+                else:
+                    signatures.append(tuple(map(int, block_table.block_table.np[row, :scratch_blocks])))
             if resident_compatible and inactive_request_ids:
                 # If a preempted/restarted request used to own a resident row,
                 # make a later zero-to-nonzero boundary transition cold even
