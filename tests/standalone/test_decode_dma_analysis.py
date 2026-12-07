@@ -2,6 +2,7 @@
 import json
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -93,8 +94,15 @@ def test_before_submit_counts_latency_and_unmarked_device_time(tmp_path, capsys)
     ):
         rows.append({**event("aten::" + op, 1, tid, start, length), "cat": "cpu_op"})
     path = tmp_path / "trace_view.json"
+    rows.append(event("lmcache_ascend/v1/npu_connector/host_dma.py(274): prepare_ring_source", 1, 13, 275, 20))
     path.write_text(json.dumps(rows), encoding="utf-8")
     capture = replay_gap.scan(path, submit_detail=True)
+    producer = capture["host_dma_cpu"]["stages"]["producer: prepare ring source"]
+    assert producer["gap_ms"] == 0.020 and producer["caller_before_submit_ms"] == 0
+    assert (
+        full.between_target_activity(path, 78)["host_dma_cpu"]["stages"]["producer: prepare ring source"]["gap_ms"]
+        == 0.020
+    )
     (stats,) = capture["submit_detail"].values()
     assert stats["target start to next target start"] == 300_000
     assert stats["previous target duration"] == 155_000
@@ -134,3 +142,143 @@ def test_dma_gaps_crossing_host_api_return(tmp_path, capsys):
     assert lite.gaps([path], lite.scan([path], lane), lane)
     report = capsys.readouterr().out
     assert "within-batch gaps=0.016 ms | before API return=0.006 ms | after return=0.010 ms" in report
+
+
+class Window(NamedTuple):
+    start: int
+    end: int
+
+
+def test_host_cpu_source_frames_and_submit_thread():
+    cpu = full.HostDmaCpu()
+    source = "lmcache_ascend/v1/npu_connector/host_dma.py"
+    build = f"{source}(25): _descriptor_words"
+    cpu_op = {**event("aten::fill_", 1, 23, 14, 4, **{"Call stack": [build]}), "cat": "cpu_op"}
+    for record in (
+        {**event(build, 1, 23, 6, 14), "cat": "python_function"},
+        cpu_op,
+        cpu_op,
+        {**event("unrelated/host_dma.py(25): _descriptor_words", 1, 12, 22, 5), "cat": "python_function"},
+        {**event("aten::fill_", 1, 12, 27, 7), "cat": "cpu_op"},
+        {
+            "ph": "B",
+            "name": rf"C:\repo\{source}(175): HostDmaSourceTable.prepare_upload",
+            "pid": 1,
+            "tid": 12,
+            "ts": 20,
+        },
+        {"ph": "B", "name": "child", "pid": 1, "tid": 12, "ts": 21},
+        {"ph": "E", "pid": 1, "tid": 12, "ts": 22},
+        {"ph": "E", "pid": 1, "tid": 12, "ts": 23},
+        event("AscendCL@aclrtMemcpyBatchAsync", 501, 700, 18, 3, **{"Thread Id": 12}),
+    ):
+        cpu.observe(record, record.get("name", ""), record.get("args", {}))
+    a, b, excluded, c = Window(0, 10_000), Window(25_000, 30_000), Window(33_000, 34_000), Window(38_000, 40_000)
+    result = cpu.summary([a, b, excluded, c], [a, b, c], {"12": full.Intervals([(10_000, 22_000)])})
+    assert result["gaps"] == 1
+    rows = result["stages"]
+    assert set(rows) == {
+        "build K/PE chunk address rows",
+        "build K/PE chunk address rows [stack-linked CPU ops]",
+        "prepare batch address table",
+        "ACL batch submit (rank-wide)",
+    }
+    build_row = rows["build K/PE chunk address rows"]
+    assert (build_row["calls"], build_row["target_ms"], build_row["gap_ms"]) == (1, 0.004, 0.010)
+    assert build_row["caller_before_submit_ms"] == 0  # This producer runs on another thread during the gap.
+    assert rows["build K/PE chunk address rows [stack-linked CPU ops]"]["wall_ms"] == 0.004
+    assert rows["prepare batch address table"]["caller_before_submit_ms"] == 0.002
+    assert rows["ACL batch submit (rank-wide)"]["caller_before_submit_ms"] == 0.003
+
+
+def test_ring_cpu_submissions_use_verified_device_tasks_and_unique_links(tmp_path):
+    cpu = full.HostDmaCpu()
+    records = [
+        event("AscendCL@aclrtMemcpyBatchAsync", 2, 21, 1, 2, connection_id=7),
+        event("AscendCL@aclrtValueWrite", 2, 21, 5, 1, connection_id=8),
+        event("AscendCL@aclrtMemcpyAsync", 2, 21, 12, 2),
+        event("AscendCL@aclrtMemcpyBatchAsync", 2, 99, 10, 1, connection_id=9),
+        event("AscendCL@aclrtMemcpyBatchAsync", 2, 99, 15, 1, connection_id=9),
+    ]
+    for i, (start, cid) in enumerate(((7, 7), (8, 7), (16, -1), (17, 9), (18, -1))):
+        records.append(
+            event(
+                "Memcpy",
+                9,
+                89,
+                start,
+                0.5,
+                **{"Task Type": "MEMCPY_ASYNC", "Physic Stream Id": 89, "Task Id": i, "connection_id": cid},
+            )
+        )
+    records.append(
+        event(
+            "MEM_WRITE_VALUE",
+            9,
+            89,
+            9,
+            1,
+            **{"Task Type": "MEM_WRITE_VALUE", "Physic Stream Id": 89, "Task Id": 10, "connection_id": 8},
+        )
+    )
+    for phase, pid, tid, ts, key in (
+        ("s", 2, 21, 13, "linked"),
+        ("f", 9, 89, 16, "linked"),
+        ("s", 2, 21, 13.5, "other_stream"),
+        ("f", 9, 88, 18, "other_stream"),
+    ):
+        records.append({"ph": phase, "cat": "HostToDevice", "pid": pid, "tid": tid, "ts": ts, "id": key})
+    path = tmp_path / "trace_view.json"
+    path.write_text(json.dumps(records), encoding="utf-8")
+    _, _, moves = full.read_hardware(path, host_cpu=cpu)[9]
+    list(cpu.capture_flows(full.events(path), 9, {89}))
+    cpu.kv_tasks.update(t for t in moves[89].rows if t.op == "dma")
+    cpu.ready_tasks.update(t for t in moves[89].rows if t.op == "write")
+    assert cpu.link_ring(9) == {"KV DMA tasks": [3, 5], "ready writes": [1, 1]}
+    stages = cpu.summary([], [])["stages"]
+    assert stages["ring KV H2D batch submit (linked)"]["calls"] == 1
+    assert stages["ring KV H2D scalar submit (linked)"]["calls"] == 1
+    assert stages["ring KV ready publish (linked)"]["calls"] == 1
+    assert stages["ACL batch submit (rank-wide)"]["calls"] == 3
+
+
+def test_nested_host_api_flow_finds_all_enclosing_calls():
+    calls = {
+        full.DmaBatchCall(1, 12, start, end, -1) for start, end in [(0, 90_000), (10_000, 20_000), (30_000, 40_000)]
+    }
+    rows = [full.DmaLaneTask(t, t + 1000, i, "MEMCPY_ASYNC", -1, 128, "H2D") for i, t in enumerate((94_000, 98_000))]
+    flows = [{"ph": "s", "cat": "HostToDevice", "id": i, "pid": 1, "tid": 12, "ts": t} for i, t in enumerate((35, 45))]
+    endpoints = {(9, t.begin): {("", str(i))} for i, t in enumerate(rows)}
+    owners = full.match_dma_batches((), 9, rows, calls, endpoints, host_flows=flows)
+    assert owners == {rows[1]: full.DmaBatchCall(1, 12, 0, 90_000, -1)}
+
+
+def test_comparison_reports_join_for_the_matched_physical_layers(tmp_path, capsys):
+    rows = [
+        event(
+            "SparseFlashAttentionDCP",
+            9,
+            93,
+            start + 2 * layer,
+            1,
+            **{"Task Type": "AI_VECTOR_CORE", "Physic Stream Id": 93, "Model Id": 47, "Task Id": layer + 1},
+        )
+        for start in (10, 100)
+        for layer in range(4)
+    ]
+    rows.append(event("lmcache_ascend/v1/npu_connector/host_dma.py(25): _descriptor_words", 1, 12, 25, 3))
+    path = tmp_path / "trace_view.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    cpu = {}
+    replays, skipped = full.capture(path, 4, cpu_report=cpu)
+    assert not skipped and cpu["stages"]["build K/PE chunk address rows"]["gap_ms"] == 0.003
+    g = full.describe(full.grouped(replays)[0])
+
+    def layer(pending, join):
+        return {"role": "A", "pending_us": full.summary(pending), "join_us": full.summary(join)}
+
+    left = {**g, "per_layer": {1: layer([1, 1], [4, 4]), 3: layer([9, 9], [7, 7])}}
+    right = {**g, "per_layer": {1: layer([2, 2], [5, 5])}}
+    result = full.compare(0, left, right, "matched_shape", True)
+    assert result["pending_us_per_layer_off_on"] == {"A": [1, 2]}
+    assert "join=4.00/5.00 us/layer" in capsys.readouterr().out

@@ -9,6 +9,7 @@ Two optional arguments override these directories, baseline first. Additional TP
 can be selected with --ranks. Exported traces need only Python's standard library.
 Results go to stdout. --details prints the individual operator and DMA tables.
 --between-only reads each trace once and breaks down the gaps between complete target replays.
+Both views report recorded host DMA work inside target replays and in adjacent replay gaps.
 --dma-gaps STREAM reads one candidate capture and reports gaps between device copies linked to a host batch.
 """
 
@@ -28,6 +29,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
+from itertools import accumulate
 from pathlib import Path
 from typing import NamedTuple
 
@@ -357,7 +359,7 @@ def discover(streams, layers):
     return replays
 
 
-def load_controls(path, by_device):
+def load_controls(path, by_device, source=None):
     # Coalesce polling samples by instruction inside a replay, never across replays.
     schedules = defaultdict(list)
     lanes = defaultdict(set)
@@ -373,7 +375,7 @@ def load_controls(path, by_device):
     starts = {key: [rep.start for rep in val] for key, val in schedules.items()}
     if not schedules:
         return
-    for pid, stream, kind, _, a, begin, end in device_events(path, CONTROLS, set(by_device), lanes):
+    for pid, stream, kind, _, a, begin, end in device_events(path, CONTROLS, set(by_device), lanes, source=source):
         key = pid, stream
         if key not in starts:
             continue
@@ -607,6 +609,7 @@ class Task(NamedTuple):
     shape: str = ""
     size: int = -1
     direction: str = ""
+    connection: int = -1
 
 
 @lru_cache(maxsize=8192)
@@ -831,7 +834,7 @@ def host_replay_counts(spans):
     }
 
 
-def read_hardware(path, host_spans=None, *, between=False, worker_calls=None):
+def read_hardware(path, host_spans=None, *, between=False, worker_calls=None, host_cpu=None):
     annotations = {}
     shapes = sidecar_shapes(path)
 
@@ -839,6 +842,8 @@ def read_hardware(path, host_spans=None, *, between=False, worker_calls=None):
         for event in events(path):
             args = event.get("args") or {}
             name = event.get("name", "")
+            if host_cpu is not None and "Task Type" not in args:
+                host_cpu.observe(event, name, args)
             if worker_calls is not None:
                 worker_calls.observe(event, name, args)
             if host_spans is not None and event.get("ph") == "X" and "Task Type" not in args and "dur" in event:
@@ -887,7 +892,8 @@ def read_hardware(path, host_spans=None, *, between=False, worker_calls=None):
             op = "write"
         else:
             op, size = "hccl", device_id(args.get("size(Byte)"))
-        tasks[pid].append(Task(lo, hi, stream, model, task, op, sys.intern(name), shape, size, direction))
+        connection = dma_connection(args) if host_cpu is not None and op in ("dma", "write") else -1
+        tasks[pid].append(Task(lo, hi, stream, model, task, op, sys.intern(name), shape, size, direction, connection))
     devices = {}
     for pid in tasks.keys() & (hardware | physical):
         core, comm, transfers = defaultdict(list), [], defaultdict(list)
@@ -1663,10 +1669,11 @@ def complete_targets(reps):
     return kept, skipped
 
 
-def capture(path, layers, host_spans=None, *, full_table_reference=False):
+def capture(path, layers, host_spans=None, *, full_table_reference=False, cpu_report=None):
     print(f"[READ] {path}  device kernels, collective sizes and DMA", file=sys.stderr, flush=True)
     worker_calls = RingWorkerCalls()
-    devices = read_hardware(path, host_spans, worker_calls=worker_calls)
+    cpu = HostDmaCpu() if cpu_report is not None else None
+    devices = read_hardware(path, host_spans, worker_calls=worker_calls, host_cpu=cpu)
     worker_calls.index()
     found = {pid: discover(core, layers) for pid, (core, _, _) in devices.items()}
     pids = [pid for pid, replays in found.items() if replays]
@@ -1697,7 +1704,10 @@ def capture(path, layers, host_spans=None, *, full_table_reference=False):
         )
         if rep.direct_probe:
             rep.dma_lanes = feeder_lanes - {rep.stream}
-    load_controls(path, {pid: reps})
+    source = None
+    if cpu is not None and any(rep.dma_lanes for rep in reps):
+        source = cpu.capture_flows(events(path), pid, feeder_lanes)
+    load_controls(path, {pid: reps}, source)
     aux_index = {
         lane: TimeIndex(t for t in tasks if t.op not in COPY and t.model not in BAD_ID) for lane, tasks in core.items()
     }
@@ -1756,6 +1766,13 @@ def capture(path, layers, host_spans=None, *, full_table_reference=False):
             )
         moves = [t for index in transfers.values() for t in index.inside(rep.start, rep.end) if t.op == "dma"]
         out.append(measured_replay(rep, track, stages, aux, ring, moves))
+        if cpu is not None and ring is not None:
+            cpu.kv_tasks.update(t for packet in ring.packets.values() for t in packet)
+            cpu.ready_tasks.update(ring.published.values())
+    if cpu is not None:
+        links = cpu.link_ring(pid)
+        cpu_report.update(cpu.summary(reps, kept))
+        cpu_report["links"] = links
     return out, dict(skipped)
 
 
@@ -2150,8 +2167,9 @@ def batch_times(replays):
 def between_target_activity(path, layers):
     print(f"[READ] {path}  device and host activity between target replays (one pass)", flush=True)
     host = defaultdict(set)
+    cpu = HostDmaCpu()
     found = []
-    for core, comm, moves in read_hardware(path, host, between=True).values():
+    for core, comm, moves in read_hardware(path, host, between=True, host_cpu=cpu).values():
         candidates = discover(core, layers)
         kept, _ = complete_targets(candidates)
         if len(kept) >= 2:
@@ -2211,6 +2229,7 @@ def between_target_activity(path, layers):
         "excluded_inside": len(excluded),
         "one_sfa_graph_ids": sorted({t.model for t in between_kernels if t.model in one_sfa}),
         "host_scope_counts": {k: len(v) for k, v in host.items()},
+        "host_dma_cpu": cpu.summary(candidates, kept),
     }
 
 
@@ -2236,6 +2255,7 @@ def compare_between(rank, paths, layers):
         "  Each interval counts once. Precedence: excluded graph spans, compute, HCCL, DMA, named host scopes. "
         "Host rows show elapsed scope time and may include waits."
     )
+    print_host_cpu(old["host_dma_cpu"], new["host_dma_cpu"])
     return {"baseline": old, "candidate": new}
 
 
@@ -2358,14 +2378,17 @@ def compare(rank, left, right, basis, details):
         if ids:
 
             def per_layer(g, k, layers):
-                return statistics.mean(g["per_layer"][i][k]["mean"] for i in layers)
+                rows = [g["per_layer"][i][k] for i in layers]
+                if all(row["n"] == g["replays"] for row in rows):
+                    return statistics.mean(row["mean"] for row in rows)
+                return None
 
             roles[role] = [per_layer(left, "pending_us", ids), per_layer(right, "pending_us", ids)]
             role_counts[role] = len(ids)
             emit(
                 f"  {role} matched_layers={len(ids)} pending before/after={fmt(roles[role][0], 2)}/"
-                f"{fmt(roles[role][1], 2)} us/layer; join={fmt(per_layer(left, 'join_us'), 2)}/"
-                f"{fmt(per_layer(right, 'join_us'), 2)} us/layer"
+                f"{fmt(roles[role][1], 2)} us/layer; join={fmt(per_layer(left, 'join_us', ids), 2)}/"
+                f"{fmt(per_layer(right, 'join_us', ids), 2)} us/layer"
             )
     if roles and not details:
         cells = [f"{role} {old:.2f}->{new:.2f} ({role_counts[role]} layers)" for role, (old, new) in roles.items()]
@@ -2624,13 +2647,21 @@ def compare_rank(rank, paths, layers, services, status, details=False, full_tabl
     groups, reports = [], []
     for label, path, service, legacy in zip(("BEFORE", "AFTER"), paths, services, full_table_references):
         host_spans = defaultdict(set)
-        rows, skipped = capture(path, layers, host_spans, full_table_reference=legacy)
+        cpu = {}
+        rows, skipped = capture(path, layers, host_spans, full_table_reference=legacy, cpu_report=cpu)
         host = host_replay_counts(host_spans)
         gs = grouped(rows)
         desc = [describe(g) for g in gs]
         groups.append(gs)
         batch = batch_times(rows)
-        report = {"path": str(path), "graphs": desc, "skipped": skipped, "batch": batch, "host_scopes": host}
+        report = {
+            "path": str(path),
+            "graphs": desc,
+            "skipped": skipped,
+            "batch": batch,
+            "host_scopes": host,
+            "host_dma_cpu": cpu,
+        }
         if rank == 0:
             report["serving"] = service
         reports.append(report)
@@ -2667,6 +2698,7 @@ def compare_rank(rank, paths, layers, services, status, details=False, full_tabl
             f"rank {rank}: complete target SFA replay missing; "
             f"baseline={reports[0]['skipped']}, candidate={reports[1]['skipped']}"
         )
+    print_host_cpu(*(report["host_dma_cpu"] for report in reports))
     matches = comparisons(*groups)
     results = []
     weighted = []
@@ -2761,6 +2793,233 @@ def host_device_flow_key(event):
     return (str(event.get("scope", "")), str(key)) if key is not None else None
 
 
+CPU_FRAME = re.compile(
+    r"((?:lmcache_ascend/v1/npu_connector/(?:host_dma|sparse_graph)|lmcache/v1/rpc/storage_import|"
+    r"vllm_ascend/(?:compilation/sfa_full_graph|worker/block_table)))"
+    r"\.py(?:\(\d+\):\s*|:\d+\s*\(|[\x22\x27],\s*line \d+,\s*in\s+)(?:\w+\.)*(\w+)"
+)
+CPU_PHASES = {
+    ("host_dma", "prepare_ring_source"): "producer: prepare ring source",
+    ("host_dma", "_descriptor_words"): "build K/PE chunk address rows",
+    ("host_dma", "source_descriptor"): "per-layer source descriptor",
+    ("host_dma", "source_addresses"): "look up/build source addresses",
+    ("host_dma", "_addresses"): "look up/build source addresses",
+    ("storage_import", "load_host_rows"): "load CPU chunk base addresses",
+    ("host_dma", "prepare_upload"): "prepare batch address table",
+    ("host_dma", "upload"): "publish/upload batch address table",
+    ("sfa_full_graph", "bind_sources"): "graph source binding (shared)",
+    ("sparse_graph", "bind_batch"): "layer source binding (shared)",
+    ("block_table", "ring_scratch_signature"): "check ring scratch layout",
+}
+CPU_APIS = {
+    "aclrtmemcpybatchasync": "batch",
+    "aclrtmemcpybatchasyncv2": "batch",
+    "aclrtmemcpyasync": "copy",
+    "aclrtvaluewrite": "write",
+    "aclrtlaunchhostfunc": "callback",
+}
+
+
+class HostDmaCpu:
+    def __init__(self):
+        self.scopes = defaultdict(set)
+        self.apis = defaultdict(set)
+        self.open_calls = {}
+        self.thread_ids = {}
+        self.flow_starts = []
+        self.flow_ends = defaultdict(lambda: defaultdict(set))
+        self.kv_tasks, self.ready_tasks = set(), set()
+
+    def observe(self, event, name, args):
+        phase = event.get("ph")
+        if phase not in ("B", "E", "X"):
+            return
+        track = event.get("pid"), event.get("tid")
+        if phase == "E":
+            if track not in self.open_calls:
+                return
+            frame = self.open_calls[track].pop()
+            if not self.open_calls[track]:
+                del self.open_calls[track]
+            if frame is None:
+                return
+            labels, api, lo, conn, thread_id = frame
+            hi = ns(event["ts"])
+            if api and conn < 0:
+                conn = dma_connection(args)
+        else:
+            api = None
+            if name.startswith(("AscendCL@aclrt", "aclrt")):
+                api = CPU_APIS.get(name.rsplit("@", 1)[-1].lower())
+            stack = None
+            if event.get("cat") == "cpu_op":
+                stack = args.get("Call stack") or args.get("Call Stack")
+            labels = set()
+            if ".py" in name or stack:
+                sample = str(stack) if stack else name
+                if isinstance(stack, list):
+                    sample = "\n".join(str(entry) for entry in stack)
+                for module, fn in CPU_FRAME.findall(sample.replace("\\", "/")):
+                    tag = CPU_PHASES.get((module.rsplit("/", 1)[-1], fn))
+                    if tag:
+                        labels.add(tag + " [stack-linked CPU ops]" if stack else tag)
+            if not api and not labels:
+                if phase == "B" and track in self.open_calls:
+                    self.open_calls[track].append(None)
+                return
+            lo = ns(event["ts"])
+            conn = dma_connection(args) if api else -1
+            thread_id = args.get("Thread Id", track[1])
+            if phase == "B":
+                self.open_calls.setdefault(track, []).append((labels, api, lo, conn, thread_id))
+                return
+            if "dur" not in event:
+                return
+            hi = lo + ns(event["dur"])
+        if hi < lo:
+            return
+        call = DmaBatchCall(*track, lo, hi, conn)
+        if str(thread_id) != str(track[1]):
+            self.thread_ids[call] = str(thread_id)
+        for label in labels:
+            self.scopes[label].add(call)
+        if api:
+            self.apis[api].add(call)
+
+    def capture_flows(self, source, pid, lanes):
+        # Piggyback on the existing control pass. Keep just flow starts inside relevant host calls.
+        by_thread = defaultdict(list)
+        for api in ("batch", "copy", "write"):
+            for c in self.apis[api]:
+                by_thread[c.pid, c.tid].append((c.begin, c.end + 1))
+        active = {k: Intervals(v) for k, v in by_thread.items()}
+        for event in source:
+            if event.get("cat") == "HostToDevice":
+                track = event.get("pid"), event.get("tid")
+                if event.get("ph") == "s" and track in active and active[track].includes(ns(event["ts"])):
+                    self.flow_starts.append(event)
+                elif event.get("ph") == "f" and track[0] == pid:
+                    lane = device_id((event.get("args") or {}).get("Physic Stream Id", track[1]))
+                    key = host_device_flow_key(event)
+                    if lane in lanes and key is not None:
+                        self.flow_ends[lane][pid, ns(event["ts"])].add(key)
+            yield event
+
+    def link_ring(self, pid):
+        coverage = {}
+        for tasks, kind, calls in (
+            (self.kv_tasks, "MEMCPY_ASYNC", self.apis["batch"] | self.apis["copy"]),
+            (self.ready_tasks, "MEM_WRITE_VALUE", self.apis["write"]),
+        ):
+            by_stream = defaultdict(list)
+            for t in tasks:
+                by_stream[t.stream].append(DmaLaneTask(t.start, t.end, t.task, kind, t.connection, t.size, t.direction))
+            matched = 0
+            for lane, rows in by_stream.items():
+                owners = match_dma_batches(
+                    (), pid, rows, calls, self.flow_ends[lane], host_flows=self.flow_starts, kinds={kind}
+                )
+                matched += len(owners)
+                for call in set(owners.values()):
+                    if kind == "MEM_WRITE_VALUE":
+                        label = "ring KV ready publish (linked)"
+                    elif call in self.apis["batch"]:
+                        label = "ring KV H2D batch submit (linked)"
+                    else:
+                        label = "ring KV H2D scalar submit (linked)"
+                    self.scopes[label].add(call)
+            coverage["KV DMA tasks" if kind in DMA else "ready writes"] = [matched, len(tasks)]
+        return coverage
+
+    def summary(self, candidates, kept, caller_before=None):
+        targets, retained = span(kept), set(kept)
+        pairs = [
+            (a.end, b.start)
+            for a, b in zip(candidates, candidates[1:])
+            if a in retained and b in retained and a.end <= b.start
+        ]
+        gaps = Intervals(pairs)
+        report = {"targets": len(kept), "gaps": len(pairs), "stages": {}}
+        scopes = {
+            **self.scopes,
+            "ACL batch submit (rank-wide)": self.apis["batch"],
+            "ACL host callback submit (rank-wide)": self.apis["callback"],
+        }
+        for tag, calls in scopes.items():
+            if not calls:
+                continue
+            wall = Intervals((c.begin, c.end) for c in calls)
+            durations = sorted((c.end - c.begin) / 1000 for c in calls)
+            row = dict(
+                calls=len(calls),
+                p50_us=statistics.median(durations),
+                p95_us=fraction(durations, 0.95),
+                wall_ms=wall.prefix[-1] / 1e6,
+                target_ms=wall.intersect(targets) / 1e6,
+                gap_ms=wall.intersect(gaps) / 1e6,
+            )
+            if caller_before is not None:
+                before = defaultdict(list)
+                for c in calls:
+                    tid = self.thread_ids.get(c, str(c.tid))
+                    if tid in caller_before:
+                        before[tid].append((c.begin, c.end))
+                row["caller_before_submit_ms"] = (
+                    sum(Intervals(v).intersect(caller_before[tid]) for tid, v in before.items()) / 1e6
+                )
+            report["stages"][tag] = row
+        return report
+
+
+def print_host_cpu(old, new):
+    def per(value, n):
+        return fmt(value / n) if value is not None and n else "n/a"
+
+    print("[HOST CPU] baseline/type3, each column is measured on its own capture")
+    caller = "caller_before_submit_ms" if any("linked_gaps" in cap for cap in (old, new)) else None
+    print(
+        "  phase                                      calls    p50/p95 us per call    wall ms/capture"
+        "    in target ms/replay    in gap ms/gap" + ("    submit thread before launch ms/linked gap" if caller else "")
+    )
+    for tag in sorted(old["stages"].keys() | new["stages"].keys()):
+        cells = []
+        for cap in (old, new):
+            row = cap["stages"].get(tag, {})
+            cells.append(
+                (
+                    str(row.get("calls", "n/a")),
+                    f"{fmt(row.get('p50_us'), 2)},{fmt(row.get('p95_us'), 2)}",
+                    fmt(row.get("wall_ms")),
+                    per(row.get("target_ms"), cap["targets"]),
+                    per(row.get("gap_ms"), cap["gaps"]),
+                    per(row.get(caller), cap.get("linked_gaps")) if caller else "",
+                )
+            )
+        print(f"  {tag:<42} " + "   ".join(f"{a}/{b}" for a, b in zip(*cells) if a or b))
+    for label, cap in (("baseline", old), ("type3", new)):
+        if "links" in cap and any(n for _, n in cap["links"].values()):
+            print(
+                f"  {label} host links to identified ring device tasks (matched/identified): "
+                + ", ".join(f"{kind} {a}/{b}" for kind, (a, b) in cap["links"].items())
+            )
+        seen = {tag.split(" [", 1)[0] for tag in cap["stages"]}
+        missing = [
+            tag
+            for tag in (
+                "producer: prepare ring source",
+                "build K/PE chunk address rows",
+                "graph source binding (shared)",
+            )
+            if tag not in seen
+        ]
+        if missing:
+            print(f"  {label} unattributed (n/a): " + ", ".join(missing))
+    print(
+        "  Native KV pack time=n/a (unmarked CPU worker). Rows can nest. "
+        "Intersections count observed wall time. Service TPOT uses request timing."
+    )
+
+
 def dma_gap_events(paths):
     for path in paths:
         yield from events(path)
@@ -2846,20 +3105,21 @@ def dma_gap_observations(paths, lane):
     return pid, sorted(rows[pid]), batches, endpoints, Intervals(other_dma[pid]), Intervals(other_h2d[pid])
 
 
-def match_dma_batches(paths, pid, rows, batches, endpoints):
+def match_dma_batches(paths, pid, rows, batches, endpoints, *, host_flows=None, kinds=DMA):
     by_connection, by_thread = defaultdict(set), defaultdict(list)
     for b in batches:
         if b.connection >= 0:
             by_connection[b.connection].add(b)
         by_thread[b.pid, b.tid].append(b)
-    starts = {}
+    starts, latest_end = {}, {}
     for thread, calls in by_thread.items():
         calls.sort(key=lambda b: (b.begin, b.end))
         starts[thread] = [b.begin for b in calls]
+        latest_end[thread] = list(accumulate((call.end for call in calls), max))
     owners = {}
     need = set()
     for t in rows:
-        if t.kind not in DMA:
+        if t.kind not in kinds:
             continue
         candidates = by_connection.get(t.connection, ())
         if len(candidates) == 1:
@@ -2870,9 +3130,15 @@ def match_dma_batches(paths, pid, rows, batches, endpoints):
             need.update(endpoints.get((pid, t.begin), ()))
     if not need or not batches:
         return owners
-    print("[DMA GAPS] matching remaining device tasks through explicit HostToDevice flows", file=sys.stderr, flush=True)
+    if host_flows is None:
+        print(
+            "[DMA GAPS] matching remaining device tasks through explicit HostToDevice flows",
+            file=sys.stderr,
+            flush=True,
+        )
+        host_flows = dma_gap_events(paths)
     host_anchors = defaultdict(set)
-    for event in dma_gap_events(paths):
+    for event in host_flows:
         if event.get("ph") != "s":
             continue
         key = host_device_flow_key(event)
@@ -2883,14 +3149,12 @@ def match_dma_batches(paths, pid, rows, batches, endpoints):
             continue
         instant = ns(event["ts"])
         calls = by_thread[thread]
-        i = bisect.bisect_right(starts[thread], instant) - 1
-        # Host ACL calls on one thread are serial. Exclude boundary ties or nested calls.
-        if i >= 0 and calls[i].begin <= instant <= calls[i].end:
-            host_anchors[key].add(calls[i])
-            if i and calls[i - 1].end >= instant:
-                host_anchors[key].add(calls[i - 1])
+        right = bisect.bisect_right(starts[thread], instant)
+        left = bisect.bisect_left(latest_end[thread], instant, hi=right)
+        # Retain every enclosing call so nested scopes and shared boundaries stay ambiguous.
+        host_anchors[key].update(call for call in calls[left:right] if instant <= call.end)
     for t in rows:
-        if t.kind not in DMA or t in owners:
+        if t.kind not in kinds or t in owners:
             continue
         candidates = set().union(*(host_anchors.get(k, ()) for k in endpoints.get((pid, t.begin), ())))
         if len(candidates) == 1:

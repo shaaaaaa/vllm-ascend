@@ -158,8 +158,10 @@ def scan(folder, submit_detail=False):
         raise ValueError(f"No exported trace in {folder}")
     print(f"[READ] {path}", file=sys.stderr, flush=True)
     activity = Activity(submit_detail)
+    cpu = prof.HostDmaCpu() if submit_detail else None
+    caller_before = defaultdict(list)
     found = []
-    for pid, (core, comm, moves) in prof.read_hardware(path, worker_calls=activity).items():
+    for pid, (core, comm, moves) in prof.read_hardware(path, worker_calls=activity, host_cpu=cpu).items():
         candidates = prof.discover(core, 78)
         kept, _ = prof.complete_targets(candidates)
         if len(kept) >= 2:
@@ -269,6 +271,8 @@ def scan(folder, submit_detail=False):
         queued_early += host_end <= a
         stages.update(row)
         queued_spans[lane].append((y, d))
+        if cpu is not None:
+            caller_before[tid].append((a, x))
         detail = Counter()
         outside = partition(a, x, host_spans.get(tid, ()), "before submit, outside named caller ops", detail)
         partition(y, d, device_spans[lane], "after submit, remaining device timeline", detail)
@@ -302,6 +306,10 @@ def scan(folder, submit_detail=False):
                     re.split(r"_[0-9a-fA-F]{16,}(?:_|$)", t.name, maxsplit=1)[0] if t.op == "other_compute" else t.op
                 )
                 kernels[family] += duration
+    host_cpu = None
+    if cpu is not None:
+        host_cpu = cpu.summary(candidates, kept, {tid: prof.Intervals(v) for tid, v in caller_before.items()})
+        host_cpu["linked_gaps"] = matched
     return dict(
         wall=wall,
         excluded=excluded_ns,
@@ -315,6 +323,7 @@ def scan(folder, submit_detail=False):
         by_shape=by_shape,
         kernels=kernels,
         submit_detail=extra,
+        host_dma_cpu=host_cpu,
     )
 
 
@@ -419,6 +428,8 @@ def compare(before, after):
             print_submit_detail(before, after, shared, count)
     elif before["submit_detail"] is not None or after["submit_detail"] is not None:
         print("[CADENCE] no matching linked transitions with identifiable shapes")
+    if before.get("host_dma_cpu") is not None and after.get("host_dma_cpu") is not None:
+        prof.print_host_cpu(before["host_dma_cpu"], after["host_dma_cpu"])
 
 
 if __name__ == "__main__":
@@ -428,7 +439,7 @@ if __name__ == "__main__":
     args.add_argument(
         "--submit-detail",
         action="store_true",
-        help="show start-to-start cadence and separate caller op counts from latency",
+        help="show replay cadence, caller op latency, and identified host DMA work before graph submission",
     )
     pair = args.parse_args()
     try:
