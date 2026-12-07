@@ -96,6 +96,7 @@ class SortedResidentState:
     generations: torch.Tensor
     dummy_state_base: int
     ring: bool = False
+    ring_slots: int = 0
 
 
 @dataclass
@@ -180,7 +181,9 @@ class SharedResidentPlan:
         """Bind the operator's explicit tensors, including functionalized inputs."""
         _, tokens, slots, counts, generations, *scratch = writes[:-1] if self.bounded else writes
         return (
-            SortedResidentState(tokens, slots, counts, generations, self.state.dummy_state_base, self.state.ring),
+            SortedResidentState(
+                tokens, slots, counts, generations, self.state.dummy_state_base, self.state.ring, self.state.ring_slots
+            ),
             sorted_resident_workspace_prefix(SortedResidentWorkspace(*scratch), requests),
         )
 
@@ -200,9 +203,13 @@ def allocate_sorted_resident_state(
     shard_count = _resolve_resident_shard_count(mtp, shard_count)
     scratch_capacity = mtp * INDEX_TOPK
     state_rows = state_capacity + max_active_requests
-    # The sorted index covers at most one top-k union, including in ring mode.
-    # Ring slots are physical offsets in [0, 2 * scratch_capacity).
-    state_shape = (state_rows, shard_count, scratch_capacity)
+    # A single shard may own every retained ID. The current miss payload
+    # remains query-sized, independently of the searchable history.
+    slots = _ring_slots(scratch_capacity) if ring else 0
+    history = slots - scratch_capacity if ring else scratch_capacity
+    # Different AIVs own adjacent shards. Align both ID and int16 slot planes to a cache line.
+    state_stride = max(32, (history + 31) // 32 * 32)
+    state_shape = (state_rows, shard_count, state_stride)
     return SortedResidentState(
         tokens=torch.empty(
             state_shape,
@@ -227,7 +234,14 @@ def allocate_sorted_resident_state(
         ),
         dummy_state_base=state_capacity,
         ring=ring,
+        ring_slots=slots,
     )
+
+
+def _ring_slots(query_width: int) -> int:
+    from vllm.v1.core.dsa_shared_pool import dsa_scratch_multiplier, dsa_scratch_tokens
+
+    return dsa_scratch_tokens(query_width) if dsa_scratch_multiplier() == 2 else 2 * query_width
 
 
 def allocate_sorted_resident_workspace(
@@ -249,6 +263,13 @@ def allocate_sorted_resident_workspace(
         shard_count,
         RESIDENT_COUNT_CACHELINE_INTS,
     )
+    miss_counts = torch.zeros((request_count, RESIDENT_COUNT_CACHELINE_INTS), dtype=torch.int32, device=device)
+    if ring:
+        # Header word 5 is immutable through graph replay and travels in the
+        # existing D2H payload. Zero selects the original twice-width geometry.
+        slots = _ring_slots(capacity)
+        if slots != 2 * capacity:
+            miss_counts[:, 5].fill_(slots)
     return SortedResidentWorkspace(
         shard_packed=torch.empty(shard_shape, dtype=torch.int32, device=device),
         shard_mapping=torch.empty(shard_shape, dtype=torch.int16, device=device),
@@ -262,11 +283,7 @@ def allocate_sorted_resident_workspace(
             dtype=torch.int32,
             device=device,
         ),
-        miss_counts=torch.zeros(
-            (request_count, RESIDENT_COUNT_CACHELINE_INTS),
-            dtype=torch.int32,
-            device=device,
-        ),
+        miss_counts=miss_counts,
         target_slots=torch.empty(
             (request_count, capacity),
             dtype=torch.int64,
@@ -509,7 +526,7 @@ def prepare_sorted_resident_cache_fused_(
     )
     payload = workspace.miss_tokens, workspace.miss_counts[:, 0], workspace.target_slots
     if state.ring:
-        op = partial(op, circular=True)
+        op = partial(op, circular=True, ring_slots=state.ring_slots)
     if on_misses_ready is None:
         _run_sorted_resident_plan_(op, *args, block_size=block_size)
     else:

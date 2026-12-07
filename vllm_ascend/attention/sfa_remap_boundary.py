@@ -105,6 +105,7 @@ class SFARemapBoundaryBuffer:
         window: int,
         index_topk: int,
         scratch_capacity: int | None,
+        preload_by_row: dict[int, int] | None = None,
     ) -> None:
         """Refresh from CPU metadata, preserving the original remap formula.
 
@@ -151,6 +152,10 @@ class SFARemapBoundaryBuffer:
             else int(frontier)
             for request, frontier in zip(self._requests, frontiers)
         }
+        if preload_by_row:
+            for request in self._requests:
+                if request in preload_by_row:
+                    boundaries[request] = preload_by_row[request]
         # Resident rows select no external KV, regardless of query width.
         # Recheck on every frontier change, even when the row layout is cached.
         if self._wide_requests and any(boundaries[r] != 0 for r in self._wide_requests):
@@ -158,7 +163,8 @@ class SFARemapBoundaryBuffer:
         values = tuple(prompts[i] if row < 0 else boundaries[row] for i, row in enumerate(rows))
         if values == self._values:
             return
-        if any(value != 0 and value < scratch_capacity for value in boundaries.values()):
+        if any(value != 0 and value < scratch_capacity and not (preload_by_row and r in preload_by_row)
+               for r, value in boundaries.items()):
             raise RuntimeError("SFA request-union scratch would alias live KV positions")
         # A failed/partial copy must not leave the previous cache entry usable.
         self._commit(values)

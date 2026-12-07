@@ -118,6 +118,7 @@ from vllm_ascend.utils import (
     staged_sfa_graph_capture_sizes,
     staged_sfa_graph_configured,
 )
+from vllm.v1.core.dsa_shared_pool import dsa_preload_config, dsa_scratch_tokens
 from vllm_ascend.worker.dsa_shared_pool import MixedIndexerMetadata
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
 
@@ -559,8 +560,9 @@ def _prepare_sfa_remap_boundary(
         boundary.zero_()
         attn_metadata.decode_remap_boundary_ready = True
         return boundary
+    preload = getattr(attn_metadata, "preload_boundaries_by_row", None)
     if buffer is not None:
-        if reuse_unchanged and not is_dummy_run:
+        if not is_dummy_run and (reuse_unchanged or preload):
             if cached_tokens is None:
                 cached_tokens = tuple(_resolve_sparse_cached_tokens_by_request(
                     attn_metadata, request_ids, compact=True,
@@ -573,6 +575,7 @@ def _prepare_sfa_remap_boundary(
                 _decode_window_save_window_size(),
                 index_topk,
                 attn_metadata.decode_scratch_capacity,
+                **({"preload_by_row": preload} if preload else {}),
             )
             attn_metadata.decode_remap_boundary_ready = True
             return boundary
@@ -684,8 +687,11 @@ def _prepare_sfa_remap_boundary(
             ]
         )
 
+    if preload:
+        for index, value in preload.items():
+            boundary_rows[row_req_indices_np == index] = value
     _validate_dsa_scratch_capacity(
-        boundary_rows,
+        np.where(boundary_rows < 0, 0, boundary_rows) if preload else boundary_rows,
         row_req_indices_np,
         getattr(attn_metadata, "decode_scratch_base_cpu", None),
         index_topk,
@@ -1092,6 +1098,9 @@ class AscendSFAMetadata:
     decode_remap_boundary_ready: bool = False
     decode_remap_boundary_buffer: SFARemapBoundaryBuffer | None = None
     sfa_dcp: DcpSFABatch | None = None
+    preload_boundaries_by_row: dict[int, int] | None = None
+    preload_key_lens: torch.Tensor | None = None
+    preload_shifts: torch.Tensor | None = None
     block_size: int = 128
     selected_kv: Any = None
 
@@ -1199,7 +1208,13 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.scratch_capacity = self.decode_threshold * self.index_topk
         self.decode_ring_scratch = envs.VLLM_ASCEND_SFA_PREFETCH_TYPE == 3
-        self.decode_scratch_capacity = self.scratch_capacity * (2 if self.decode_ring_scratch else 1)
+        self.decode_scratch_capacity = dsa_scratch_tokens(self.scratch_capacity)
+        self._preload_lengths = None
+        if (self.dsa_shrink_latent and dsa_preload_config() is not None
+                and getattr(vllm_config, "_dsa_decoder_dcp_policy", None) is None):
+            # Sparse attention and the indexer use different token coordinates only for shifted rows.
+            self._preload_lengths = torch.empty(max_num_reqs + 1, device=device, dtype=torch.int32)
+            self._preload_shifts = SFARemapBoundaryBuffer(torch.zeros_like(self._preload_lengths))
         if self.dsa_shrink_latent:
             max_num_rows = vllm_config.scheduler_config.max_num_batched_tokens
             if not isinstance(max_num_rows, int) or max_num_rows <= 0:
@@ -1801,6 +1816,16 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
                 block_table, indexer_block_table, cum_query_lens, seq_lens, seq_lens_cpu, num_input_tokens
             )
 
+        preload_boundaries = getattr(common_attn_metadata, "sfa_preload_boundaries", None)
+        preload_rows = None
+        preload_key_lens = None
+        preload_lengths = getattr(self, "_preload_lengths", None)
+        if preload_boundaries:
+            preload_rows = {
+                i: preload_boundaries[r] for i, r in enumerate(common_attn_metadata.request_ids or ())
+                if r in preload_boundaries and i < num_reqs
+            }
+
         # Full-graph attention adds a zero-KV padding sequence. Map the final
         # table so its physical C8 view has the same row count and stable layout.
         if indexer_block_table is not None and self._mixed_indexer_metadata is not None:
@@ -1957,6 +1982,28 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
                     ): (raw_slot_mapping, slot_mapping, dsa_cp_context)
                 }
 
+        preload_shifts = None
+        if preload_lengths is not None and getattr(common_attn_metadata, "sfa_dcp", None) is None:
+            # Only request admission/reordering changes the shifts. Use true device
+            # sequence lengths here, including draft steps with a stale CPU mirror.
+            size = len(seq_lens)
+            shifts = [0] * size
+            for i, boundary in (preload_rows or {}).items():
+                if boundary < 0:
+                    shifts[i] = ~boundary >> 15
+            self._preload_shifts.update_prepared(tuple(shifts))
+            preload_shifts = self._preload_shifts.tensor[:size]
+            common_attn_metadata.sfa_preload_shifts = preload_shifts
+            preload_key_lens = preload_lengths[:size]
+            if dsa_cp_context is None:
+                torch.add(seq_lens, preload_shifts, out=preload_key_lens)
+            else:
+                base = dsa_cp_context.actual_seq_lengths_key
+                if any(shifts):
+                    torch.where(base != 0, base + preload_shifts, base, out=preload_key_lens)
+                else:
+                    preload_key_lens.copy_(base)
+
         built_metadata = self.metadata_cls(  # type: ignore
             num_input_tokens=common_attn_metadata.num_input_tokens,
             num_actual_tokens=num_actual_tokens,
@@ -1981,6 +2028,9 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             indexer_c8_block_table=indexer_c8_block_table,
             indexer_c8_slot_mapping=indexer_c8_slot_mapping,
             sfa_dcp=getattr(common_attn_metadata, "sfa_dcp", None),
+            preload_boundaries_by_row=preload_rows,
+            preload_key_lens=preload_key_lens,
+            preload_shifts=preload_shifts,
             # DSA latent offload: best-effort; getattr -> None when not threaded in yet
             # (harmless unless the feature is enabled). HW-VERIFY the real source.
             req_ids=getattr(common_attn_metadata, "request_ids", None),
@@ -2344,8 +2394,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         ] = {}
         self.dsa_resident_shards_per_row: int | None = None
         self._resident_query_membership = False
+        self._preload_kv = bool(self.dsa_shrink_latent and dsa_preload_config() is not None)
         if self.dsa_resident_cache:
-            self._resident_query_membership = configure_resident_kernels()
+            self._resident_query_membership = configure_resident_kernels() or self._preload_kv
         self.shared_resident_plan: SharedResidentPlan | None = None
         self.sfa_copy_max_aiv_cores = envs.VLLM_ASCEND_SFA_COPY_MAX_AIV_CORES
         self.sfa_prefetch_type = envs.VLLM_ASCEND_SFA_PREFETCH_TYPE
@@ -3782,6 +3833,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             payload = self._plan_native_dcp_topk(topk, metadata, dcp)
             dcp.last_plan = (shared, payload) if shared is not None else None
         misses, miss_counts, slots = payload
+        observed = getattr(get_forward_context(), "sfa_native_misses", None)
+        if observed is not None:
+            observed.observe_native(layer_name, miss_counts, kv_cache, self._dummy_shared_kv)
         if not getattr(self, "_dummy_shared_kv", False):
             wait_for_kv_layer_from_connector(
                 layer_name, selected_tokens=misses, request_ids=metadata.req_ids,
@@ -3868,7 +3922,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             shard_packed_workspace=shard_packed_workspace,
             shard_mapping_workspace=shard_mapping_workspace,
             shard_counts_workspace=shard_counts_workspace,
-            staged_mtp=staged_mtp,
+            # The general union handles tagged live positions for native draft
+            # and mixed rows where the fixed resident planner does not apply.
+            staged_mtp=None if getattr(self, "_preload_kv", False) else staged_mtp,
         )
 
     def _cross_layer_pre_compute(
@@ -4440,6 +4496,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             "decode_shard_counts_workspace", "resident_state_indices", "resident_state_generations",
         )
         inputs = {name: getattr(metadata, name) for name in fields}
+        if getattr(metadata, "preload_key_lens", None) is not None:
+            inputs["preload_key_lens"] = metadata.preload_key_lens
         if getattr(metadata, "indexer_c8_block_table", None) is not None:
             inputs["indexer_c8_block_table"] = metadata.indexer_c8_block_table
             inputs["indexer_c8_slot_mapping"] = metadata.indexer_c8_slot_mapping
@@ -4972,14 +5030,25 @@ class AscendSFAImpl(MLAAttentionImpl):
         self._cross_layer_post_compute(
             ql_nope[:rows],
             q_pe[:rows],
-            (self._cp_local(topk_indices[:graph_key.token_capacity], -1)
-             if self.dsa_cp_decoder else topk_indices[:rows]),
+            (
+                self._cp_local(topk_indices[: graph_key.token_capacity], -1)
+                if self.dsa_cp_decoder
+                else topk_indices[:rows]
+            ),
             kv_cache[0],
             kv_cache[1],
-            (attn_metadata.dsa_cp_context.actual_seq_lengths_query
-             if self.dsa_cp_decoder else attn_metadata.cum_query_lens),
-            (attn_metadata.dsa_cp_context.actual_seq_lengths_key
-             if self.dsa_cp_decoder else attn_metadata.seq_lens),
+            (
+                attn_metadata.dsa_cp_context.actual_seq_lengths_query
+                if self.dsa_cp_decoder
+                else attn_metadata.cum_query_lens
+            ),
+            (
+                attn_metadata.preload_key_lens
+                if getattr(attn_metadata, "preload_key_lens", None) is not None
+                else attn_metadata.dsa_cp_context.actual_seq_lengths_key
+                if self.dsa_cp_decoder
+                else attn_metadata.seq_lens
+            ),
             attn_metadata.block_table,
             output,
             trace_label="cross_layer",
@@ -5434,6 +5503,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # block table. Decode-window mode uses current_window_start as the
         # cache boundary instead of prompt_len.
         # All fixed-shape device math — no D2H sync. No-op without a connector.
+        native_selected_counts = None
         if (
             dcp is None
             and self.dsa_shrink_latent
@@ -5453,6 +5523,12 @@ class AscendSFAImpl(MLAAttentionImpl):
             _split_boundary = attn_metadata.split_boundary
             _decode_window_size = _decode_window_save_window_size()
             _cached_split_boundary = attn_metadata.decode_split_boundary
+            if getattr(attn_metadata, "preload_boundaries_by_row", None) and _cached_split_boundary is None:
+                _cached_split_boundary = _prepare_sfa_remap_boundary(
+                    attn_metadata, attn_metadata.req_ids, is_dummy_run=False, index_topk=self.index_topk,
+                    reuse_unchanged=True,
+                )
+                attn_metadata.decode_split_boundary = _cached_split_boundary
             if (
                 _cached_split_boundary is not None
                 and _cached_split_boundary.shape == _split_boundary.shape
@@ -5538,6 +5614,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     resident_reads=resident_reads,
                     resident_writes=resident_writes,
                 )
+            native_selected_counts = _selected_token_counts
             _sparse_indices_padding_zeroed = _is_pure_decode
             if _sel_packed is not None and not getattr(self, "_dummy_shared_kv", False):
                 _selected_for_wait = _sel_packed
@@ -5564,6 +5641,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         #     result so a wrong scratch path can't corrupt output. Falls back to native
         #     when disabled or on unsupported paths (CP / sparse-c8 / mlapo).
         _dsa_fc = get_forward_context()
+        observed = getattr(_dsa_fc, "sfa_native_misses", None)
+        if observed is not None and dcp is None:
+            observed.observe_native(layer_name, native_selected_counts, kv_cache, self._dummy_shared_kv)
         _dsa_mgr = getattr(_dsa_fc, "dsa_offload_manager", None)
         _dsa_adapter = getattr(_dsa_fc, "dsa_adapter_cache", None)
         _dsa_on_native_path = not (self.enable_mlapo and num_input_tokens <= MLAPO_MAX_SUPPORTED_TOKENS)
@@ -5741,7 +5821,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                     topk_indices,
                     attn_metadata,
                     actual_seq_lengths_query,
-                    actual_seq_lengths_key,
+                    (attn_metadata.preload_key_lens if getattr(attn_metadata, "preload_key_lens", None) is not None
+                     else actual_seq_lengths_key),
                     layer_name=layer_name,
                     trace_label="native",
                     padding_rows_zeroed=_sparse_indices_padding_zeroed,

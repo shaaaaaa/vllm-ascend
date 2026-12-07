@@ -242,6 +242,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     resident_state_indices_cpu: Any = None
     resident_state_generations_cpu: Any = None
     sfa_dcp: DcpSFABatch | None = None
+    sfa_preload_boundaries: dict[str, int] | None = None
+    sfa_preload_shifts: torch.Tensor | None = None
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
@@ -268,6 +270,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             indexer_block_table_tensor=self.indexer_block_table_tensor,
             indexer_slot_mapping=self.indexer_slot_mapping,
             sfa_dcp=self.sfa_dcp,
+            sfa_preload_boundaries=self.sfa_preload_boundaries,
+            sfa_preload_shifts=self.sfa_preload_shifts,
             causal=self.causal,
             actual_seq_lengths_q=self.actual_seq_lengths_q[:num_actual_tokens],
             positions=self.positions,

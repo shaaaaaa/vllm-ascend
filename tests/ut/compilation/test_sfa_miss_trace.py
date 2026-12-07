@@ -76,6 +76,48 @@ def test_writer_orders_snapshots_and_keeps_padded_lanes_out(tmp_path, monkeypatc
     assert "total_KV_bytes=1152" in capsys.readouterr().out
 
 
+def test_console_percentage_sums_real_dcp_misses_once(caplog, tmp_path):
+    import logging
+
+    import numpy as np
+
+    from vllm_ascend.compilation.sfa_miss_trace import selected_topk_per_layer
+
+    # Two real queries see 1 and 4 valid positions. Each plan serves two layers.
+    assert selected_topk_per_layer(np.array([0, 7]), 4) == 5
+    assert selected_topk_per_layer(np.array([15, 20]), 4) == 8
+    store = torch.distributed.FileStore(str(tmp_path / "miss.store"), 1)
+    caplog.set_level(logging.INFO, logger="vllm.sfa_miss")
+    for rank in (2, 0, 3, 1):
+        writer = SFAMissWriter(None, "cpu", dp_rank=0, tp_rank=rank, dcp_rank=rank, dcp_size=4,
+                               prefetch_type=3, selected_topk=lambda n: 5, counter_store=store)
+        header = torch.tensor([[int(rank < 2)], [87]], dtype=torch.int32)
+        capture = CapturedMissCounts(2)
+        sources = [transfer(), transfer()]
+        for layer in range(2):
+            capture.observe(layer, header[:, 0], sources[layer], header, "ring_dma")
+        capture.finish(sources)
+        writer._write(capture, ("a",), capture.table, SimpleNamespace(synchronize=lambda: None),
+                      dict(writer.config, forward=1, total_topk=10))
+    assert not store.check(["1/miss"]) and not store.check(["1/ranks"])
+    assert len([r for r in caplog.records if "[SFA_MISS]" in r.message]) == 1
+    assert "miss_topk=4 total_topk=10 load_pct=40.000" in caplog.text
+
+
+def test_native_miss_snapshot_preserves_reused_counts_and_resident_layer():
+    capture = CapturedMissCounts(2)
+    planes = [torch.empty(1, 1, 512, dtype=torch.bfloat16), torch.empty(1, 1, 64, dtype=torch.bfloat16)]
+    counts = torch.tensor([4, 7], dtype=torch.int32)
+    capture.observe_native("A", counts, planes, False)
+    counts.zero_()
+    capture.observe_native("B", counts, planes, False)
+    capture.observe_native("C", None, planes, False)
+    capture.finish(())
+    report = capture.record(capture.table, ("r0", "r1"))
+    assert [r["miss_topk"] for r in report["layers"]] == [11, 0, 0]
+    assert report["total_kv_bytes"] == 11 * 1152
+
+
 def test_cli_weights_bytes_by_first_run_shape_mix(tmp_path, monkeypatch, capsys):
     first, second = tmp_path / "dcp4.jsonl", tmp_path / "dcp1.jsonl"
     for path, shapes in ((first, [(4, 100), (4, 100), (8, 300)]), (second, [(4, 400), (8, 600), (8, 600)])):

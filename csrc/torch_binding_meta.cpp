@@ -1032,14 +1032,14 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
         &vllm_ascend::meta::npu_dsa_resident_sharded_union_meta<int64_t, int64_t>);
     ops.impl(
         "npu_dsa_resident_sorted_plan_",
-        &vllm_ascend::meta::npu_dsa_resident_sorted_plan_meta<int64_t, bool>);
+        &vllm_ascend::meta::npu_dsa_resident_sorted_plan_meta<int64_t, bool, int64_t>);
     ops.impl(
         "npu_dsa_resident_membership_plan_",
-        &vllm_ascend::meta::npu_dsa_resident_sorted_plan_meta<int64_t, bool>);
+        &vllm_ascend::meta::npu_dsa_resident_sorted_plan_meta<int64_t, bool, int64_t>);
     ops.impl(
         "npu_dsa_resident_dcp_plan_",
         &vllm_ascend::meta::npu_dsa_resident_sorted_plan_meta<bool, const at::Tensor&, at::Tensor,
-                                                              int64_t, int64_t, int64_t, bool>);
+                                                              int64_t, int64_t, int64_t, bool, int64_t>);
     ops.impl(
         "npu_dsa_resident_sorted_plan_no_remap_",
         &vllm_ascend::meta::npu_dsa_resident_sorted_plan_meta<>);

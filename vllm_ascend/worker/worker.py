@@ -42,7 +42,7 @@ from vllm.tasks import SupportedTask
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-from vllm.v1.core.dsa_shared_pool import dsa_scratch_multiplier
+from vllm.v1.core.dsa_shared_pool import dsa_scratch_tokens
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
@@ -551,7 +551,7 @@ class NPUWorker(WorkerBase):
         connector = KVConnectorFactory.get_connector_class(transfer)
         probe = getattr(connector, "get_dsa_compact_startup_policy", None)
         policy = probe(config) if callable(probe) else None
-        expected_scratch_tokens = INDEX_TOPK * (1 + config.num_speculative_tokens) * dsa_scratch_multiplier()
+        expected_scratch_tokens = dsa_scratch_tokens(INDEX_TOPK * (1 + config.num_speculative_tokens))
         if (
             not isinstance(policy, tuple) or len(policy) != 2
             or any(type(value) is not int for value in policy)

@@ -15,6 +15,7 @@
  */
 
 #include "kernel_operator.h"
+#include "sfa_preload_boundary.h"
 
 // Only the isolated experimental translation unit enables these fast paths.
 // The serving build keeps the original kernels without runtime flag checks.
@@ -67,6 +68,13 @@ constexpr uint32_t kRingCursor = 1;
 constexpr uint32_t kRingBaseBlock = 2;
 constexpr uint32_t kRingBlockSize = 3;
 constexpr uint32_t kRingExpiredCount = 4;
+// Header word 5 carries the logical ring capacity to the existing host DMA reader.
+
+// All advances are at most one ring length. This also handles non-powers of two.
+__aicore__ inline uint32_t RingWrap(uint32_t value, uint32_t slots)
+{
+    return value >= slots ? value - slots : value;
+}
 // shardCounts[5..7] belongs to query membership. Field 8 is the first miss slot for this shard.
 constexpr uint32_t kShardRingFirstSlot = 8;
 
@@ -200,13 +208,14 @@ template <typename T>
 __aicore__ inline void CopyGlobalToLocalExact(
     AscendC::LocalTensor<T> dst,
     AscendC::GlobalTensor<T> src,
-    uint32_t count)
+    uint32_t count,
+    bool srcAligned = true)
 {
     if (count == 0) {
         return;
     }
     const uint32_t bytes = count * sizeof(T);
-    if ((bytes & (kDataBlockBytes - 1)) == 0) {
+    if (srcAligned && (bytes & (kDataBlockBytes - 1)) == 0) {
         AscendC::DataCopy(dst, src, count);
         return;
     }
@@ -261,7 +270,7 @@ public:
         uint32_t shardCapacity,
         uint32_t shardCountStride,
         uint32_t shardCountRequestStride,
-        uint32_t generationStride)
+        uint32_t generationStride, uint32_t stateStride)
     {
         requestCount_ = requestCount;
         stateRowCount_ = stateRowCount;
@@ -271,6 +280,7 @@ public:
         requestWidth_ = rowsPerRequest_ * rowWidth_;
         shardCount_ = shardCount;
         shardCapacity_ = shardCapacity;
+        stateStride_ = stateStride;
         shardCountStride_ = shardCountStride;
         shardCountRequestStride_ = shardCountRequestStride;
         generationStride_ = generationStride;
@@ -308,7 +318,7 @@ public:
             requestStateGenerations, requestCount_);
         const uint64_t stateShardElements =
             static_cast<uint64_t>(stateRowCount_) * shardCount_
-            * shardCapacity_;
+            * stateStride_;
         stateTokens_.SetGlobalBuffer(
             stateTokens, stateShardElements);
         stateSlots_.SetGlobalBuffer(
@@ -469,13 +479,17 @@ public:
             const uint64_t inputOffset =
                 static_cast<uint64_t>(request) * requestWidth_
                 + static_cast<uint64_t>(mtpRow) * rowWidth_;
-            const int32_t boundary =
-                ReadGlobalScalarFresh(splitBoundary_, row);
+            const int32_t encodedBoundary = ReadGlobalScalarFresh(splitBoundary_, row);
+#if RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
+            const int32_t boundary = SfaHistoryEnd(encodedBoundary);
+#else
+            const int32_t boundary = encodedBoundary;
+#endif
             wideTokenIds |= boundary > (1 << 24);
 #if RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
             if (shard == 0) {
                 validRows |= 1U << mtpRow;
-                boundaries[mtpRow] = boundary;
+                boundaries[mtpRow] = encodedBoundary;
             }
 #endif
             AscendC::DataCopy(
@@ -719,8 +733,8 @@ public:
             : 0U;
         const uint64_t stateShardOffset =
             (static_cast<uint64_t>(safeState) * shardCount_ + shard)
-            * shardCapacity_;
-        if (oldCount > 0) {
+            * stateStride_;
+        if (oldCount > 0 && oldCount <= shardCapacity_) {
             CopyGlobalToLocalExact(
                 oldTokens,
                 stateTokens_[stateShardOffset],
@@ -735,6 +749,34 @@ public:
         uint32_t oldIndex = 0;
         uint32_t missCount = 0;
         uint32_t evictableCount = 0;
+        if (oldCount > shardCapacity_) {
+            // Oversized ring with a skewed shard. Merge the sorted query
+            // against streamed old tiles, without materializing eviction IDs.
+            uint32_t current = 0;
+            for (uint32_t base = 0; base < oldCount && current < rank; base += shardCapacity_) {
+                const uint32_t size = oldCount - base < shardCapacity_ ? oldCount - base : shardCapacity_;
+                CopyGlobalToLocalExact(oldTokens, stateTokens_[stateShardOffset + base], size);
+                CopyGlobalToLocalExact(oldSlots, stateSlots_[stateShardOffset + base], size);
+                Sync<AscendC::HardEvent::MTE2_S>();
+                for (uint32_t j = 0; j < size && current < rank; ++j) {
+                    const int32_t old = oldTokens.GetValue(j);
+                    while (current < rank && sortedTokens.GetValue(current) < old) {
+                        shardMissTokens.SetValue(missCount, sortedTokens.GetValue(current));
+                        shardMissPositions.SetValue(missCount++, static_cast<int16_t>(current));
+                        priorSlots.SetValue(current++, -1);
+                    }
+                    if (current < rank && sortedTokens.GetValue(current) == old) {
+                        priorSlots.SetValue(current++, oldSlots.GetValue(j));
+                    }
+                }
+                Sync<AscendC::HardEvent::S_MTE2>();
+            }
+            while (current < rank) {
+                shardMissTokens.SetValue(missCount, sortedTokens.GetValue(current));
+                shardMissPositions.SetValue(missCount++, static_cast<int16_t>(current));
+                priorSlots.SetValue(current++, -1);
+            }
+        } else
 #if RESIDENT_EXPERIMENT_VECTOR_INTERSECTION
         if (rank <= rowWidth_ && oldCount <= rowWidth_) {
             VectorIntersection(sortedTokens, oldTokens, oldSlots, priorSlots,
@@ -1358,6 +1400,7 @@ private:
     uint32_t rowWidth_ = 0;
     uint32_t requestWidth_ = 0;
     uint32_t shardCount_ = 0;
+    uint32_t stateStride_ = 0;
     uint32_t shardCapacity_ = 0;
     uint32_t shardCountStride_ = 0;
     uint32_t shardCountRequestStride_ = 0;
@@ -1634,9 +1677,10 @@ public:
     }
 
     __aicore__ inline void InitRing(__gm__ int32_t* indices, __gm__ int64_t* generations,
-        __gm__ int64_t* controls, uint32_t dummyBase, uint32_t generationStride)
+        __gm__ int64_t* controls, uint32_t dummyBase, uint32_t generationStride, uint32_t slots)
     {
         circular_ = true;
+        ringSlots_ = slots ? slots : 2 * capacity_;
         requestStates_.SetGlobalBuffer(indices, requestCount_);
         requestGenerations_.SetGlobalBuffer(generations, requestCount_);
         stateControls_.SetGlobalBuffer(controls, static_cast<uint64_t>(dummyBase + requestCount_) * generationStride);
@@ -2072,11 +2116,11 @@ private:
         // remains 32-byte aligned for DataCopy/DataCopyPad; the small gaps
         // are covered by packedElements' per-shard padding allowance.
 #if RESIDENT_FREE_SLOT_FIRST
-        ASSERT(totalOldCount <= capacity_);
+        if constexpr (!Circular) ASSERT(totalOldCount <= capacity_);
         const uint32_t unused = capacity_ - totalOldCount;
         const uint32_t freshCount = totalMissCount < unused ? totalMissCount : unused;
         const uint32_t evictionCount = totalMissCount - freshCount;
-        ASSERT(evictionCount <= totalEvictableCount);
+        if constexpr (!Circular) ASSERT(evictionCount <= totalEvictableCount);
         uint32_t remainingEvictions = evictionCount;
 #else
         uint32_t remainingEvictions = totalMissCount < totalEvictableCount
@@ -2124,7 +2168,7 @@ private:
                 static_cast<int32_t>(selectedCount));
             if constexpr (Circular) {
                 shardCounts_.SetValue(countOffset + kShardRingFirstSlot, static_cast<int32_t>(nextShardSlot));
-                nextShardSlot = (nextShardSlot + missCounts[shard]) & (2 * capacity_ - 1);
+                nextShardSlot = RingWrap(nextShardSlot + missCounts[shard], ringSlots_);
             }
             PublishGlobalCacheLine(shardCounts_, countOffset);
             evictableEnd = evictableOffset + selectedCount;
@@ -2154,7 +2198,7 @@ private:
                      ++localMiss) {
                     int16_t slot;
                     if constexpr (Circular) {
-                        slot = static_cast<int16_t>((cursor + globalMiss) & (2 * capacity_ - 1));
+                        slot = static_cast<int16_t>(RingWrap(cursor + globalMiss, ringSlots_));
                     } else
 #if RESIDENT_FREE_SLOT_FIRST
                     if (globalMiss >= freshCount) {
@@ -2244,7 +2288,8 @@ private:
             missCounts_.SetValue(header + kRingBaseBlock, blockTable.GetValue(0));
             missCounts_.SetValue(header + kRingBlockSize, static_cast<int32_t>(blockSize_));
             const uint32_t populated = totalOldCount + totalMissCount;
-            missCounts_.SetValue(header + kRingExpiredCount, populated > capacity_ ? populated - capacity_ : 0);
+            const uint32_t keep = ringSlots_ - capacity_;
+            missCounts_.SetValue(header + kRingExpiredCount, populated > keep ? populated - keep : 0);
         }
         WriteGlobalScalarVisible(missCounts_, header, static_cast<int32_t>(totalMissCount));
     }
@@ -2320,6 +2365,7 @@ private:
     uint32_t blockTableEntries_ = 0;
     uint32_t debugStage_ = 0;
     bool circular_ = false;
+    uint32_t ringSlots_ = 0;
     uint32_t dummyBase_ = 0;
     uint32_t generationStride_ = 0;
     AscendC::GlobalTensor<int32_t> requestStates_;
@@ -2360,7 +2406,7 @@ public:
         uint32_t capacity,
         uint32_t shardCountStride,
         uint32_t shardCountRequestStride,
-        uint32_t generationStride)
+        uint32_t generationStride, uint32_t stateStride = 0)
     {
         requestCount_ = requestCount;
         stateRowCount_ = stateRowCount;
@@ -2370,6 +2416,7 @@ public:
         requestWidth_ = rowsPerRequest_ * rowWidth_;
         shardCount_ = shardCount;
         capacity_ = capacity;
+        stateStride_ = stateStride ? stateStride : capacity;
         shardCountStride_ = shardCountStride;
         shardCountRequestStride_ = shardCountRequestStride;
         generationStride_ = generationStride;
@@ -2380,7 +2427,7 @@ public:
             * capacity_;
         const uint64_t stateShardElements =
             static_cast<uint64_t>(stateRowCount_)
-            * shardCount_ * capacity_;
+            * shardCount_ * stateStride_;
         topkIndices_.SetGlobalBuffer(topkIndices, requestElements);
         shardPacked_.SetGlobalBuffer(
             shardPacked, requestShardElements);
@@ -2464,10 +2511,11 @@ public:
 #endif
     }
 
-    __aicore__ inline void InitRing(__gm__ int32_t* header, uint32_t stride)
+    __aicore__ inline void InitRing(__gm__ int32_t* header, uint32_t stride, uint32_t slots)
     {
         ringHeader_.SetGlobalBuffer(header, static_cast<uint64_t>(requestCount_) * stride);
         ringHeaderStride_ = stride;
+        ringSlots_ = slots ? slots : 2 * capacity_;
     }
 
     __aicore__ inline void Process()
@@ -2528,7 +2576,8 @@ public:
         const uint64_t rowOffset = static_cast<uint64_t>(row) * rowWidth_;
         const uint64_t requestShardBase =
             static_cast<uint64_t>(request) * shardCount_ * capacity_;
-        const int32_t boundary = shardCounts_.GetValue(countBase + kMembershipBoundary + query);
+        const int32_t encodedBoundary = shardCounts_.GetValue(countBase + kMembershipBoundary + query);
+        const int32_t boundary = SfaHistoryEnd(encodedBoundary);
 
         // These buffers are private to the AIV. This task does not read any
         // resident state written by sibling tasks in the same launch.
@@ -2622,6 +2671,10 @@ public:
         AscendC::Adds(input, input, ReadGlobalScalarFresh(liveOrigins_, request), rowWidth_);
         AscendC::PipeBarrier<PIPE_V>();
 #endif
+        if (encodedBoundary < 0) {
+            AscendC::Adds(input, input, SfaLiveShift(encodedBoundary), rowWidth_);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
         uint64_t live = 0;
         AscendC::GatherMask(output, input, predicate.ReinterpretCast<uint32_t>(),
             true, rowWidth_, params, live);
@@ -2702,16 +2755,32 @@ public:
             + static_cast<uint64_t>(shard) * capacity_;
         const uint64_t oldStateOffset =
             (static_cast<uint64_t>(safeState) * shardCount_ + shard)
-            * capacity_;
+            * stateStride_;
 
         uint32_t nextCursor = 0;
         uint32_t expiredCount = 0;
+        uint32_t skipMiss = 0;
+        uint32_t firstSlot = 0;
         if (ringHeaderStride_ != 0) {
             const uint64_t header = static_cast<uint64_t>(request) * ringHeaderStride_;
             const uint32_t added = static_cast<uint32_t>(ReadGlobalScalarFresh(ringHeader_, header));
-            nextCursor = (ringHeader_.GetValue(header + kRingCursor) + added) & (2 * capacity_ - 1);
+            const uint32_t cursor = ringHeader_.GetValue(header + kRingCursor);
+            const uint32_t keep = ringSlots_ - capacity_;
+            nextCursor = RingWrap(cursor + added, ringSlots_);
             currentCount = static_cast<uint32_t>(shardCounts_.GetValue(requestCountOffset + kShardMissCount));
-            if (added == capacity_) oldCount = 0;  // The next readable half consists entirely of new IDs.
+            firstSlot = static_cast<uint32_t>(shardCounts_.GetValue(requestCountOffset + kShardRingFirstSlot));
+            if (added >= keep) oldCount = 0;
+            if (added > keep) {
+                // Attention uses all current slots. Only the last 'keep' misses
+                // survive to the next replay, possibly cutting through one shard.
+                const uint32_t ordinal = RingWrap(firstSlot + ringSlots_ - cursor, ringSlots_);
+                const uint32_t drop = added - keep;
+                if (ordinal < drop) {
+                    skipMiss = drop - ordinal < currentCount ? drop - ordinal : currentCount;
+                    currentCount -= skipMiss;
+                    firstSlot = RingWrap(firstSlot + skipMiss, ringSlots_);
+                }
+            }
             if (oldCount > 0) expiredCount = static_cast<uint32_t>(ringHeader_.GetValue(header + kRingExpiredCount));
         }
         if constexpr (RESIDENT_EXPERIMENT_SKIP_UNCHANGED) {
@@ -2743,7 +2812,8 @@ public:
         auto mergedTokens = mergedTokenBuf_.Get<int32_t>();
         auto mergedSlots = mergedSlotBuf_.Get<int16_t>();
 
-        if (oldCount > 0) {
+        const bool wide = ringHeaderStride_ && stateStride_ > capacity_ && oldCount + currentCount > capacity_;
+        if (oldCount > 0 && !wide) {
             CopyGlobalToLocalExact(
                 oldTokens, stateTokens_[oldStateOffset], oldCount);
             CopyGlobalToLocalExact(
@@ -2752,19 +2822,23 @@ public:
         if (currentCount > 0) {
             CopyGlobalToLocalExact(
                 currentTokens,
-                shardPacked_[requestShardOffset],
-                currentCount);
+                shardPacked_[requestShardOffset + skipMiss],
+                currentCount, skipMiss % (kDataBlockBytes / sizeof(int32_t)) == 0);
             if (ringHeaderStride_ != 0) {
                 // The union already produced sorted, disjoint misses. The finalizer appended
                 // this shard consecutively; no current hits need to be merged a second time.
                 const uint32_t width = (currentCount + 15U) & ~15U;
-                const int16_t first = static_cast<int16_t>(shardCounts_.GetValue(requestCountOffset + kShardRingFirstSlot));
-                AscendC::CreateVecIndex(priorSlots, first, width);
-                AscendC::Duplicate(mergedSlots, static_cast<int16_t>(2 * capacity_ - 1), width);
+                AscendC::CreateVecIndex(priorSlots, static_cast<int16_t>(firstSlot), width);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::And(priorSlots, priorSlots, mergedSlots, width);
-                AscendC::PipeBarrier<PIPE_V>();
+                const uint32_t tail = ringSlots_ - firstSlot;
+                const uint32_t aligned = (tail + 15U) & ~15U;
+                if (aligned < currentCount) {
+                    AscendC::CreateVecIndex(priorSlots[aligned], static_cast<int16_t>(aligned - tail), width - aligned);
+                }
                 Sync<AscendC::HardEvent::V_S>();
+                for (uint32_t i = tail; i < aligned && i < currentCount; ++i) {
+                    priorSlots.SetValue(i, static_cast<int16_t>(i - tail));
+                }
             } else {
                 CopyGlobalToLocalExact(priorSlots, priorSlots_[requestShardOffset], currentCount);
             }
@@ -2782,8 +2856,9 @@ public:
         uint32_t evictableIndex = 0;
         uint32_t mergedCount = 0;
         if (ringHeaderStride_ != 0) {
-            const uint32_t begin = (nextCursor + capacity_) & (2 * capacity_ - 1);
-            mergedCount = MergeRingState(oldCount, currentCount, begin, expiredCount);
+            const uint32_t begin = RingWrap(nextCursor + capacity_, ringSlots_);
+            mergedCount = wide ? MergeWideRing(oldStateOffset, oldCount, currentCount, begin) :
+                                 MergeRingState(oldCount, currentCount, begin, expiredCount);
         } else
 #if RESIDENT_EXPERIMENT_VECTOR_STATE
         if (VectorStateCapacity() && oldCount + currentCount <= kStateWidth) {
@@ -2836,7 +2911,7 @@ public:
         }
 
         Sync<AscendC::HardEvent::S_MTE3>();
-        if (mergedCount > 0) {
+        if (mergedCount > 0 && !wide) {
             CopyLocalToGlobalExact(
                 stateTokens_[oldStateOffset],
                 mergedTokens,
@@ -2926,7 +3001,7 @@ public:
             + static_cast<uint64_t>(shard) * capacity_;
         const uint64_t oldStateOffset =
             (static_cast<uint64_t>(safeState) * shardCount_ + shard)
-            * capacity_;
+            * stateStride_;
 
         auto oldTokens = oldTokenBuf_.Get<int32_t>();
         auto oldSlots = oldSlotBuf_.Get<int16_t>();
@@ -3046,6 +3121,60 @@ public:
     }
 
 private:
+    // At most W misses can move the write pointer ahead of the read pointer.
+    // Keep the next W old rows in UB before overwriting GM. Each old row is
+    // read once, and no second global index or additional kernel is needed.
+    __aicore__ inline uint32_t MergeWideRing(uint64_t base, uint32_t oldCount, uint32_t missCount,
+        uint32_t begin)
+    {
+        const uint32_t w = capacity_;
+        AscendC::LocalTensor<int32_t> oldIds[2] = {oldTokenBuf_.Get<int32_t>(), survivorTokenBuf_.Get<int32_t>()};
+        AscendC::LocalTensor<int16_t> oldSlots[2] = {oldSlotBuf_.Get<int16_t>(), survivorSlotBuf_.Get<int16_t>()};
+        auto ids = mergedTokenBuf_.Get<int32_t>();
+        auto slots = mergedSlotBuf_.Get<int16_t>();
+        auto newIds = currentTokenBuf_.Get<int32_t>();
+        auto newSlots = priorSlotBuf_.Get<int16_t>();
+        uint32_t miss = 0, buffered = 0, written = 0;
+        auto flush = [&]() {
+            Sync<AscendC::HardEvent::S_MTE3>();
+            CopyLocalToGlobalExact(stateTokens_[base + written], ids, buffered);
+            CopyLocalToGlobalExact(stateSlots_[base + written], slots, buffered);
+            Sync<AscendC::HardEvent::MTE3_S>();
+            written += buffered;
+            buffered = 0;
+        };
+        auto append = [&](int32_t token, int16_t slot) {
+            ids.SetValue(buffered, token);
+            slots.SetValue(buffered++, slot);
+            if (buffered == w) flush();
+        };
+        auto readTile = [&](uint32_t offset, uint32_t bank) {
+            if (offset >= oldCount) return;
+            const uint32_t n = oldCount - offset < w ? oldCount - offset : w;
+            CopyGlobalToLocalExact(oldIds[bank], stateTokens_[base + offset], n);
+            CopyGlobalToLocalExact(oldSlots[bank], stateSlots_[base + offset], n);
+        };
+        readTile(0, 0);
+        for (uint32_t start = 0, bank = 0; start < oldCount; start += w, bank ^= 1) {
+            readTile(start + w, bank ^ 1);
+            Sync<AscendC::HardEvent::MTE2_S>();
+            for (uint32_t j = 0; j < w && start + j < oldCount; ++j) {
+                const int16_t slot = oldSlots[bank].GetValue(j);
+                if (RingWrap(slot + ringSlots_ - begin, ringSlots_) >= ringSlots_ - w) continue;
+                const int32_t id = oldIds[bank].GetValue(j);
+                while (miss < missCount && newIds.GetValue(miss) < id) {
+                    append(newIds.GetValue(miss), newSlots.GetValue(miss));
+                    ++miss;
+                }
+                append(id, slot);
+            }
+            Sync<AscendC::HardEvent::S_MTE2>();
+        }
+        for (; miss < missCount; ++miss) append(newIds.GetValue(miss), newSlots.GetValue(miss));
+        if (buffered) flush();
+        return written;
+    }
+
     __aicore__ inline uint32_t MergeRingState(uint32_t oldCount, uint32_t missCount,
         uint32_t readableBegin, uint32_t expiredCount)
     {
@@ -3088,7 +3217,7 @@ private:
             }
             int16_t slot = oldSlots.GetValue(pos);
             if constexpr (!IndexedRingSlots) {
-                if (expiredCount && ((static_cast<uint32_t>(slot) - readableBegin) & capacity_)) slot = -1;
+                if (expiredCount && RingWrap(slot + ringSlots_ - readableBegin, ringSlots_) >= ringSlots_ - capacity_) slot = -1;
                 if (slot == -1) continue;
             }
             const int32_t oldId = oldIds.GetValue(pos);
@@ -3133,16 +3262,36 @@ private:
         auto positions = mergedTokenBuf_.Get<int32_t>();
         auto physicalOffsets = survivorTokenBuf_.Get<int32_t>();
         auto keep = selectedMaskBuf_.Get<uint8_t>();
-        AscendC::Adds(distance, oldSlotBuf_.Get<int16_t>(), static_cast<int16_t>(-static_cast<int32_t>(begin)), width);
-        AscendC::Duplicate(halfBit, static_cast<int16_t>(capacity_), width);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::And(distance, distance, halfBit, width);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Cast(physicalOffsets.ReinterpretCast<float>(), distance, AscendC::RoundMode::CAST_NONE, width);
-        AscendC::Duplicate(positions.ReinterpretCast<float>(), 0.0F, width);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Compare(keep, physicalOffsets.ReinterpretCast<float>(), positions.ReinterpretCast<float>(),
-            AscendC::CMPMODE::EQ, width);
+        if (ringSlots_ == 2 * capacity_) {
+            AscendC::Adds(distance, oldSlotBuf_.Get<int16_t>(), static_cast<int16_t>(-static_cast<int32_t>(begin)), width);
+            AscendC::Duplicate(halfBit, static_cast<int16_t>(capacity_), width);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::And(distance, distance, halfBit, width);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(physicalOffsets.ReinterpretCast<float>(), distance, AscendC::RoundMode::CAST_NONE, width);
+            AscendC::Duplicate(positions.ReinterpretCast<float>(), 0.0F, width);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Compare(keep, physicalOffsets.ReinterpretCast<float>(), positions.ReinterpretCast<float>(),
+                AscendC::CMPMODE::EQ, width);
+        } else {
+            const uint32_t end = RingWrap(begin + ringSlots_ - capacity_, ringSlots_);
+            auto slots = physicalOffsets.ReinterpretCast<float>();
+            auto limit = positions.ReinterpretCast<float>();
+            auto second = halfBit.ReinterpretCast<uint8_t>();
+            AscendC::Cast(slots, oldSlotBuf_.Get<int16_t>(), AscendC::RoundMode::CAST_NONE, width);
+            AscendC::Duplicate(limit, static_cast<float>(begin), width);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Compare(keep, slots, limit, AscendC::CMPMODE::GE, width);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Duplicate(limit, static_cast<float>(end), width);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Compare(second, slots, limit, AscendC::CMPMODE::LT, width);
+            AscendC::PipeBarrier<PIPE_V>();
+            auto lhs = keep.ReinterpretCast<uint16_t>();
+            auto rhs = second.ReinterpretCast<uint16_t>();
+            if (begin < end) AscendC::And(lhs, lhs, rhs, width / 16);
+            else AscendC::Or(lhs, lhs, rhs, width / 16);
+        }
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::CreateVecIndex(positions, static_cast<int32_t>(0), width);
         AscendC::PipeBarrier<PIPE_V>();
@@ -3629,7 +3778,9 @@ private:
     AscendC::GlobalTensor<int32_t> stateCounts_;
     AscendC::GlobalTensor<int64_t> stateGenerations_;
     AscendC::GlobalTensor<int32_t> ringHeader_;
+    uint32_t stateStride_ = 0;
     uint32_t ringHeaderStride_ = 0;
+    uint32_t ringSlots_ = 0;
     AscendC::TPipe pipe_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> oldTokenBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> oldSlotBuf_;
@@ -3934,7 +4085,7 @@ dsa_resident_sharded_union_kernel(
     uint32_t shardCapacity,
     uint32_t shardCountStride,
     uint32_t shardCountRequestStride,
-    uint32_t generationStride
+    uint32_t generationStride, uint32_t stateStride
 #ifdef RESIDENT_DCP_SHARDING
     , uint32_t dcpBits, uint32_t dcpRank
 #endif
@@ -3951,7 +4102,7 @@ dsa_resident_sharded_union_kernel(
         shardEvictableSlots,
         requestCount, stateRowCount, dummyStateBase,
         rowsPerRequest, rowWidth, shardCount, shardCapacity,
-        shardCountStride, shardCountRequestStride, generationStride);
+        shardCountStride, shardCountRequestStride, generationStride, stateStride);
 #ifdef RESIDENT_DCP_SHARDING
     op.InitDcp(dcpBits, dcpRank);
 #endif
@@ -4003,7 +4154,7 @@ dsa_resident_sorted_finalize_kernel(
     uint32_t blockTableWidth,
     uint32_t blockSize,
     uint32_t debugStage, __gm__ int32_t* ringStateIndices, __gm__ int64_t* ringGenerations,
-    __gm__ int64_t* ringControls, uint32_t dummyBase, uint32_t generationStride)
+    __gm__ int64_t* ringControls, uint32_t dummyBase, uint32_t generationStride, uint32_t ringSlots)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     DSAResidentSortedFinalizeKernel op;
@@ -4016,7 +4167,7 @@ dsa_resident_sorted_finalize_kernel(
         shardCountStride, shardCountRequestStride, missCountStride,
         blockTableWidth, blockSize, debugStage);
     if (ringControls != nullptr) {
-        op.InitRing(ringStateIndices, ringGenerations, ringControls, dummyBase, generationStride);
+        op.InitRing(ringStateIndices, ringGenerations, ringControls, dummyBase, generationStride, ringSlots);
     }
     op.Process();
 }
@@ -4044,7 +4195,7 @@ dsa_resident_sorted_update_kernel(
     uint32_t capacity,
     uint32_t shardCountStride,
     uint32_t shardCountRequestStride,
-    uint32_t generationStride, __gm__ int32_t* ringHeader, uint32_t headerStride)
+    uint32_t generationStride, __gm__ int32_t* ringHeader, uint32_t headerStride, uint32_t stateStride, uint32_t ringSlots)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     DSAResidentSortedUpdateKernel op;
@@ -4056,8 +4207,8 @@ dsa_resident_sorted_update_kernel(
         requestCount, stateRowCount,
         dummyStateBase, rowsPerRequest, rowWidth, shardCount,
         capacity, shardCountStride, shardCountRequestStride,
-        generationStride);
-    if (ringHeader != nullptr) op.InitRing(ringHeader, headerStride);
+        generationStride, stateStride);
+    if (ringHeader != nullptr) op.InitRing(ringHeader, headerStride, ringSlots);
     op.Process();
 }
 
@@ -4084,7 +4235,7 @@ dsa_resident_sorted_membership_update_kernel(
     uint32_t capacity,
     uint32_t shardCountStride,
     uint32_t shardCountRequestStride,
-    uint32_t generationStride, __gm__ int32_t* ringHeader, uint32_t headerStride
+    uint32_t generationStride, __gm__ int32_t* ringHeader, uint32_t headerStride, uint32_t stateStride, uint32_t ringSlots
 #ifdef RESIDENT_DCP_SHARDING
     , uint32_t dcpBits, uint32_t dcpRank,
     __gm__ int32_t* liveOrigins, __gm__ int32_t* selectedCounts
@@ -4099,11 +4250,11 @@ dsa_resident_sorted_membership_update_kernel(
         stateTokens, stateSlots, stateCounts, stateGenerations,
         requestCount, stateRowCount, dummyStateBase, rowsPerRequest,
         rowWidth, shardCount, capacity, shardCountStride,
-        shardCountRequestStride, generationStride);
+        shardCountRequestStride, generationStride, stateStride);
 #ifdef RESIDENT_DCP_SHARDING
     op.InitDcp(dcpBits, dcpRank, liveOrigins, selectedCounts);
 #endif
-    if (ringHeader != nullptr) op.InitRing(ringHeader, headerStride);
+    if (ringHeader != nullptr) op.InitRing(ringHeader, headerStride, ringSlots);
     op.ProcessMembership();
 }
 #endif
@@ -4216,7 +4367,7 @@ void dsa_resident_sharded_union_impl(
     uint32_t shardCountStride,
     uint32_t shardCountRequestStride,
     uint32_t generationStride,
-    uint32_t coreCount, [[maybe_unused]] uint32_t dcpBits, [[maybe_unused]] uint32_t dcpRank)
+    uint32_t coreCount, [[maybe_unused]] uint32_t dcpBits, [[maybe_unused]] uint32_t dcpRank, uint32_t stateStride)
 {
     const uint32_t logicalBlockCount = requestCount * shardCount;
     dsa_resident_sharded_union_kernel<<<
@@ -4240,7 +4391,7 @@ void dsa_resident_sharded_union_impl(
         static_cast<int16_t*>(shardEvictableSlots),
         requestCount, stateRowCount, dummyStateBase, rowsPerRequest,
         rowWidth, shardCount, shardCapacity, shardCountStride,
-        shardCountRequestStride, generationStride
+        shardCountRequestStride, generationStride, stateStride
 #ifdef RESIDENT_DCP_SHARDING
         , dcpBits, dcpRank
 #endif
@@ -4281,7 +4432,7 @@ void dsa_resident_sorted_plan_impl(
     uint32_t blockTableWidth,
     uint32_t blockSize,
     uint32_t coreCount, [[maybe_unused]] uint32_t dcpBits, [[maybe_unused]] uint32_t dcpRank,
-    [[maybe_unused]] void* liveOrigins, [[maybe_unused]] void* selectedCounts, uint32_t phase, bool circular)
+    [[maybe_unused]] void* liveOrigins, [[maybe_unused]] void* selectedCounts, uint32_t phase, bool circular, uint32_t stateStride, uint32_t ringSlots)
 {
     // 0 = both, 1 = finalize the miss payload, 2 = update membership/remap.
     if (phase != 2) {
@@ -4303,7 +4454,7 @@ void dsa_resident_sorted_plan_impl(
             shardCountRequestStride, missCountStride,
             blockTableWidth, blockSize, 0, static_cast<int32_t*>(requestStateIndices),
             static_cast<int64_t*>(requestStateGenerations),
-            circular ? static_cast<int64_t*>(stateGenerations) : nullptr, dummyStateBase, generationStride);
+            circular ? static_cast<int64_t*>(stateGenerations) : nullptr, dummyStateBase, generationStride, ringSlots);
         if (phase == 1) return;
     }
 #if RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
@@ -4329,7 +4480,7 @@ void dsa_resident_sorted_plan_impl(
         requestCount, stateRowCount, dummyStateBase,
         rowsPerRequest, rowWidth, shardCount, capacity,
         shardCountStride, shardCountRequestStride,
-        generationStride, circular ? static_cast<int32_t*>(missCounts) : nullptr, missCountStride
+        generationStride, circular ? static_cast<int32_t*>(missCounts) : nullptr, missCountStride, stateStride, ringSlots
 #ifdef RESIDENT_DCP_SHARDING
         , dcpBits, dcpRank, static_cast<int32_t*>(liveOrigins), static_cast<int32_t*>(selectedCounts)
 #endif
@@ -4380,7 +4531,7 @@ void dsa_resident_sorted_update_debug_impl(
         requestCount, stateRowCount, dummyStateBase,
         rowsPerRequest, rowWidth, shardCount, capacity,
         shardCountStride, shardCountRequestStride,
-        generationStride, nullptr, 0);
+        generationStride, nullptr, 0, capacity, 0);
 }
 
 void dsa_resident_sorted_plan_no_remap_impl(
@@ -4416,7 +4567,7 @@ void dsa_resident_sorted_plan_no_remap_impl(
     uint32_t generationStride,
     uint32_t blockTableWidth,
     uint32_t blockSize,
-    uint32_t coreCount, uint32_t, uint32_t, void*, void*, uint32_t, bool)
+    uint32_t coreCount, uint32_t, uint32_t, void*, void*, uint32_t, bool, uint32_t)
 {
     dsa_resident_sorted_finalize_kernel<<<
         ResidentPhysicalBlockCount(requestCount, coreCount),
@@ -4434,7 +4585,7 @@ void dsa_resident_sorted_plan_no_remap_impl(
             static_cast<int32_t*>(missCounts),
             requestCount, shardCount, capacity, shardCountStride,
             shardCountRequestStride, missCountStride,
-            blockTableWidth, blockSize, 0, nullptr, nullptr, nullptr, 0, 0);
+            blockTableWidth, blockSize, 0, nullptr, nullptr, nullptr, 0, 0, 0);
     const uint32_t logicalBlockCount = requestCount * shardCount;
     dsa_resident_sorted_state_update_kernel<<<
         ResidentPhysicalBlockCount(logicalBlockCount, coreCount),
@@ -4549,7 +4700,7 @@ void dsa_resident_sorted_finalize_debug_impl(
         static_cast<int32_t*>(debugInfo),
         requestCount, shardCount, capacity, shardCountStride,
         shardCountRequestStride, missCountStride,
-        blockTableWidth, blockSize, debugStage, nullptr, nullptr, nullptr, 0, 0);
+        blockTableWidth, blockSize, debugStage, nullptr, nullptr, nullptr, 0, 0, 0);
 }
 
 #endif

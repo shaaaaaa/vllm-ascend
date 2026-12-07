@@ -9,6 +9,7 @@
  */
 
 #include "kernel_operator.h"
+#include "sfa_preload_boundary.h"
 #include "prepare_sparse_indices_limits.h"
 
 namespace {
@@ -84,8 +85,11 @@ public:
         int32_t maxBoundary = 0;
         for (uint32_t row = 0; row < rowCount_; ++row) {
             if (rowReqIndices_.GetValue(row) == static_cast<int32_t>(req)) {
-                const int32_t boundary = splitBoundary_.GetValue(row);
-                maxBoundary = boundary > maxBoundary ? boundary : maxBoundary;
+                const int32_t encoded = splitBoundary_.GetValue(row);
+                const int32_t boundary = SfaHistoryEnd(encoded);
+                // Force the output pass for a fully resident shifted request.
+                const int32_t scanEnd = encoded < 0 && boundary == 0 ? 1 : boundary;
+                maxBoundary = scanEnd > maxBoundary ? scanEnd : maxBoundary;
             }
         }
         if (maxBoundary == 0) {
@@ -148,7 +152,7 @@ private:
             if (rowReqIndices_.GetValue(row) != static_cast<int32_t>(req)) {
                 continue;
             }
-            const int32_t boundary = splitBoundary_.GetValue(row);
+            const int32_t boundary = SfaHistoryEnd(splitBoundary_.GetValue(row));
             if (boundary <= static_cast<int32_t>(wordBase * 32)) {
                 continue;
             }
@@ -189,8 +193,10 @@ private:
             if (rowReqIndices_.GetValue(row) != static_cast<int32_t>(req)) {
                 continue;
             }
-            const int32_t boundary = splitBoundary_.GetValue(row);
-            if (boundary <= static_cast<int32_t>(wordBase * 32)) {
+            const int32_t encoded = splitBoundary_.GetValue(row);
+            const int32_t boundary = SfaHistoryEnd(encoded);
+            const int32_t shift = SfaLiveShift(encoded);
+            if (boundary <= static_cast<int32_t>(wordBase * 32) && !(wordBase == 0 && shift)) {
                 continue;
             }
             const uint64_t rowOffset = static_cast<uint64_t>(row) * rowWidth_;
@@ -198,6 +204,9 @@ private:
                 const uint64_t indexOffset = rowOffset + col;
                 const int32_t token = topkIndices_.GetValue(indexOffset);
                 if (token < 0 || token >= boundary) {
+                    if (wordBase == 0 && token >= boundary && shift) {
+                        topkIndices_.SetValue(indexOffset, token + shift);
+                    }
                     continue;
                 }
                 const uint32_t word = (static_cast<uint32_t>(token) >> 5) - wordBase;

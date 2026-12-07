@@ -373,7 +373,8 @@ class RecomputeScheduler(Scheduler):
                         else:
                             preempted_req = self.running.pop()
 
-                        if self._checkpoint_capture_enabled and preempted_req.num_output_tokens > 0:
+                        if (self._checkpoint_capture_enabled and preempted_req.num_output_tokens > 0
+                                and getattr(preempted_req, "dsa_preload_offset", None) is None):
                             self.connector.prepare_preemption_checkpoint((
                                 preempted_req.request_id,
                                 preempted_req.num_preemptions + 1,

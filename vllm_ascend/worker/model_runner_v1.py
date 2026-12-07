@@ -70,7 +70,8 @@ from vllm.v1.core.dsa_shared_pool import (
     PrefillLayerRef,
     build_prefill_layer_refs,
     dsa_scratch_blocks_for_topk,
-    dsa_scratch_multiplier,
+    dsa_preload_config,
+    dsa_scratch_tokens,
     dsa_shared_block_layout,
     paired_bank_indexer_block_map,
 )
@@ -147,7 +148,7 @@ from vllm_ascend.compilation.sfa_fail_stop import (
     uses_local_sfa_fail_stop,
 )
 from vllm_ascend.compilation.sfa_full_graph import SFAFullGraph
-from vllm_ascend.compilation.sfa_miss_trace import SFAMissWriter
+from vllm_ascend.compilation.sfa_miss_trace import CapturedMissCounts, SFAMissWriter, selected_topk_per_layer
 from vllm_ascend.core import selected_kv as skv
 from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
     RESIDENT_COUNT_CACHELINE_INTS,
@@ -784,10 +785,25 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             self.is_kv_producer = vllm_config.kv_transfer_config.is_kv_producer
             self.is_kv_consumer = vllm_config.kv_transfer_config.is_kv_consumer
         miss_dir = envs_ascend.VLLM_ASCEND_SFA_MISS_TRACE_DIR
-        if miss_dir and self.is_kv_consumer and sfa_full_graph_enabled(vllm_config):
+        log_ratio = envs_ascend.VLLM_ASCEND_SFA_LOG_MISS_RATIO
+        self._log_sfa_misses = log_ratio and self.is_kv_consumer and self.dsa_shrink_latent
+        if (self._log_sfa_misses
+                or (miss_dir and self.is_kv_consumer and sfa_full_graph_enabled(vllm_config))):
+            counter_store = None
+            if log_ratio and self.dsa_decoder_dcp:
+                from torch.distributed.distributed_c10d import _get_process_group_store
+
+                group = get_dcp_group()
+                counter_store = torch.distributed.PrefixStore(
+                    "sfa-miss/" + str(group.ranks[0]), _get_process_group_store(group.cpu_group)
+                )
             self._sfa_full_graph.miss_writer = SFAMissWriter(
                 miss_dir, self.device, dp_rank=self.dp_rank, tp_rank=get_tp_group().rank_in_group,
                 dcp_rank=self.dcp_rank, dcp_size=self.dcp_size, prefetch_type=prefetch_type,
+                counter_store=counter_store,
+                selected_topk=(lambda n: selected_topk_per_layer(
+                    self.positions.np[:self.query_start_loc.np[n]], self.dsa_index_topk
+                )) if log_ratio else None,
             )
         self._production_sample_perf = cold_perf_enabled() and not cold_perf_detailed_enabled()
         self._prefill_sample_perf = (
@@ -916,14 +932,14 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         self._shared_resident_failed = False
         self._resident_state_indices = None
         self._resident_state_generations = None
-        self._resident_scratch_capacity = (
-            self.decode_threshold * self.dsa_index_topk * dsa_scratch_multiplier()
-        )
+        self._resident_scratch_capacity = dsa_scratch_tokens(self.decode_threshold * self.dsa_index_topk)
+        self._sfa_preload = self.dsa_shrink_latent and dsa_preload_config() is not None
+        self._sfa_preload_boundaries = None
         if self.dsa_resident_cache:
             if not (
                 0
                 < self._resident_scratch_capacity
-                < MAX_INT16_SCRATCH_CAPACITY
+                <= MAX_INT16_SCRATCH_CAPACITY
             ):
                 raise ValueError(
                     "resident sparse cache stores scratch slots in signed "
@@ -997,6 +1013,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         planner_counts = counts
         rows = boundary = packed_rows = None
         frontiers = [0] * num_reqs
+        preload = getattr(scheduler_output, "dsa_preload_boundaries", None)
         compact_ids = [req for req in requests if compact and req in compact]
         if graph_frontiers is not None:
             by_id = dict(zip(requests, graph_frontiers, strict=True))
@@ -1027,7 +1044,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     raise RuntimeError("DCP compact requests exceed the resident planner width")
                 if graph_key is not None or uniform or frontier:
                     row_cpu[start:end] = row
-                    split_cpu[start:end] = frontier
+                    split_cpu[start:end] = preload.get(requests[row], frontier) if preload else frontier
                 if (graph_key is not None or frontier) and not uniform:
                     compact_rows.extend(range(start, end))
             rows = self._dsa_dcp_rows.copy_to_gpu(padded_tokens)
@@ -1546,6 +1563,8 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             cu_num_tokens, arange = self._get_cumsum_and_arange(num_scheduled_tokens)
             np.add(self.input_batch.num_computed_tokens_cpu[req_indices], arange, out=positions_np)
 
+        preload = getattr(scheduler_output, "dsa_preload_boundaries", None)
+        self._sfa_preload_boundaries = preload
         if self.layerwise_prefill_p_node:
             for block_table in block_tables_by_bank:
                 block_table.compute_slot_mapping(req_indices, positions_np)
@@ -1559,6 +1578,13 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             for row, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
                 origins[row] = self._dsa_dcp_scratch_origin if req_id in compact_requests else 0
             tables[0].compute_slot_mapping(req_indices, positions_np, origins)
+            tables[1].compute_slot_mapping(req_indices, positions_np)
+            tables.commit_slot_mapping(total_num_scheduled_tokens)
+        elif preload and any(boundary < 0 for boundary in preload.values()):
+            tables = self.input_batch.block_table
+            shifts = np.fromiter((max(0, ~preload.get(r, 0) >> 15)
+                                  for r in self.input_batch.req_ids[:num_reqs]), dtype=np.int32, count=num_reqs)
+            tables[0].compute_slot_mapping(req_indices, positions_np + shifts[req_indices])
             tables[1].compute_slot_mapping(req_indices, positions_np)
             tables.commit_slot_mapping(total_num_scheduled_tokens)
         else:
@@ -2769,6 +2795,14 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     tp_rank=cold_perf_tp_rank,
                     dp_rank=cold_perf_dp_rank,
                 )
+            native_misses = None
+            if (self._log_sfa_misses and staged_sfa_graph_key is None and dsa_req_ids
+                    and self.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)):
+                if cudagraph_mode == CUDAGraphMode.FULL:
+                    raise RuntimeError("Collecting misses in full-model replay requires an SFA target graph")
+                native_misses = CapturedMissCounts(len(dsa_req_ids))
+                get_forward_context().sfa_native_misses = native_misses
+                native_submit_ns = time.time_ns()
             self._cold_perf_forward_interval = None
             if self._cold_perf_sample_trace_req_ids:
                 self._cold_perf_last_npu_interval = None
@@ -2787,6 +2821,12 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             else:
                 hidden_states = self._model_forward(
                     num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
+                )
+            if native_misses is not None:
+                get_forward_context().sfa_native_misses = None
+                self._sfa_full_graph.miss_writer.submit_native(
+                    native_misses, tuple(dsa_req_ids), num_tokens_padded,
+                    int(num_scheduled_tokens_np.max()), native_submit_ns,
                 )
             if cold_perf_req_ids:
                 cold_perf_forward_end = time.perf_counter()
@@ -4462,6 +4502,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             resident_state_generations_cpu=resident_state_generations_cpu,
             sfa_full_graph=full_graph,
             sfa_dcp=dcp_batch,
+            sfa_preload_boundaries=getattr(dsa_dcp_scheduler_output, "dsa_preload_boundaries", None),
         )
 
         if logits_indices is not None and self.cache_config.kv_sharing_fast_prefill:
@@ -4947,10 +4988,11 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 return native(
                     StagedSFARouteReason.COLD_COMPACT_LAYOUT, *layout_failures
                 )
-        scratch_capacity = query_width * index_topk * dsa_scratch_multiplier()
+        scratch_capacity = getattr(self, "_resident_scratch_capacity", query_width * index_topk)
+        preload = getattr(self, "_sfa_preload_boundaries", None)
         if any(
-            frontier != 0 and frontier < scratch_capacity
-            for frontier in frontiers
+            0 < frontier < scratch_capacity and not (preload and request_ids[row] in preload)
+            for row, frontier in enumerate(frontiers)
         ):
             return StagedSFARouteDecision(
                 StagedSFARouteAction.FATAL,
@@ -6878,6 +6920,13 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             if self.dsa_shared_pool and isinstance(kv_cache_group.kv_cache_spec, AttentionSpec):
                 if kv_cache_group.kv_cache_spec.head_size > self.sparse_head_dim[-1]:
                     blocks_per_bundle = shared_layout.latent_blocks_per_bundle
+                    if self._sfa_preload and not self.dsa_decoder_dcp:
+                        # A shifted suffix may need coordinates beyond max_model_len.
+                        # Only grow the logical table, never the per-request KV pool.
+                        max_num_blocks_per_req = max(max_num_blocks_per_req, cdiv(
+                            self._resident_scratch_capacity + sum(dsa_preload_config()) + block_sizes[i] - 1,
+                            block_sizes[i]
+                        ))
                 else:
                     blocks_per_bundle = shared_layout.indexer_blocks_per_bundle
                 max_num_blocks_per_req = cdiv(

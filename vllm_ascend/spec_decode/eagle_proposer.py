@@ -1647,6 +1647,7 @@ class SpecDecodeBaseProposer(EagleProposer):
                 block_size=block_size,
                 num_new_tokens=self.net_num_new_slots_per_request,
                 max_model_len=self.max_model_len,
+                slot_position_shifts=getattr(cad, "sfa_preload_shifts", None),
             )
 
             # 3. Update the common attention metadata with the new (meta)data
@@ -1800,12 +1801,14 @@ class SpecDecodeBaseProposer(EagleProposer):
                 block_numbers = clamped_positions[0] // block_size
             else:
                 block_numbers = clamped_positions // block_size
-            block_ids = old_common_metadata.block_table_tensor.gather(dim=1, index=block_numbers.view(-1, 1))
-            block_ids = block_ids.view(-1)
-            if self.uses_mrope:
-                slot_mapping = block_ids * block_size + clamped_positions[0] % block_size
-            else:
-                slot_mapping = block_ids * block_size + clamped_positions % block_size
+            kv_positions = clamped_positions[0] if self.uses_mrope else clamped_positions
+            shifts = getattr(old_common_metadata, "sfa_preload_shifts", None)
+            kv_blocks = block_numbers
+            if shifts is not None:
+                kv_positions = kv_positions + shifts[:batch_size]
+                kv_blocks = kv_positions // block_size
+            block_ids = old_common_metadata.block_table_tensor.gather(dim=1, index=kv_blocks.view(-1, 1))
+            slot_mapping = block_ids.view(-1) * block_size + kv_positions % block_size
 
             # Mask out the slot mappings that exceed the max model length.
             # Otherwise, the KV cache will be inadvertently updated with the
@@ -2090,6 +2093,8 @@ class SpecDecodeBaseProposer(EagleProposer):
                 None,
             ),
             request_ids=getattr(common_attn_metadata, "request_ids", None),
+            sfa_preload_boundaries=getattr(common_attn_metadata, "sfa_preload_boundaries", None),
+            sfa_preload_shifts=getattr(common_attn_metadata, "sfa_preload_shifts", None),
             cold_compact_resumes=getattr(
                 common_attn_metadata,
                 "cold_compact_resumes",
@@ -2219,6 +2224,8 @@ class SpecDecodeBaseProposer(EagleProposer):
                 None,
             ),
             request_ids=getattr(common_attn_metadata, "request_ids", None),
+            sfa_preload_boundaries=getattr(common_attn_metadata, "sfa_preload_boundaries", None),
+            sfa_preload_shifts=getattr(common_attn_metadata, "sfa_preload_shifts", None),
             cold_compact_resumes=getattr(
                 common_attn_metadata,
                 "cold_compact_resumes",

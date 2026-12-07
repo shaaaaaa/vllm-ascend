@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def _plan(
-    top, boundaries, rows, table, states, generations, state, workspace, *, block_size, dcp=None, on_misses_ready=None
+    top, boundaries, rows, table, states, generations, state, workspace, *, block_size, dcp=None, on_misses_ready=None,
+    membership=False
 ):
     from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
         prepare_resident_sharded_union_,
@@ -20,7 +21,8 @@ def _plan(
     )
 
     mtp = top.shape[0] // table.shape[0]
-    prepare_resident_sharded_union_(top, boundaries, rows, states, generations, state, workspace, mtp=mtp, dcp=dcp)
+    prepare_resident_sharded_union_(top, boundaries, rows, states, generations, state, workspace,
+                                    mtp=mtp, dcp=dcp, query_membership=membership)
     return top, *prepare_sorted_resident_cache_fused_(
         top,
         table,
@@ -31,6 +33,7 @@ def _plan(
         block_size=block_size,
         dcp=dcp,
         on_misses_ready=on_misses_ready,
+        query_membership=membership,
     )
 
 
@@ -53,7 +56,7 @@ def test_resident_plan_meta_registration(planner):
     args = dict(tensors, miss_counts=miss_counts, block_size=128, dummy_state_base=1)
     if planner == "dcp":
         args.update(fused_remap=True, dcp_size=4, dcp_rank=0)
-    for options in ({}, {"phase": 1, "circular": True}, {"phase": 2, "circular": True}):
+    for options in ({}, {"phase": 1, "circular": True}, {"phase": 2, "circular": True, "ring_slots": 6144}):
         assert op(**args, **options)._cdata == miss_counts._cdata
 
 
@@ -86,6 +89,53 @@ def test_ring_plan_exact_wide_token_ids():
             assert misses[0, :expected_count].cpu().tolist() == order
         forward = [order.index(token) for token in tokens]
         assert top[:, 0, : len(tokens)].cpu().tolist() == [forward, forward[::-1]]
+
+
+@pytest.mark.parametrize("slots", [4096, 4113, 6144, 8192, 10003])
+def test_variable_ring_and_preload_kv(slots, monkeypatch):
+    pytest.importorskip("torch_npu")
+    from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
+        allocate_sorted_resident_state,
+        allocate_sorted_resident_workspace,
+    )
+    from vllm_ascend.utils import enable_custom_op
+
+    assert enable_custom_op()
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "3")
+    monkeypatch.setenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", str(slots))
+    device = torch.device("npu:0")
+    width, cutoff = 4096, 7808
+    shift = max(0, ((slots + 127) // 128) * 128 - cutoff)
+    encoded = ~((shift << 15) | cutoff) if shift else cutoff
+    state = allocate_sorted_resident_state(1, 1, 2, device=device, ring=True)
+    work = allocate_sorted_resident_workspace(1, 2, device=device, ring=True)
+    assert state.tokens.shape[-1] == max(32, (slots - width + 31) // 32 * 32)
+    rows = torch.zeros(2, dtype=torch.int32, device=device)
+    bounds = torch.full_like(rows, encoded)
+    table = torch.arange(1, 1 + (slots + 127) // 128, dtype=torch.int32, device=device)[None, :]
+    ids_by_slot = [-1] * slots
+    p = 0
+    for step in range(12):
+        selected = [(j * 41 + step * 413) % 15000 for j in range(width - 2)] + [cutoff, 16000 + step]
+        raw = torch.tensor(selected, dtype=torch.int32, device=device).reshape(2, 1, 2048)
+        top, ids, counts, targets = _plan(raw, bounds, rows, table, rows[:1], rows[:1].long(), state, work,
+                                    block_size=128, membership=True)
+        old = {t: s for s, t in enumerate(ids_by_slot) if t >= 0 and (s-p) % slots >= width}
+        expected = _shard_order((t for t in selected if t < cutoff and t not in old), work.shard_packed.shape[1])
+        n = int(counts.cpu()[0])
+        assert n == len(expected)
+        assert ids[0, :n].cpu().tolist() == expected
+        assert targets[0, :n].cpu().tolist() == [128 + (p+j) % slots for j in range(n)]
+        for j, token in enumerate(expected):
+            ids_by_slot[(p+j) % slots] = token
+            old[token] = (p+j) % slots
+        remapped = []
+        for q in (selected[:2048], selected[2048:]):
+            history = sorted((t for t in q if t < cutoff), key=lambda t: (t % work.shard_packed.shape[1], t))
+            remapped.extend(old[t] for t in history)
+            remapped.extend(t + shift for t in q if t >= cutoff)
+        assert top.flatten().cpu().tolist() == remapped
+        p = (p+n) % slots
 
 
 def test_ring_merge_skips_expired_slots_across_shards():

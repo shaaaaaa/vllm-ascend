@@ -269,6 +269,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     # One JSONL per rank with live target replay miss rows and K/PE payload bytes.
     # Non-sensitive setting. Logs contain the batch's request identifiers.
     "VLLM_ASCEND_SFA_MISS_TRACE_DIR": lambda: os.getenv("VLLM_ASCEND_SFA_MISS_TRACE_DIR", ""),
+    # D target forward. Sum new KV rows across the DCP group and report their share of valid top-k entries.
+    "VLLM_ASCEND_SFA_LOG_MISS_RATIO": lambda: bool(int(os.getenv("VLLM_ASCEND_SFA_LOG_MISS_RATIO", "0"))),
     # D only, non-sensitive. Per rank including the DMA submitter. Positive integer,
     # capped by CPU affinity and candidate rows. Types 2/3 default to 16, legacy DMA to 4.
     "VLLM_ASCEND_SFA_HOST_PACK_THREADS": _sfa_host_pack_threads,

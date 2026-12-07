@@ -496,7 +496,8 @@ class SFAFullGraph:
             raise RuntimeError("Full SFA replay stream differs from pointer upload stream")
         self._stream = stream
         try:
-            trace_live = entry.miss_counts is not None and not context.staged_sfa_graph_dummy_run
+            trace_live = (entry.miss_counts is not None and not context.staged_sfa_graph_dummy_run
+                          and binding is not None and bool(binding.request_ids))
             if trace_live:
                 submit_ns = time_ns()
             with torch.profiler.record_function("sfa_full_graph::target_replay"):

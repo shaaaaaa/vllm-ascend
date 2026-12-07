@@ -3,14 +3,28 @@
 """Opt-in, rank-local KV payload accounting for live SFA target replays."""
 
 import json
+import logging
 import os
 import socket
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import time_ns
+from types import SimpleNamespace
 
+import numpy as np
 import torch
+
+logger = logging.getLogger("vllm.sfa_miss")
+
+
+def selected_topk_per_layer(positions, topk):
+    """Causal top-k entries requested by real query rows, including MTP rows."""
+    if len(positions) == 0:
+        return 0
+    if positions.min() >= topk - 1:
+        return len(positions) * topk
+    return int(np.minimum(positions + 1, topk).sum())
 
 
 class CapturedMissCounts:
@@ -39,6 +53,24 @@ class CapturedMissCounts:
                 self.resident_rows[id(header)] = row
         self.layers[layer] = (row, transfer.k_bytes + transfer.pe_bytes, path, miss_id_d2h_bytes)
         self.transfers.add(id(transfer))
+
+    def observe_native(self, layer, counts, planes, dummy):
+        if layer in self.layers:
+            raise ValueError(f"Duplicate native SFA miss counts for {layer}")
+        # Native builders reuse their counters on the next layer.
+        if counts is None:
+            row = self.resident_rows.get(None)
+            if row is None:
+                row = len(self.counts)
+                self.counts.append(planes[0].new_zeros(self.capacity, dtype=torch.int32))
+                self.resident_rows[None] = row
+        else:
+            if counts.ndim != 1 or counts.numel() < self.capacity:
+                raise ValueError(f"Native SFA miss counts do not cover {self.capacity} requests")
+            row = len(self.counts)
+            self.counts.append(counts[:self.capacity].clone())
+        width = sum(t.shape[-1] * t.element_size() for t in planes[:2])
+        self.layers[layer] = (row, width, "dummy" if dummy else "sfa_copy", 0)
 
     def finish(self, transfers):
         if not self.counts or self.transfers != {id(transfer) for transfer in transfers}:
@@ -80,10 +112,17 @@ class SFAMissWriter:
 
     _depth = 4
 
-    def __init__(self, directory, device, *, dp_rank, tp_rank, dcp_rank, dcp_size, prefetch_type):
-        directory = Path(directory)
-        directory.mkdir(parents=True, exist_ok=True)
-        self.path = directory / f"miss-dp{dp_rank}-tp{tp_rank}-{socket.gethostname()}-{os.getpid()}-{time_ns()}.jsonl"
+    def __init__(self, directory, device, *, dp_rank, tp_rank, dcp_rank, dcp_size, prefetch_type,
+                 selected_topk=None, counter_store=None):
+        self.selected_topk = selected_topk
+        self.counter_store = counter_store
+        self.path = None
+        if directory:
+            directory = Path(directory)
+            directory.mkdir(parents=True, exist_ok=True)
+            self.path = (
+                directory / f"miss-dp{dp_rank}-tp{tp_rank}-{socket.gethostname()}-{os.getpid()}-{time_ns()}.jsonl"
+            )
         self.config = dict(
             dp_rank=dp_rank, tp_rank=tp_rank, dcp_rank=dcp_rank, dcp_size=dcp_size, prefetch_type=prefetch_type
         )
@@ -112,7 +151,8 @@ class SFAMissWriter:
         if len(request_ids) > captured.capacity:
             raise ValueError("SFA miss trace request count exceeds the capture capacity")
         if self.executor is None:
-            self.output = self.path.open("a", encoding="utf-8", buffering=1)
+            if self.path is not None:
+                self.output = self.path.open("a", encoding="utf-8", buffering=1)
             self.executor = ThreadPoolExecutor(
                 1, thread_name_prefix="sfa-miss", initializer=torch.npu.set_device, initargs=(self.device,)
             )
@@ -134,13 +174,48 @@ class SFAMissWriter:
             query_profile=key.query_profile,
             max_query_len=key.max_query_len,
         )
+        if self.selected_topk is not None:
+            fields["total_topk"] = self.selected_topk(len(request_ids)) * len(captured.layers)
         task = self.executor.submit(self._write, captured, request_ids, host, event, fields)
         self.pending.append((task, slots, slot))
 
+    def submit_native(self, captured, request_ids, tokens, width, submit_ns):
+        captured.finish(())
+        self.prepare(captured.table)
+        key = SimpleNamespace(request_capacity=len(request_ids), token_capacity=tokens,
+                              max_query_len=width, query_profile="native_decode")
+        self.submit(captured, key, request_ids, torch.npu.current_stream(), submit_ns)
+
     def _write(self, captured, request_ids, host, event, fields):
         event.synchronize()
-        fields.update(captured.record(host, request_ids))
-        self.output.write(json.dumps(fields, separators=(",", ":")) + "\n")
+        if "total_topk" in fields:
+            # Count a shared plan once per consuming layer. Ignore padded requests.
+            per_plan = host.numpy()[:, : len(request_ids)].sum(axis=1)
+            misses = sum(int(per_plan[row]) for row, *_ in captured.layers.values())
+            total = fields["total_topk"]
+            fields["local_miss_topk"] = misses
+            group_misses = misses
+            if self.counter_store is not None:
+                # Only this background thread uses these keys. The last DCP writer
+                # prints the cluster sum. No collective or barrier on the replay stream.
+                batch = str(fields["forward"])
+                self.counter_store.add(batch + "/miss", misses)
+                last = self.counter_store.add(batch + "/ranks", 1) == fields["dcp_size"]
+                group_misses = int(self.counter_store.get(batch + "/miss")) if last else None
+                if last:
+                    self.counter_store.delete_key(batch + "/miss")
+                    self.counter_store.delete_key(batch + "/ranks")
+            if group_misses is not None:
+                ratio = 100.0 * group_misses / total if total else 0.0
+                logger.info(
+                    "[SFA_MISS] dp=%d tp=%d dcp_size=%d forward=%d miss_topk=%d total_topk=%d load_pct=%.3f",
+                    fields["dp_rank"], fields["tp_rank"], fields["dcp_size"], fields["forward"],
+                    group_misses, total, ratio,
+                )
+                fields.update(miss_topk=group_misses, load_pct=ratio)
+        if self.output is not None:
+            fields.update(captured.record(host, request_ids))
+            self.output.write(json.dumps(fields, separators=(",", ":")) + "\n")
 
     def clear(self):
         try:
@@ -149,6 +224,7 @@ class SFAMissWriter:
         finally:
             if self.executor is not None:
                 self.executor.shutdown(wait=True)
-                self.output.close()
+                if self.output is not None:
+                    self.output.close()
                 self.executor = self.output = None
             self.free.clear()

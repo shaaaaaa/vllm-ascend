@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON, triton
@@ -51,8 +52,13 @@ def _shape(kwargs):
     )
 
 
-def _boundary(bases, frontiers, window):
-    return tuple(min((int(c) + 1) // window * window, f) if window > 0 else f for c, f in zip(bases, frontiers))
+def _boundary(bases, frontiers, window, preload=None, ids=()):
+    if window <= 0:
+        return tuple(frontiers)
+    if preload:
+        return tuple(preload[r] if r in preload else min((int(c) + 1) // window * window, f)
+                     for r, c, f in zip(ids, bases, frontiers))
+    return tuple(min((int(c) + 1) // window * window, f) for c, f in zip(bases, frontiers))
 
 
 class AsyncSFAModelRunner(NPUModelRunner):
@@ -102,6 +108,13 @@ class AsyncSFAModelRunner(NPUModelRunner):
                     layout.update(
                         live_origins=origins, seq_local=lengths[1].new_empty(n + 1),
                         local_capacity=n + 1, DCP_WORLD=self.dcp_size, DCP_RANK=self.dcp_rank,
+                    )
+                if getattr(self, "_sfa_preload", False) and not dcp:
+                    tp = get_tp_group()
+                    width = triton.cdiv(capacity, tp.world_size) if enable_dsa_cp_decoder() else 0
+                    layout.update(
+                        sparse_shifts=torch.zeros_like(lengths[1]), sparse_lengths=torch.empty_like(lengths[1]),
+                        SPARSE_CP_WIDTH=width, SPARSE_CP_START=tp.rank_in_group * width,
                     )
                 if getattr(self.ascend_config, "indexer_c8_shared_block_factor", 1) == 2:
                     layout.update(
@@ -329,6 +342,9 @@ class AsyncSFAModelRunner(NPUModelRunner):
             for i, (r, c) in enumerate(zip(ids, s.bases))
         ):
             return False
+        if getattr(self, "_log_sfa_misses", False) and np.any(s.bases < self.dsa_index_topk):
+            # The logging denominator needs exact positions below the causal top-k cap.
+            return False
         high = s.bases + 2
         if np.any(high + 2 > self.max_model_len):
             return False
@@ -338,8 +354,17 @@ class AsyncSFAModelRunner(NPUModelRunner):
             compact = scheduled.dsa_dcp_compact_req_ids
             if compact is None or any((req in compact) != bool(origin) for req, origin in zip(ids, origins)):
                 return False
+        preload = getattr(scheduled, "dsa_preload_boundaries", None)
+        if preload != getattr(s.common, "sfa_preload_boundaries", None):
+            return False
+        shifts = None
+        if preload and dcp is None and any(v < 0 for v in preload.values()):
+            shifts = np.asarray([max(0, ~preload.get(req, 0) >> 15) for req in ids])
         for index, group in enumerate(batch.block_table.block_tables):
-            last_column = (high + 1) // group.block_size
+            last = high + 1
+            if index == 0 and shifts is not None:
+                last = last + shifts
+            last_column = last // group.block_size
             if dcp is not None and index == 0:
                 # Check the full possible stripe extent identically on all TP ranks.
                 last_column = last_column // dcp.layout.world_size + origins // group.block_size
@@ -371,8 +396,8 @@ class AsyncSFAModelRunner(NPUModelRunner):
         else:
             # Both possible acceptance counts must leave the existing boundary exact.
             unchanged = (
-                _boundary(s.bases + 1, frontiers, s.window) == s.boundary
-                and _boundary(high, frontiers, s.window) == s.boundary
+                _boundary(s.bases + 1, frontiers, s.window, preload, ids) == s.boundary
+                and _boundary(high, frontiers, s.window, preload, ids) == s.boundary
             )
         if unchanged:
             self._async_validated_route = route
@@ -466,6 +491,11 @@ class AsyncSFAModelRunner(NPUModelRunner):
             dcp = getattr(item, "sfa_dcp", None)
             local_capacity = 0
             layout = {}
+            if getattr(item, "preload_key_lens", None) is not None:
+                cp = item.dsa_cp_context
+                layout.update(sparse_shifts=item.preload_shifts, sparse_lengths=item.preload_key_lens,
+                              SPARSE_CP_START=cp.local_start if cp is not None else 0,
+                              SPARSE_CP_WIDTH=cp.local_end_with_pad - cp.local_start if cp is not None else 0)
             if getattr(item, "indexer_c8_slot_mapping", None) is not None:
                 layout.update(
                     slots_c8=item.indexer_c8_slot_mapping, MIXED_C8=True,
@@ -595,7 +625,7 @@ class AsyncSFAModelRunner(NPUModelRunner):
             shape,
             context.staged_sfa_graph_key,
             frontiers,
-            _boundary(bases, frontiers, window),
+            _boundary(bases, frontiers, window, getattr(common, "sfa_preload_boundaries", None), ids),
             window,
             item.decode_remap_boundary_buffer._values,
             names[0],
