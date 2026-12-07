@@ -15,7 +15,7 @@ def event(name, pid, lane, start, duration, args=None, cat=""):
     return dict(name=name, pid=pid, tid=lane, ts=start, dur=duration, ph="X", args=args or {}, cat=cat)
 
 
-def trace_data(enabled, rank, batch=16, delayed_rank=3):
+def trace_data(enabled, rank, batch=16, delayed_rank=3, layers=3, slow_layer=1):
     clock = [0, -5, 7, 11][rank]
     size = batch * 6144 * 2
     graph = 47 if enabled else 81 + rank
@@ -56,7 +56,7 @@ def trace_data(enabled, rank, batch=16, delayed_rank=3):
 
         kernel("MaskedFill", 2)
         reduce(155)
-        for layer in range(3):
+        for layer in range(layers):
             kernel("RmsNorm" if layer == 0 else "AddRmsNormBias", 6)
             kernel("QuantBatchMatmul", 12, [batch, 6144])
             kernel("KvRmsNormRopeCache", 12)
@@ -67,7 +67,7 @@ def trace_data(enabled, rank, batch=16, delayed_rank=3):
             )
             kernel("TransposeBatchMatMul", 10)
             kernel("QuantBatchMatmul", 22)
-            reduce(2 * layer, not enabled and layer == 1 and replay == 0)
+            reduce(2 * layer, not enabled and layer == slow_layer and replay == 0)
             kernel("AddRmsNormDynamicQuant", 5)
             kernel("Swiglu", 6)
             kernel("QuantBatchMatmul", 18)
@@ -165,6 +165,117 @@ def test_kv_delivery_accounts_for_only_unhidden_time():
     empty = tr.ring_delivery(wait, mark, [], 10_000)
     assert empty["wait_empty_us"] == 100 and empty["bytes"] == 0
     assert "bytes" not in tr.ring_delivery(wait, mark, [moves[0]._replace(size=-1)], 10_000)
+
+
+def host_group(meta, entries, returns, *, mixed_ids=False, switch_worker=False):
+    cpu = tr.HostDmaCpu(apis_only=True)
+    ring = tr.RingTransfers(3, "verified")
+    layers = (51, 52, 53)
+    for i, layer in enumerate(layers):
+        conn = 10 * layer
+        tid = 8 if switch_worker and i == 1 else 7
+        begin = meta + entries[i] * 1000
+        ret = meta + returns[i] * 1000
+        dev = meta + (2000 + i * 500) * 1000
+        cpu.apis["batch"].add(tr.DmaBatchCall(2, tid, begin, begin + 1000, conn))
+        cpu.apis["write"].add(tr.DmaBatchCall(2, tid, ret - 1000, ret, conn + 2))
+        first = tr.Task(dev, dev + 1000, 89, -1, conn, "dma", "Memcpy", connection=conn)
+        mark = tr.Task(dev + 9000, dev + 10000, 89, -1, conn + 2, "write", "ValueWrite", connection=conn + 2)
+        ring.published[layer], ring.metadata_end[layer] = mark, meta
+        cpu.ready_tasks.add(mark)
+        if i == 0:
+            # Both a D2H ID batch and an H2D KV batch may have the same name.
+            if mixed_ids:
+                other = tr.DmaBatchCall(2, tid, dev + 2000, dev + 3000, conn + 1)
+                cpu.apis["batch"].add(other)
+            last = first._replace(start=dev + 4000, end=dev + 8000, task=conn + 1, connection=conn + int(mixed_ids))
+            probe = (first, last)
+            ring.worker_groups.append((layers, probe))
+        else:
+            ring.packets[layer] = [first]
+            cpu.kv_tasks.add(first)
+    owners = {}
+    cpu.link_ring(9, owners, probe)
+    tr.link_group_submissions(ring, cpu, owners)
+    return ring
+
+
+def test_cpu_submit_chain_uses_host_returns_and_paired_target_deadlines(capsys):
+    a = host_group(400_000, [20, 55, 85], [25, 60, 90])
+    b = host_group(7_600_000, [1020, 1155, 1175], [1035, 1160, 1180])
+    assert a.host_submissions[51]["host_path"][2]["A"] == 20_000
+    assert 51 not in a.packets and "to_submit_us" not in a.host_submissions[51]
+    dcp.report_delivery([(a.host_submissions[i], b.host_submissions[i]) for i in (51, 52, 53)], 1, "test")
+    report = capsys.readouterr().out
+    assert "original linked targets=2 meta->target +1095.0 us/site; complete entry chains=2/2" in report
+    assert "meta->A +1000.0(n=2)" in report and "A.return->B +90.0(n=2)" in report
+    assert "B.return->C -5.0(n=1)" in report and "sum=+1095.0" in report
+    assert "target=C pairs=1 meta->C=85.0/1175.0(+1090.0,n=1)" in report
+    assert "A->A.return=5.0/15.0(+10.0,n=1) A.return->B=30.0/120.0(+90.0,n=1)" in report
+    assert "B.return->C=25.0/15.0(-10.0,n=1)" in report
+
+
+def test_missing_a_submit_still_splits_at_its_host_return(capsys):
+    a = host_group(0, [20, 55, 85], [25, 60, 90])
+    b = host_group(0, [20, 55, 85], [25, 60, 90], mixed_ids=True)
+    assert 51 not in b.packets and "to_submit_us" not in b.host_submissions[51]
+    dcp.report_host_paths([(a.host_submissions[53], b.host_submissions[53])], 1)
+    report = capsys.readouterr().out
+    assert "complete entry chains=0/1" in report
+    assert "B->C=30.0/30.0(+0.0,n=1)" in report
+    assert "ready anchor: meta->A.return=25.0/25.0(+0.0,n=1) A.return->B=30.0/30.0(+0.0,n=1)" in report
+    assert "meta->A.return +0.0(n=1)" in report and "sum=+0.0" in report
+
+
+def test_worker_switch_or_backwards_host_mark_excludes_cross_layer_chain():
+    for ring in (
+        host_group(0, [20, 55, 85], [25, 60, 90], switch_worker=True),
+        host_group(0, [20, 55, 85], [70, 75, 90]),
+    ):
+        assert ring.host_submissions[53]["to_submit_us"] == 85
+        assert ring.host_submissions[53]["host_path"] == (51, "C", {"meta": 0})
+
+
+def trace_with_ring_worker(rank):
+    rows = trace_data(False, rank, delayed_rank=1, layers=4, slow_layer=3)
+    sites = [e["ts"] for e in rows if e["name"] == "SparseFlashAttention"]
+
+    def device(name, lane, task, start, duration, **attrs):
+        args = {"Task Type": name, "Task Id": task, "Physic Stream Id": lane, "Model Id": 81 + rank, **attrs}
+        rows.append(event(name, 9, lane, start, duration, args))
+
+    for replay, base in enumerate(sites[::4]):
+        args = {"Task Type": "AI_VECTOR_CORE", "Task Id": 200, "Physic Stream Id": 93, "Model Id": 81 + rank}
+        rows.append(event("sfa_copy_i32_s64", 9, 93, base - 0.75, 0.25, args))
+        device("MEM_WRITE_VALUE", 30, 1, base + 1, 0.25)
+        device("MEMCPY_ASYNC", 30, 2, base + 2, 1)
+        for i in range(3):
+            first = base + 20 + i * 12
+            entry = base + 10 + i * 12 + (i + 1 if rank == 1 else 0)
+            conn = 1000 + 100 * replay + i * 10
+            rows.append(event("aclrtMemcpyBatchAsync", 1, 20, entry, 1, {"connection_id": conn}))
+            rows.append(event("aclrtValueWrite", 1, 20, entry + 2, 1, {"connection_id": conn + 1}))
+            # No direction or byte count on the device packets.
+            device("MEMCPY_ASYNC", 89, i * 10 + 1, first, 1, connection_id=conn)
+            device("MEMCPY_ASYNC", 89, i * 10 + 2, first + 1, 1, connection_id=conn)
+            device("MEM_WRITE_VALUE", 89, i * 10 + 3, first + 3, 0.25, connection_id=conn + 1)
+            device("MEM_WAIT_VALUE", 30, 10 * (i + 1), first - 2, 6)
+            device("CAPTURE_RECORD", 30, 10 * (i + 1) + 1, first + 4, 0.25, **{"Event Id": 300 + i})
+            use = sites[4 * replay + i + 1]
+            device("CAPTURE_WAIT", 93, 201 + i, use - 0.75, 0.5, **{"Event Id": 300 + i})
+    return rows
+
+
+def test_tp_only_recovers_abc_worker_entries_from_four_exported_traces(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    for rank in range(4):
+        path = worker(tmp_path, False, rank)
+        path.write_text(json.dumps({"traceEvents": trace_with_ring_worker(rank)}), encoding="utf-8")
+    dcp.main(["--tp-only", "--kv-rank", "1", "--layers", "4", dcp.NO_DCP])
+    report = capsys.readouterr().out
+    assert "target=C pairs=1 meta->C=31.0/34.0(+3.0,n=1) complete=1" in report
+    assert "meta->A +1.0(n=1)" in report and "sum=+3.0" in report
+    assert "B.return->C=9.0/10.0(+1.0,n=1)" in report
 
 
 def test_kv_rank_reports_the_same_call_and_excludes_unknown_sizes(tmp_path, monkeypatch, capsys):

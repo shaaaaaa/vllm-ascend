@@ -601,6 +601,109 @@ def arrival_bounds(sites, ids, u):
     return low, high, None
 
 
+def report_host_paths(pairs, rank):
+    """Compare local worker intervals for the exact same late TP site on both ranks."""
+    steps = ("meta", "A", "B", "C")
+    by_role = defaultdict(list)
+    original_deltas = []
+    contributions = Counter()
+    uses = Counter()
+    complete = 0
+    for a, b in pairs:
+        linked = "to_submit_us" in a and "to_submit_us" in b
+        if linked:
+            delta = b["to_submit_us"] - a["to_submit_us"]
+            original_deltas.append(delta)
+        left, right = a.get("host_path"), b.get("host_path")
+        if left and right and left[:2] == right[:2]:
+            role = left[1]
+            x, y = left[2], right[2]
+            by_role[role].append((x, y))
+            if linked and role in x and role in y:
+                prefix = steps[1 : steps.index(role)]
+                complete += all(k in x and k in y for k in prefix)
+                route = ["meta"]
+                for prev in prefix:
+                    route.extend(k for k in (prev, prev + ".return") if k in x and k in y)
+                route.append(role)
+                for start, end in zip(route, route[1:]):
+                    key = f"{start}->{end}"
+                    contributions[key] += ((y[end] - y[start]) - (x[end] - x[start])) / US
+                    uses[key] += 1
+                continue
+        if linked:
+            contributions["ungrouped"] += delta
+            uses["ungrouped"] += 1
+    if not by_role and not original_deltas:
+        return
+    print(
+        f"[KV HOST] paired r0/r{rank} us per late site; A/B/C = first H2D API entry, .return = host ready-write return"
+    )
+
+    def observed(paths, *keys):
+        return [(a, b) for a, b in paths if all(k in a and k in b for k in keys)]
+
+    def interval(paths, start, end):
+        if not paths:
+            return "n/a[n=0]"
+        a, b = (mean((p[end] - p[start]) / US for p in side) for side in zip(*paths))
+        return f"{a:.1f}/{b:.1f}({b - a:+.1f},n={len(paths)})"
+
+    if original_deltas:
+        n = len(original_deltas)
+        print(
+            f"  original linked targets={n} meta->target {mean(original_deltas):+.1f} us/site; "
+            f"complete entry chains={complete}/{n}"
+        )
+        # Each site uses disjoint observed boundaries up to its own deadline.
+        # Bridge missing internal anchors in one measured interval.
+        detail = ", ".join(
+            f"{key} {value / n:+.1f}(n={uses[key]})"
+            for key, value in sorted(contributions.items(), key=lambda item: -abs(item[1]))
+        )
+        print(
+            f"    additive across all {n} original sites, signed us/site: {detail}; "
+            f"sum={sum(contributions.values()) / n:+.1f}"
+        )
+    for index, role in enumerate(steps[1:], 1):
+        paths = by_role.get(role)
+        if not paths:
+            continue
+        prefix = steps[: index + 1]
+        full = observed(paths, *prefix)
+        target = observed(paths, role)
+        print(f"  target={role} pairs={len(paths)} meta->{role}={interval(target, 'meta', role)} complete={len(full)}")
+        if index > 1 and full:
+            print(
+                "    additive entries: "
+                + " ".join(f"{a}->{b}={interval(full, a, b)}" for a, b in zip(prefix, prefix[1:]))
+            )
+        if index > 1 and len(full) < len(paths):
+            print(
+                "    available entries: "
+                + " ".join(f"{a}->{b}={interval(observed(paths, a, b), a, b)}" for a, b in zip(prefix, prefix[1:]))
+            )
+        if len(target) < len(paths):
+            cut = role + ".return"
+            print(f"    meta->{cut}={interval(observed(paths, cut), 'meta', cut)}")
+        for prev, nxt in zip(prefix[1:], prefix[2:]):
+            cut = prev + ".return"
+            split = observed(paths, prev, cut, nxt)
+            if split:
+                print(
+                    f"    {prev}->{nxt} split: {prev}->{cut}={interval(split, prev, cut)} "
+                    f"{cut}->{nxt}={interval(split, cut, nxt)}"
+                )
+            # The ready write is independently identifiable when the first
+            # layer's DMA direction or API link is missing.
+            ready = observed(paths, cut, nxt)
+            if len(ready) > len(split):
+                print(
+                    f"    ready anchor: meta->{cut}={interval(ready, 'meta', cut)} "
+                    f"{cut}->{nxt}={interval(ready, cut, nxt)}"
+                )
+
+
 def report_delivery(pairs, rank, label):
     """Same replay, layer and TP site. All subtractions are on rank-local clocks."""
     print(f"[KV DELIVERY] {label}; paired mean r0/r{rank} (r{rank} minus r0), us unless stated")
@@ -641,6 +744,7 @@ def report_delivery(pairs, rank, label):
         f"{len(sized) - more - len(equal)} missing_bytes={len(pairs) - len(sized)}/{len(pairs)} "
         f"equal_byte_H2D_active={show('h2d_us', equal)}"
     )
+    report_host_paths(pairs, rank)
 
 
 def long_tail_summary(ref, cohorts, clocks, ids, layer_stats, kv_rank=None):
@@ -826,7 +930,7 @@ def main(argv=None):
         "--kv-rank",
         type=int,
         choices=(1, 2, 3),
-        help="compare per-layer KV delivery on this TP peer and rank 0 using existing exports",
+        help="compare layer KV delivery and the worker's A/B/C DMA submission times against rank 0 in existing exports",
     )
     parser.add_argument("--export-missing", action="store_true", help="export only this DCP-off capture's raw TP peers")
     parser.add_argument("--layers", type=int, default=78)

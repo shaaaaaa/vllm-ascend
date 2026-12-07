@@ -1062,6 +1062,8 @@ class RingTransfers:
         self.records = {}
         self.packets = {}
         self.published = {}
+        self.worker_groups = []
+        self.host_submissions = {}
         self.metadata_end = {}
         self.lanes_by_first_layer = {}
         self.to_first = []
@@ -1241,7 +1243,7 @@ def split_worker_ids(packets, windows, feeder_mode, known_id_mode):
     return cuts.pop(), (matches[0][1] if len(matches) == 1 else None)
 
 
-def ring_stages(rep, tracks, known, worker_calls=None, known_id_mode=None):
+def ring_stages(rep, tracks, known, worker_calls=None, known_id_mode=None, *, host_groups=False):
     inline = inline_layer_ids(rep)
     groups = [list(range(i + 1, end)) for i, end in zip(inline, [*inline[1:], rep.expected]) if end > i + 1]
     planners = {bisect.bisect_left(rep.sfa_times, t.start): t for t in rep.main if t.op in RING_END_KERNELS}
@@ -1316,6 +1318,11 @@ def ring_stages(rep, tracks, known, worker_calls=None, known_id_mode=None):
         if sync is not None:
             rings.submit_to_id_ready.append(sync.sync_return - sync.id_submit)
             rings.header_to_id_ready.append(max(0, sync.sync_return - early))
+        if host_groups:
+            # Older workers could submit both ID D2H and A KV H2D with the
+            # batch API. Inspect both endpoints before using this host anchor.
+            probe = a_burst if cut is None and all(t.direction in ("", "H2D") for t in a_burst) else ()
+            rings.worker_groups.append((tuple(layer for layer, _, _ in acks), probe))
         if rings.example is None or (a_burst and rings.example["first_kv_task"] is None):
             id_tasks = rings.id_batches.get(first)
             first_id = id_tasks[0] if id_tasks else None
@@ -1462,12 +1469,60 @@ def ring_delivery(wait, publish, burst, metadata_end):
         wait_active_us=busy / 1000,
         wait_gaps_us=(end_clip - start_clip - busy) / 1000,
         wait_tail_us=(hi - end_clip) / 1000,
-        _first=first,
-        _metadata_end=metadata_end,
     )
     if all(t.size > 0 for t in burst):
         row["bytes"] = sum(t.size for t in burst)
     return row
+
+
+def link_group_submissions(ring, cpu, submissions):
+    def owner(task):
+        return submissions.get((task.stream, task.start, task.end, task.task))
+
+    for layers, probe in ring.worker_groups:
+        meta = ring.metadata_end[layers[0]]
+        head = owner(probe[0]) if probe else None
+        recovered = (
+            head is not None
+            and head in cpu.apis["batch"]
+            and head == owner(probe[-1])
+            and meta <= head.begin <= probe[0].start
+        )
+        points = {"meta": 0}
+        threads = set()
+        separate_marks = len({ring.published[layer] for layer in layers}) == len(layers)
+        for index, layer in enumerate(layers):
+            role = "ABC"[index] if index < 3 else f"L{layer}"
+            info = ring.host_submissions[layer] = {}
+            # ID download and KV would require two separate host calls. A
+            # single batch owning both endpoints provides an extra CPU anchor,
+            # while preserving the original packet-resolved comparison cohort.
+            extra_head = index == 0 and recovered
+            burst = probe if extra_head else ring.packets.get(layer)
+            submit_end = meta
+            if burst:
+                first = min(burst, key=lambda t: (t.start, t.task))
+                call = owner(first)
+                if call and meta <= call.begin <= first.start:
+                    points[role] = call.begin - meta
+                    submit_end = call.end
+                    threads.add((call.pid, cpu.thread_ids.get(call, str(call.tid))))
+                    if not extra_head:
+                        info.update(
+                            to_submit_us=(call.begin - meta) / 1000,
+                            submitting_us=(min(call.end, first.start) - call.begin) / 1000,
+                            after_submit_us=max(0, first.start - call.end) / 1000,
+                        )
+            ready = owner(ring.published[layer])
+            if ready and submit_end <= ready.begin:
+                # This marks the host return from aclrtValueWrite. The device
+                # need not have completed the previous layer's DMA yet.
+                points[role + ".return"] = ready.end - meta
+                threads.add((ready.pid, cpu.thread_ids.get(ready, str(ready.tid))))
+            if index < 3:
+                ordered = list(points.values()) == sorted(points.values())
+                path = points.copy() if separate_marks and len(threads) <= 1 and ordered else {"meta": 0}
+                info["host_path"] = (layers[0], role, path)
 
 
 def measured_replay(rep, comm, stages, aux, ring=None, dma_observed=(), *, kv_delivery=False):
@@ -1661,6 +1716,7 @@ def measured_replay(rep, comm, stages, aux, ring=None, dma_observed=(), *, kv_de
             )
             if kv_delivery and wait and publish:
                 layers[i]["delivery"] = ring_delivery(wait, publish, burst, ring.metadata_end[i])
+                layers[i]["delivery"].update(ring.host_submissions.get(i, {}))
     families = defaultdict(list)
     for t in [*front, *comm]:
         families[t.op].append(t)
@@ -1782,7 +1838,7 @@ def capture(
             # captures the vllm-ascend planner alone cannot identify the installed
             # LMCache-Ascend transfer ABI. Establish it on the transfer streams.
             archived_mode = "full" if full_table_reference and any(t.op == "ring_plan" for t in rep.main) else None
-            ring = ring_stages(rep, transfers, {}, worker_calls, archived_mode)
+            ring = ring_stages(rep, transfers, {}, worker_calls, archived_mode, host_groups=kv_delivery)
             rings[rep] = ring
             if ring:
                 id_protocols[rep.stream, rep.model].update(ring.id_protocols)
@@ -1791,19 +1847,8 @@ def capture(
         for scatter, burst in stages[3].items():
             if burst:
                 native_by_scatter[rep.model, rep.stream, scatter.stream, scatter.task].add(burst[0].stream)
-    out = []
-    for rep, stages in stages_by_replay.items():
-        if native_by_scatter and stages[-1].startswith("verified_"):
-            stages = dma_stages(rep, transfers, native_by_scatter)
-        track = [t for t in comm.inside(rep.start, rep.end) if t.model in BAD_ID or t.model == rep.model]
-        aux = [
-            t
-            for lane, index in aux_index.items()
-            if lane != rep.stream
-            for t in index.inside(rep.start, rep.end)
-            if t.model == rep.model
-        ]
-        ring = rings.get(rep)
+    probes = set()
+    for rep, ring in rings.items():
         modes = id_protocols.get((rep.stream, rep.model), set())
         if (
             ring
@@ -1819,37 +1864,49 @@ def capture(
                 )
             )
         ):
-            ring = ring_stages(
-                rep, transfers, native_by_group, worker_calls, next(iter(modes)) if len(modes) == 1 else None
+            rings[rep] = ring = ring_stages(
+                rep,
+                transfers,
+                native_by_group,
+                worker_calls,
+                next(iter(modes)) if len(modes) == 1 else None,
+                host_groups=kv_delivery,
             )
-        moves = [t for index in transfers.values() for t in index.inside(rep.start, rep.end) if t.op == "dma"]
-        out.append(measured_replay(rep, track, stages, aux, ring, moves, kv_delivery=kv_delivery))
-        if cpu_report is not None and ring is not None:
-            cpu.kv_tasks.update(t for packet in ring.packets.values() for t in packet)
+        if cpu is not None and ring is not None:
             cpu.ready_tasks.update(ring.published.values())
-        elif kv_delivery and ring is not None:
-            for stats in out[-1]["layer_stats"].values():
-                first = stats.get("delivery", {}).get("_first")
-                if first is not None:
-                    cpu.kv_tasks.add(first)
+            for burst in ring.packets.values():
+                if cpu_report is not None:
+                    cpu.kv_tasks.update(burst)
+                elif burst:
+                    cpu.kv_tasks.add(min(burst, key=lambda t: (t.start, t.task)))
+            if kv_delivery:
+                for _, probe in ring.worker_groups:
+                    if probe:
+                        probes.update((probe[0], probe[-1]))
     if cpu is not None:
         submits = {} if kv_delivery else None
-        links = cpu.link_ring(pid, submits)
+        links = cpu.link_ring(pid, submits, probes)
         if submits is not None:
-            for row in out:
-                for stats in row["layer_stats"].values():
-                    delivery = stats.get("delivery")
-                    if delivery and "_first" in delivery:
-                        first = delivery.pop("_first")
-                        meta = delivery.pop("_metadata_end")
-                        call = submits.get((first.stream, first.start, first.end, first.task))
-                        if call and meta <= call.begin <= first.start:
-                            delivery["to_submit_us"] = (call.begin - meta) / 1000
-                            delivery["submitting_us"] = (min(call.end, first.start) - call.begin) / 1000
-                            delivery["after_submit_us"] = max(0, first.start - call.end) / 1000
+            for ring in rings.values():
+                if ring is not None:
+                    link_group_submissions(ring, cpu, submits)
         if cpu_report is not None:
             cpu_report.update(cpu.summary(reps, kept))
             cpu_report["links"] = links
+    out = []
+    for rep, stages in stages_by_replay.items():
+        if native_by_scatter and stages[-1].startswith("verified_"):
+            stages = dma_stages(rep, transfers, native_by_scatter)
+        track = [t for t in comm.inside(rep.start, rep.end) if t.model in BAD_ID or t.model == rep.model]
+        aux = [
+            t
+            for lane, index in aux_index.items()
+            if lane != rep.stream
+            for t in index.inside(rep.start, rep.end)
+            if t.model == rep.model
+        ]
+        moves = [t for index in transfers.values() for t in index.inside(rep.start, rep.end) if t.op == "dma"]
+        out.append(measured_replay(rep, track, stages, aux, rings.get(rep), moves, kv_delivery=kv_delivery))
     return out, dict(skipped)
 
 
@@ -2983,10 +3040,15 @@ class HostDmaCpu:
                         self.flow_ends[lane][pid, ns(event["ts"])].add(key)
             yield event
 
-    def link_ring(self, pid, kv_submits=None):
+    def link_ring(self, pid, submissions=None, probes=()):
         coverage = {}
+        probe_keys = {(t.stream, t.start, t.end, t.task) for t in probes}
         for tasks, kind, calls in (
-            (self.kv_tasks, "MEMCPY_ASYNC", self.apis["batch"] | self.apis["copy"]),
+            (
+                self.kv_tasks.union(probes) if probes else self.kv_tasks,
+                "MEMCPY_ASYNC",
+                self.apis["batch"] | self.apis["copy"],
+            ),
             (self.ready_tasks, "MEM_WRITE_VALUE", self.apis["write"]),
         ):
             by_stream = defaultdict(list)
@@ -2997,8 +3059,10 @@ class HostDmaCpu:
                 owners = match_dma_batches(
                     (), pid, rows, calls, self.flow_ends[lane], host_flows=self.flow_starts, kinds={kind}
                 )
-                if kv_submits is not None and kind == "MEMCPY_ASYNC":
-                    kv_submits.update(((lane, t.begin, t.end, t.task), c) for t, c in owners.items())
+                if submissions is not None:
+                    submissions.update(((lane, t.begin, t.end, t.task), c) for t, c in owners.items())
+                if probe_keys and kind == "MEMCPY_ASYNC":
+                    owners = {t: c for t, c in owners.items() if (lane, t.begin, t.end, t.task) not in probe_keys}
                 matched += len(owners)
                 for call in set(owners.values()):
                     if kind == "MEM_WRITE_VALUE":
@@ -3008,7 +3072,10 @@ class HostDmaCpu:
                     else:
                         label = "ring KV H2D scalar submit (linked)"
                     self.scopes[label].add(call)
-            coverage["KV DMA tasks" if kind in DMA else "ready writes"] = [matched, len(tasks)]
+            coverage["KV DMA tasks" if kind in DMA else "ready writes"] = [
+                matched,
+                len(self.kv_tasks) if kind in DMA else len(self.ready_tasks),
+            ]
         return coverage
 
     def summary(self, candidates, kept, caller_before=None):
