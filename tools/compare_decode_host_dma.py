@@ -834,7 +834,7 @@ def host_replay_counts(spans):
     }
 
 
-def read_hardware(path, host_spans=None, *, between=False, worker_calls=None, host_cpu=None):
+def read_hardware(path, host_spans=None, *, between=False, worker_calls=None, host_cpu=None, observe_event=None):
     annotations = {}
     shapes = sidecar_shapes(path)
 
@@ -842,6 +842,8 @@ def read_hardware(path, host_spans=None, *, between=False, worker_calls=None, ho
         for event in events(path):
             args = event.get("args") or {}
             name = event.get("name", "")
+            if observe_event is not None:
+                observe_event(event, name, args)
             if host_cpu is not None and "Task Type" not in args:
                 host_cpu.observe(event, name, args)
             if worker_calls is not None:
@@ -1669,11 +1671,17 @@ def complete_targets(reps):
     return kept, skipped
 
 
-def capture(path, layers, host_spans=None, *, full_table_reference=False, cpu_report=None):
+def capture(path, layers, host_spans=None, *, full_table_reference=False, cpu_report=None, inspector=None):
     print(f"[READ] {path}  device kernels, collective sizes and DMA", file=sys.stderr, flush=True)
     worker_calls = RingWorkerCalls()
     cpu = HostDmaCpu() if cpu_report is not None else None
-    devices = read_hardware(path, host_spans, worker_calls=worker_calls, host_cpu=cpu)
+    devices = read_hardware(
+        path,
+        host_spans,
+        worker_calls=worker_calls,
+        host_cpu=cpu,
+        observe_event=inspector.observe_event if inspector is not None else None,
+    )
     worker_calls.index()
     found = {pid: discover(core, layers) for pid, (core, _, _) in devices.items()}
     pids = [pid for pid, replays in found.items() if replays]
@@ -1712,6 +1720,8 @@ def capture(path, layers, host_spans=None, *, full_table_reference=False, cpu_re
         lane: TimeIndex(t for t in tasks if t.op not in COPY and t.model not in BAD_ID) for lane, tasks in core.items()
     }
     kept, skipped = complete_targets(reps)
+    if inspector is not None:
+        inspector.inspect_device(core, comm, transfers, reps, kept)
     stages_by_replay, native_by_scatter = {}, defaultdict(set)
     rings, native_by_group, id_protocols = {}, defaultdict(set), defaultdict(set)
     archived_worker = worker_directory(path)
