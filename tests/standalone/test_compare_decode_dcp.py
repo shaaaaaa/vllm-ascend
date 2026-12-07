@@ -139,6 +139,59 @@ def test_matching_tp_durations_place_long_tail_after_entry(tmp_path, monkeypatch
     assert "majority counts={'after': 1}" in text
 
 
+def test_kv_delivery_accounts_for_only_unhidden_time():
+    def dma(begin, end, task, size):
+        return tr.Task(begin * 1000, end * 1000, 89, -1, task, "dma", "Memcpy", size=size)
+
+    mark = tr.Task(119_000, 120_000, 89, -1, 4, "write", "MEM_WRITE_VALUE")
+    moves = [dma(30, 50, 1, 1024), dma(45, 65, 2, 2048), dma(85, 110, 3, 1024)]
+    wait = (20_000, 125_000)
+    stats = tr.ring_delivery(wait, mark, moves, 10_000)
+    assert [stats[k] for k in ("need_us", "first_us", "ready_us", "h2d_us", "gaps_us", "bytes")] == [
+        10,
+        20,
+        110,
+        60,
+        20,
+        4096,
+    ]
+    assert [stats[k] for k in ("wait_before_us", "wait_active_us", "wait_gaps_us", "wait_tail_us")] == [10, 60, 20, 10]
+    late = tr.ring_delivery((55_000, 95_000), mark, moves, 10_000)
+    assert [late[k] for k in ("wait_before_us", "wait_active_us", "wait_gaps_us", "wait_tail_us")] == [0, 20, 20, 0]
+    early = tr.ring_delivery((140_000, 145_000), mark, moves, 10_000)
+    assert sum(v for k, v in early.items() if k.startswith("wait_")) == 0
+    missing = tr.ring_delivery(wait, mark, None, 10_000)
+    assert missing["wait_unknown_us"] == 100 and "bytes" not in missing
+    empty = tr.ring_delivery(wait, mark, [], 10_000)
+    assert empty["wait_empty_us"] == 100 and empty["bytes"] == 0
+    assert "bytes" not in tr.ring_delivery(wait, mark, [moves[0]._replace(size=-1)], 10_000)
+
+
+def test_kv_rank_reports_the_same_call_and_excludes_unknown_sizes(tmp_path, monkeypatch, capsys):
+    peers = {}
+    for rank in range(4):
+        path = worker(tmp_path, False, rank, delayed_rank=1)
+        peers[rank] = dcp.read_peer(path, 3)
+        entry = {"wait_active_us": 300 * rank, "h2d_us": 350 + rank}
+        if rank == 1:
+            entry["bytes"] = 4096
+        peers[rank].rows = [
+            dict(start=k, layer_stats={1: {"pending_us": 300 * rank, "delivery": entry}}) for k in peers[rank].rounds
+        ]
+    ref = peers[0]
+    long = next(t for t in ref.physical if t.end - t.start >= ref.long_ns)
+    dcp.peers_report(peers, [long], kv_rank=1)
+    report = capsys.readouterr().out
+    assert "[KV DELIVERY] r1 uniquely last at O projection; 1 verified KV wait pairs" in report
+    assert "[KV DELIVERY] rank0_ts_us=" in report
+    assert "active=0.0/300.0(+300.0,n=1)" in report
+    assert "missing_bytes=1/1" in report and "equal_byte_H2D_active=n/a[n=0]" in report
+    monkeypatch.chdir(tmp_path)
+    dcp.main(["--tp-only", "--kv-rank", "1", "--layers", "3", dcp.NO_DCP])
+    report = capsys.readouterr().out
+    assert "zero verified pairs" in report and "[EXPORT]" not in report
+
+
 def test_observed_peers_yield_partial_bounds(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     worker(tmp_path, True)

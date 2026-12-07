@@ -234,7 +234,11 @@ def test_ring_cpu_submissions_use_verified_device_tasks_and_unique_links(tmp_pat
     list(cpu.capture_flows(full.events(path), 9, {89}))
     cpu.kv_tasks.update(t for t in moves[89].rows if t.op == "dma")
     cpu.ready_tasks.update(t for t in moves[89].rows if t.op == "write")
-    assert cpu.link_ring(9) == {"KV DMA tasks": [3, 5], "ready writes": [1, 1]}
+    submits = {}
+    assert cpu.link_ring(9, submits) == {"KV DMA tasks": [3, 5], "ready writes": [1, 1]}
+    assert submits[89, 7000, 7500, 0].begin == 1000
+    assert submits[89, 16000, 16500, 2].begin == 12000
+    assert (89, 17000, 17500, 3) not in submits
     stages = cpu.summary([], [])["stages"]
     assert stages["ring KV H2D batch submit (linked)"]["calls"] == 1
     assert stages["ring KV H2D scalar submit (linked)"]["calls"] == 1

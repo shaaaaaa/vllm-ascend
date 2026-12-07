@@ -228,9 +228,9 @@ class RankTrace:
                     previous = site
 
 
-def read_primary(path, layers, long_ns=1_800_000):
+def read_primary(path, layers, long_ns=1_800_000, *, kv_delivery=False):
     data = RankTrace(long_ns)
-    data.rows, skipped = tr.capture(path, layers, inspector=data)
+    data.rows, skipped = tr.capture(path, layers, inspector=data, kv_delivery=kv_delivery)
     if not data.rows:
         raise ValueError(f"{path}: no complete {layers}-layer target decode graph ({skipped})")
     return data
@@ -601,7 +601,49 @@ def arrival_bounds(sites, ids, u):
     return low, high, None
 
 
-def long_tail_summary(ref, cohorts, clocks, ids, layer_stats):
+def report_delivery(pairs, rank, label):
+    """Same replay, layer and TP site. All subtractions are on rank-local clocks."""
+    print(f"[KV DELIVERY] {label}; paired mean r0/r{rank} (r{rank} minus r0), us unless stated")
+    if not pairs:
+        print("  zero verified pairs")
+        return
+
+    def show(key, rows=pairs, divisor=1):
+        values = [(a[key] / divisor, b[key] / divisor) for a, b in rows if key in a and key in b]
+        if not values:
+            return "n/a[n=0]"
+        a, b = map(mean, zip(*values))
+        return f"{a:.1f}/{b:.1f}({b - a:+.1f},n={len(values)})"
+
+    print(
+        "  consumer wait breakdown: "
+        + " ".join(
+            f"{name}={show('wait_' + name + '_us')}"
+            for name in ("before", "active", "gaps", "tail", "empty", "unknown")
+        )
+    )
+    print(
+        f"  from group metadata DMA end: consumer_needs_KV={show('need_us')} first_H2D={show('first_us')} "
+        f"ready={show('ready_us')}"
+    )
+    print(
+        f"  whole layer: H2D_active={show('h2d_us')} between_H2Ds={show('gaps_us')} last_end_to_ready={show('tail_us')}"
+    )
+    print(
+        f"  linked first H2D: metadata_to_API_entry={show('to_submit_us')} "
+        f"inside_API_before_start={show('submitting_us')} API_return_to_start={show('after_submit_us')}"
+    )
+    sized = [(a, b) for a, b in pairs if "bytes" in a and "bytes" in b]
+    equal = [(a, b) for a, b in sized if a["bytes"] == b["bytes"]]
+    more = sum(b["bytes"] > a["bytes"] for a, b in sized)
+    print(
+        f"  layer_KiB={show('bytes', divisor=1024)} r{rank}_more/equal/less={more}/{len(equal)}/"
+        f"{len(sized) - more - len(equal)} missing_bytes={len(pairs) - len(sized)}/{len(pairs)} "
+        f"equal_byte_H2D_active={show('h2d_us', equal)}"
+    )
+
+
+def long_tail_summary(ref, cohorts, clocks, ids, layer_stats, kv_rank=None):
     # The population includes unmapped calls. Only unique, byte-matched sites enter the arrival breakdown.
     tails = [t for t in ref.physical if t.end - t.start >= ref.long_ns and placement(ref, t)[0] == "inside target"]
     if not tails:
@@ -609,6 +651,7 @@ def long_tail_summary(ref, cohorts, clocks, ids, layer_stats):
     total, before_lo, before_hi = 0, 0, 0
     last_ranks, roles, majority = Counter(), Counter(), Counter()
     kv_pairs = defaultdict(list)
+    deliveries = []
     for t in tails:
         if t not in ref.hits:
             continue
@@ -629,11 +672,12 @@ def long_tail_summary(ref, cohorts, clocks, ids, layer_stats):
         roles[hit.role] += 1
         majority["before" if lo > duration / 2 else "after" if hi < duration / 2 else "unresolved"] += 1
         if hit.role == "O projection" and last not in (None, 0):
-            pair = [
-                layer_stats.get((i, rounds[ids.index(i)].start, hit.layer), {}).get("pending_us") for i in (0, last)
-            ]
+            stats = [layer_stats.get((i, rounds[ids.index(i)].start, hit.layer), {}) for i in (0, last)]
+            pair = [s.get("pending_us") for s in stats]
             if all(value is not None for value in pair):
                 kv_pairs[last].append(pair)
+                if last == kv_rank:
+                    deliveries.append(tuple(s.get("delivery", {}) for s in stats))
     all_ms = sum(t.end - t.start for t in tails) / MS
     print(
         f"[TP LONG] rank0 in-target cutoff={ref.long_ns / US:g} us; "
@@ -653,9 +697,13 @@ def long_tail_summary(ref, cohorts, clocks, ids, layer_stats):
             f"  O projections with r{rank} uniquely last and verified layer KV waits n={len(pairs)}: "
             f"mean consumer KV_pending_us r0={a:.1f} r{rank}={b:.1f} diff={b - a:+.1f}"
         )
+    if kv_rank is not None:
+        report_delivery(
+            deliveries, kv_rank, f"r{kv_rank} uniquely last at O projection; {len(deliveries)} verified KV wait pairs"
+        )
 
 
-def peers_report(ranks, targets):
+def peers_report(ranks, targets, kv_rank=None):
     if len(ranks) == 1:
         print("[TP] rank 0 only; peer entry and post-rendezvous time=n/a")
         return
@@ -679,7 +727,7 @@ def peers_report(ranks, targets):
         f"bounded replays={sum(v is not None for v in clocks.values())}"
     )
     if ids == [0, 1, 2, 3]:
-        long_tail_summary(ref, cohorts, clocks, ids, layer_stats)
+        long_tail_summary(ref, cohorts, clocks, ids, layer_stats, kv_rank)
     for t in targets:
         if t not in ref.hits:
             continue
@@ -731,6 +779,10 @@ def peers_report(ranks, targets):
                     f"last_kernel={s.pred_duration / US:.1f} end_to_entry={tr.fmt(gap_us, 1)} "
                     f"this_layer_consumer_KV_pending={tr.fmt(pending, 1)}"
                 )
+        if kv_rank in ids and hit.role == "O projection":
+            pair = [layer_stats.get((i, rs[ids.index(i)].start, hit.layer), {}).get("delivery") for i in (0, kv_rank)]
+            if all(item is not None for item in pair):
+                report_delivery([pair], kv_rank, f"rank0_ts_us={timestamp(t.start)} L{hit.layer}")
 
 
 def print_service(manifests):
@@ -770,6 +822,12 @@ def main(argv=None):
     )
     parser.add_argument("--long-us", type=float, default=1800)
     parser.add_argument("--tp-only", action="store_true", help="inspect collective tails in the candidate capture only")
+    parser.add_argument(
+        "--kv-rank",
+        type=int,
+        choices=(1, 2, 3),
+        help="compare per-layer KV delivery on this TP peer and rank 0 using existing exports",
+    )
     parser.add_argument("--export-missing", action="store_true", help="export only this DCP-off capture's raw TP peers")
     parser.add_argument("--layers", type=int, default=78)
     args = parser.parse_args(argv)
@@ -792,7 +850,7 @@ def main(argv=None):
     if not args.tp_only:
         status = print_service(manifests)
         before = read_primary(paths[0], args.layers, threshold)
-    after = read_primary(paths[-1], args.layers, threshold)
+    after = read_primary(paths[-1], args.layers, threshold, kv_delivery=args.kv_rank is not None)
     if before is not None:
         matches = compare_runs(before, after, status)
         associated = scope_report(before, after, threshold)
@@ -804,7 +862,10 @@ def main(argv=None):
         print_tail(before, after, matches, t)
     if any(t in after.hits and after.hits[t][1].role != "unmapped" for t in targets):
         ranks = {0: after}
-        cohort = tr.discover_workers(paths[-1], manifests[-1][0], sorted(set(args.ranks) | {0}), timedelta(seconds=3))
+        wanted = set(args.ranks) | {0}
+        if args.kv_rank is not None:
+            wanted.add(args.kv_rank)
+        cohort = tr.discover_workers(paths[-1], manifests[-1][0], sorted(wanted), timedelta(seconds=3))
         if args.export_missing:
             tr.export_missing_workers([cohort], [rank for rank in cohort if rank])
         need_kv_waits = any(
@@ -819,13 +880,13 @@ def main(argv=None):
             print(f"[PEER] r{rank} reading {worker.trace}", file=sys.stderr, flush=True)
             try:
                 ranks[rank] = (
-                    read_primary(worker.trace, args.layers, threshold)
-                    if need_kv_waits
+                    read_primary(worker.trace, args.layers, threshold, kv_delivery=rank == args.kv_rank)
+                    if rank == args.kv_rank or (need_kv_waits and args.kv_rank is None)
                     else read_peer(worker.trace, args.layers)
                 )
             except (ValueError, OSError) as error:
                 print(f"[PEER] r{rank} unavailable: {error}")
-        peers_report(ranks, targets)
+        peers_report(ranks, targets, args.kv_rank)
     elif args.tp_only:
         print(f"[TP] no matched in-target TP site at or above {args.long_us:g} us on rank 0")
 

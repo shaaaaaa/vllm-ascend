@@ -1062,6 +1062,7 @@ class RingTransfers:
         self.records = {}
         self.packets = {}
         self.published = {}
+        self.metadata_end = {}
         self.lanes_by_first_layer = {}
         self.to_first = []
         self.group_count = 0
@@ -1331,6 +1332,7 @@ def ring_stages(rep, tracks, known, worker_calls=None, known_id_mode=None):
             )
         for (layer, _, _), (burst, mark) in zip(acks, packets):
             rings.published[layer] = mark
+            rings.metadata_end[layer] = early
             if layer != first:
                 rings.packets[layer] = burst
             elif cut is not None:
@@ -1426,7 +1428,49 @@ def root_ledger(rep, main_core, comm, pending, joins, all_waits):
     return {k: v / 1e6 for k, v in by_family.items()}
 
 
-def measured_replay(rep, comm, stages, aux, ring=None, dma_observed=()):
+def ring_delivery(wait, publish, burst, metadata_end):
+    """Partition only the verified consumer stall; stage times use this rank's graph metadata completion."""
+    lo = wait[0]
+    hi = max(lo, min(wait[1], publish.end))
+    row = {
+        "need_us": (lo - metadata_end) / 1000,
+        "ready_us": (publish.end - metadata_end) / 1000,
+        "wait_before_us": 0,
+        "wait_active_us": 0,
+        "wait_gaps_us": 0,
+        "wait_tail_us": 0,
+        "wait_empty_us": 0,
+        "wait_unknown_us": 0,
+    }
+    if not burst:
+        row["wait_empty_us" if burst == [] else "wait_unknown_us"] = (hi - lo) / 1000
+        if burst == []:
+            row["bytes"] = 0
+        return row
+    active = span(burst)
+    first = min(burst, key=lambda task: (task.start, task.task))
+    last = max(task.end for task in burst)
+    start_clip = min(hi, max(lo, first.start))
+    end_clip = min(hi, max(lo, last))
+    busy = active.overlap(lo, hi)
+    row.update(
+        first_us=(first.start - metadata_end) / 1000,
+        h2d_us=active.prefix[-1] / 1000,
+        gaps_us=(last - first.start - active.prefix[-1]) / 1000,
+        tail_us=(publish.end - last) / 1000,
+        wait_before_us=(start_clip - lo) / 1000,
+        wait_active_us=busy / 1000,
+        wait_gaps_us=(end_clip - start_clip - busy) / 1000,
+        wait_tail_us=(hi - end_clip) / 1000,
+        _first=first,
+        _metadata_end=metadata_end,
+    )
+    if all(t.size > 0 for t in burst):
+        row["bytes"] = sum(t.size for t in burst)
+    return row
+
+
+def measured_replay(rep, comm, stages, aux, ring=None, dma_observed=(), *, kv_delivery=False):
     main_core = span(rep.main)
     inline = [t for t in rep.main if t.op in COPY]
     front = [t for t in rep.main if t.op not in COPY]
@@ -1615,6 +1659,8 @@ def measured_replay(rep, comm, stages, aux, ring=None, dma_observed=()):
                 ready_early_us=max(0, wait[0] - publish.end) / 1000 if wait and publish else None,
                 kv_h2d_us=span(burst).prefix[-1] / 1000 if burst is not None else None,
             )
+            if kv_delivery and wait and publish:
+                layers[i]["delivery"] = ring_delivery(wait, publish, burst, ring.metadata_end[i])
     families = defaultdict(list)
     for t in [*front, *comm]:
         families[t.op].append(t)
@@ -1671,10 +1717,12 @@ def complete_targets(reps):
     return kept, skipped
 
 
-def capture(path, layers, host_spans=None, *, full_table_reference=False, cpu_report=None, inspector=None):
+def capture(
+    path, layers, host_spans=None, *, full_table_reference=False, cpu_report=None, inspector=None, kv_delivery=False
+):
     print(f"[READ] {path}  device kernels, collective sizes and DMA", file=sys.stderr, flush=True)
     worker_calls = RingWorkerCalls()
-    cpu = HostDmaCpu() if cpu_report is not None else None
+    cpu = HostDmaCpu(apis_only=cpu_report is None) if cpu_report is not None or kv_delivery else None
     devices = read_hardware(
         path,
         host_spans,
@@ -1775,14 +1823,33 @@ def capture(path, layers, host_spans=None, *, full_table_reference=False, cpu_re
                 rep, transfers, native_by_group, worker_calls, next(iter(modes)) if len(modes) == 1 else None
             )
         moves = [t for index in transfers.values() for t in index.inside(rep.start, rep.end) if t.op == "dma"]
-        out.append(measured_replay(rep, track, stages, aux, ring, moves))
-        if cpu is not None and ring is not None:
+        out.append(measured_replay(rep, track, stages, aux, ring, moves, kv_delivery=kv_delivery))
+        if cpu_report is not None and ring is not None:
             cpu.kv_tasks.update(t for packet in ring.packets.values() for t in packet)
             cpu.ready_tasks.update(ring.published.values())
+        elif kv_delivery and ring is not None:
+            for stats in out[-1]["layer_stats"].values():
+                first = stats.get("delivery", {}).get("_first")
+                if first is not None:
+                    cpu.kv_tasks.add(first)
     if cpu is not None:
-        links = cpu.link_ring(pid)
-        cpu_report.update(cpu.summary(reps, kept))
-        cpu_report["links"] = links
+        submits = {} if kv_delivery else None
+        links = cpu.link_ring(pid, submits)
+        if submits is not None:
+            for row in out:
+                for stats in row["layer_stats"].values():
+                    delivery = stats.get("delivery")
+                    if delivery and "_first" in delivery:
+                        first = delivery.pop("_first")
+                        meta = delivery.pop("_metadata_end")
+                        call = submits.get((first.stream, first.start, first.end, first.task))
+                        if call and meta <= call.begin <= first.start:
+                            delivery["to_submit_us"] = (call.begin - meta) / 1000
+                            delivery["submitting_us"] = (min(call.end, first.start) - call.begin) / 1000
+                            delivery["after_submit_us"] = max(0, first.start - call.end) / 1000
+        if cpu_report is not None:
+            cpu_report.update(cpu.summary(reps, kept))
+            cpu_report["links"] = links
     return out, dict(skipped)
 
 
@@ -2831,7 +2898,8 @@ CPU_APIS = {
 
 
 class HostDmaCpu:
-    def __init__(self):
+    def __init__(self, *, apis_only=False):
+        self.apis_only = apis_only
         self.scopes = defaultdict(set)
         self.apis = defaultdict(set)
         self.open_calls = {}
@@ -2862,10 +2930,10 @@ class HostDmaCpu:
             if name.startswith(("AscendCL@aclrt", "aclrt")):
                 api = CPU_APIS.get(name.rsplit("@", 1)[-1].lower())
             stack = None
-            if event.get("cat") == "cpu_op":
+            if not self.apis_only and event.get("cat") == "cpu_op":
                 stack = args.get("Call stack") or args.get("Call Stack")
             labels = set()
-            if ".py" in name or stack:
+            if not self.apis_only and (".py" in name or stack):
                 sample = str(stack) if stack else name
                 if isinstance(stack, list):
                     sample = "\n".join(str(entry) for entry in stack)
@@ -2915,7 +2983,7 @@ class HostDmaCpu:
                         self.flow_ends[lane][pid, ns(event["ts"])].add(key)
             yield event
 
-    def link_ring(self, pid):
+    def link_ring(self, pid, kv_submits=None):
         coverage = {}
         for tasks, kind, calls in (
             (self.kv_tasks, "MEMCPY_ASYNC", self.apis["batch"] | self.apis["copy"]),
@@ -2929,6 +2997,8 @@ class HostDmaCpu:
                 owners = match_dma_batches(
                     (), pid, rows, calls, self.flow_ends[lane], host_flows=self.flow_starts, kinds={kind}
                 )
+                if kv_submits is not None and kind == "MEMCPY_ASYNC":
+                    kv_submits.update(((lane, t.begin, t.end, t.task), c) for t, c in owners.items())
                 matched += len(owners)
                 for call in set(owners.values()):
                     if kind == "MEM_WRITE_VALUE":
