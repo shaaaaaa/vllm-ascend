@@ -82,6 +82,40 @@ def test_one_replay_without_reentering_target_python(graph_module):
     assert wrapper.replay_count == 3
 
 
+def test_miss_counts_attach_to_real_replay_and_skip_startup(graph_module):
+    module, context, captures, stream = graph_module
+    wrapper = module.SFAFullGraph()
+    wrapper.miss_writer = writer = Mock()
+
+    @dataclass(frozen=True)
+    class Key:
+        request_capacity: int = 2
+
+    context.staged_sfa_graph_key = key = Key()
+    counts = torch.tensor([7, 9], dtype=torch.int32)
+    transfer = SimpleNamespace(k_bytes=1024, pe_bytes=128, bind_batch=Mock())
+    wrapper.register_transfers(2, (transfer,))
+    wrapper.bind_sources((), ())
+
+    def target():
+        context.sfa_miss_capture.observe(0, counts, transfer, None, "sfa_copy")
+        return counts
+
+    wrapper.run(target)
+    assert context.sfa_miss_capture is None
+    writer.prepare.assert_called_once()
+    wrapper.run(target)
+    writer.submit.assert_not_called()
+    context.staged_sfa_graph_dummy_run = False
+    wrapper.seal((key,))
+    wrapper.bind_sources((None,), ("req",))
+    wrapper.run(target)
+    snapshot, used_key, requests, used_stream, timestamp = writer.submit.call_args.args
+    assert snapshot.record(snapshot.table, requests)["total_kv_bytes"] == 7 * 1152
+    assert (used_key, requests, used_stream) == (key, ("req",), stream)
+    assert timestamp > 0 and captures[0][0].replay.call_count == 2
+
+
 def test_shared_plan_bindings_allow_contents_but_reject_storage_replacement(graph_module):
     module, context, _, _ = graph_module
     manager = module.SFAFullGraph()

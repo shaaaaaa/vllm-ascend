@@ -4768,6 +4768,23 @@ class AscendSFAImpl(MLAAttentionImpl):
             **({"query_first": True} if query_first else {}),
             **({"on_misses_ready": prefetch_group.launch_from_plan} if use_host_dma else {}),
         )
+        miss_capture = getattr(context, "sfa_miss_capture", None)
+        if miss_capture is not None:
+            incoming, _ = self._shared_retrieval_edges()
+            edge = incoming.get(layer_name)
+            path = "sfa_copy"
+            if self._dummy_shared_kv:
+                path = "dummy"
+            elif edge is not None and edge.from_indexer and self._retrieval_overlap.dma_pool is not None:
+                path = "ring_dma" if self._retrieval_overlap.ring_dma else "staged_dma"
+            workspace = self._sorted_resident_workspace
+            index = parse_layer_idx(layer_name)
+            dma = prefetch_group.host_dma if use_host_dma else None
+            miss_capture.observe(
+                layer_name if index is None else index, outputs[4], self._full_graph_transfer,
+                workspace.miss_counts if workspace is not None else None, path,
+                miss_id_d2h_bytes=dma.lanes * dma.width * outputs[3].element_size() if dma is not None else 0,
+            )
         producer_counts = None
         if (prefetch_group is not None and prefetch_group.copy_plan is not None
                 and outputs[4].shape == (prefetch_group.capacity,)):

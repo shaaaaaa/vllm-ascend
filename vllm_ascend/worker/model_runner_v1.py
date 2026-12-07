@@ -147,6 +147,7 @@ from vllm_ascend.compilation.sfa_fail_stop import (
     uses_local_sfa_fail_stop,
 )
 from vllm_ascend.compilation.sfa_full_graph import SFAFullGraph
+from vllm_ascend.compilation.sfa_miss_trace import SFAMissWriter
 from vllm_ascend.core import selected_kv as skv
 from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
     RESIDENT_COUNT_CACHELINE_INTS,
@@ -782,6 +783,12 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         if vllm_config.kv_transfer_config is not None:
             self.is_kv_producer = vllm_config.kv_transfer_config.is_kv_producer
             self.is_kv_consumer = vllm_config.kv_transfer_config.is_kv_consumer
+        miss_dir = envs_ascend.VLLM_ASCEND_SFA_MISS_TRACE_DIR
+        if miss_dir and self.is_kv_consumer and sfa_full_graph_enabled(vllm_config):
+            self._sfa_full_graph.miss_writer = SFAMissWriter(
+                miss_dir, self.device, dp_rank=self.dp_rank, tp_rank=get_tp_group().rank_in_group,
+                dcp_rank=self.dcp_rank, dcp_size=self.dcp_size, prefetch_type=prefetch_type,
+            )
         self._production_sample_perf = cold_perf_enabled() and not cold_perf_detailed_enabled()
         self._prefill_sample_perf = (
             cold_perf_enabled() and self.is_kv_producer and get_tp_group().rank_in_group == 0

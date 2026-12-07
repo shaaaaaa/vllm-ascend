@@ -4,6 +4,7 @@
 
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
+from time import time_ns
 from typing import Any
 
 import torch
@@ -13,6 +14,7 @@ from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
 
+from vllm_ascend.compilation.sfa_miss_trace import CapturedMissCounts, SFAMissWriter
 from vllm_ascend.compilation.sfa_source_lifetime import SFASourceLease
 
 MAX_PENDING_SOURCE_RETIREMENTS = 64
@@ -50,6 +52,7 @@ class SFAFullGraphEntry:
     graph: Any
     output: Any
     signature: Any
+    miss_counts: CapturedMissCounts | None = None
 
 
 @dataclass
@@ -99,6 +102,7 @@ class SFAFullGraph:
 
     def __init__(self) -> None:
         self.retrieval_overlap = None
+        self.miss_writer: SFAMissWriter | None = None
         self.entries: dict[Hashable, SFAFullGraphEntry] = {}
         self.sealed = False
         self.replay_count = 0
@@ -124,6 +128,8 @@ class SFAFullGraph:
             binding.lease.close()
         if self.retrieval_overlap is not None:
             self.retrieval_overlap.clear()
+        if self.miss_writer is not None:
+            self.miss_writer.clear()
         self.entries.clear()
         self.sealed = False
         self.replay_count = 0
@@ -443,11 +449,15 @@ class SFAFullGraph:
             gated = getattr(owner, "main_gate", False)
             previous_router_edges = getattr(context, "sfa_router_copy_edges", None)
             previous_gate = getattr(context, "sfa_copy_gate", None)
+            miss_counts = CapturedMissCounts(key.request_capacity) if self.miss_writer is not None else None
+            previous_miss_counts = getattr(context, "sfa_miss_capture", None)
             context.sfa_full_graph_active = True
             context.capturing = True
             try:
                 pool = self.graph_pool if self.graph_pool is not None else current_platform.get_global_graph_pool()
                 with torch.npu.graph(graph, pool=pool):
+                    if miss_counts is not None:
+                        context.sfa_miss_capture = miss_counts
                     if gated:
                         context.sfa_router_copy_edges = owner.edges(key)[1]
                         context.sfa_copy_gate = next(
@@ -455,6 +465,10 @@ class SFAFullGraph:
                         )
                     tracker = owner.begin_priority_capture(key) if getattr(owner, "low_priority", False) else None
                     output = runnable(**kwargs)
+                    if miss_counts is not None:
+                        miss_counts.finish(self.get_transfers(key.request_capacity))
+                if miss_counts is not None:
+                    self.miss_writer.prepare(miss_counts.table)
                 if gated or getattr(owner, "multi_layer", False):
                     owner.finish_capture(key)
                 if tracker is not None:
@@ -464,12 +478,14 @@ class SFAFullGraph:
                     self._submission_failed = True
                 raise
             finally:
+                if miss_counts is not None:
+                    context.sfa_miss_capture = previous_miss_counts
                 if gated:
                     context.sfa_router_copy_edges = previous_router_edges
                     context.sfa_copy_gate = previous_gate
                 context.sfa_full_graph_active = False
                 context.capturing = previous_capturing
-            self.entries[key] = SFAFullGraphEntry(graph, output, signature)
+            self.entries[key] = SFAFullGraphEntry(graph, output, signature, miss_counts)
             compilation_counter.num_cudagraph_captured += 1
             return output
         binding = self.source_bindings.get(getattr(key, "request_capacity", None))
@@ -480,12 +496,17 @@ class SFAFullGraph:
             raise RuntimeError("Full SFA replay stream differs from pointer upload stream")
         self._stream = stream
         try:
+            trace_live = entry.miss_counts is not None and not context.staged_sfa_graph_dummy_run
+            if trace_live:
+                submit_ns = time_ns()
             with torch.profiler.record_function("sfa_full_graph::target_replay"):
                 entry.graph.replay()
             if binding is not None:
                 # Re-recording covers the latest use of this immutable snapshot.
                 # No query, CPU wait or per-layer work on the warm replay path.
                 binding.completion.record(stream)
+            if trace_live:
+                self.miss_writer.submit(entry.miss_counts, key, binding.request_ids, stream, submit_ns)
         except BaseException:
             # The old event no longer proves safety after a partial submission.
             self._submission_failed = True

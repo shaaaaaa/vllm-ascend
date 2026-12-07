@@ -265,6 +265,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Types 0/1 disable shared planning and prefetch. Types 2/3 queue shared
     # consumers at the indexer. Explicit selection overrides legacy transfer flags.
     "VLLM_ASCEND_SFA_PREFETCH_TYPE": _sfa_prefetch_type,
+    # D-node diagnostics. Optional output directory, unset/empty disables recording.
+    # One JSONL per rank with live target replay miss rows and K/PE payload bytes.
+    # Non-sensitive setting. Logs contain the batch's request identifiers.
+    "VLLM_ASCEND_SFA_MISS_TRACE_DIR": lambda: os.getenv("VLLM_ASCEND_SFA_MISS_TRACE_DIR", ""),
     # D only, non-sensitive. Per rank including the DMA submitter. Positive integer,
     # capped by CPU affinity and candidate rows. Types 2/3 default to 16, legacy DMA to 4.
     "VLLM_ASCEND_SFA_HOST_PACK_THREADS": _sfa_host_pack_threads,

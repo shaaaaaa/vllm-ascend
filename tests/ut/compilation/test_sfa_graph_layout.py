@@ -115,6 +115,7 @@ def test_uniform_planner_bypasses_pack_and_matches_bounded(requests, padded, wid
             dcp=None,
             resident_reads=None,
             resident_writes=None,
+            on_misses_ready=None,
             remap_boundary=boundary,
             row_req_indices=owners,
             request_block_table=table,
