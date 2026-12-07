@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -120,6 +121,8 @@ def test_default_captures_compare_different_sfa_shapes_and_find_late_peer(tmp_pa
     assert 1900 < lo <= 1970 <= hi < 2020
     assert "latest rank=3" in text and "vs_r0=+1970.0" in text
     assert "before the last participant enters" in text
+    assert "four-rank bounded 1/1 calls, 2.020/2.020 summed task ms" in text
+    assert "majority counts={'before': 1}" in text and "latest rank counts={3: 1}" in text
 
 
 def test_matching_tp_durations_place_long_tail_after_entry(tmp_path, monkeypatch, capsys):
@@ -133,6 +136,7 @@ def test_matching_tp_durations_place_long_tail_after_entry(tmp_path, monkeypatch
     text = capsys.readouterr().out
     assert "all four participants already in the collective" in text
     assert "latest rank=unresolved" in text
+    assert "majority counts={'after': 1}" in text
 
 
 def test_observed_peers_yield_partial_bounds(tmp_path, monkeypatch, capsys):
@@ -144,6 +148,62 @@ def test_observed_peers_yield_partial_bounds(tmp_path, monkeypatch, capsys):
     text = capsys.readouterr().out
     assert "before last observed peer entry_us=" in text and "all-four-rank post-entry time=n/a" in text
     assert "vs_r0=+1970.0" in text and "latest rank=3" not in text
+    assert "[TP LONG]" not in text
+
+
+def test_long_tail_population_keeps_unmatched_calls_and_per_replay_clock_bounds(tmp_path, capsys):
+    peers = {}
+    for rank in range(4):
+        path = worker(tmp_path, False, rank)
+        if rank == 3:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for e in data["traceEvents"]:
+                e["ts"] += 40 if 30_000 < e["ts"] < 60_000 else -40
+            path.write_text(json.dumps(data), encoding="utf-8")
+        peers[rank] = dcp.read_peer(path, 3)
+        peers[rank].rows = [
+            dict(start=k, layer_stats={1: {"pending_us": 1800 if rank == 3 else 0}}) for k in peers[rank].rounds
+        ]
+    ref = peers[0]
+    long = next(t for t in ref.physical if t.end - t.start >= ref.long_ns)
+    ref.physical.append(long._replace(task=999))  # Identified hardware AR, no unique matching TP site.
+    dcp.peers_report(peers, [long])
+    text = capsys.readouterr().out
+    assert "clock scope=per replay, bounded replays=3" in text
+    assert "four-rank bounded 1/2 calls, 2.020/4.040 summed task ms" in text
+    assert "mean consumer KV_pending_us r0=0.0 r3=1800.0 diff=+1800.0" in text
+
+
+def test_export_missing_uses_only_this_candidates_raw_peers(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    worker(tmp_path, False)
+    worker(tmp_path, False, 2)
+    raw = {}
+    for enabled, rank in ((False, 1), (False, 3), (True, 1)):
+        path = worker(tmp_path, enabled, rank)
+        (path.parent.parent / "FRAMEWORK").mkdir()
+        if not enabled:
+            raw[path.parent.parent] = path, path.read_bytes()
+        path.unlink()
+
+    def export(command):
+        assert {Path(name) for name in command[3:]} == raw.keys()
+        for path, payload in raw.values():
+            path.write_bytes(payload)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(tr.subprocess, "run", export)
+    dcp.main(["--layers", "3", "--tp-only", "--export-missing", dcp.NO_DCP])
+    report = capsys.readouterr().out
+    assert "[EXPORT] 2 matched raw workers" in report and "four-rank bounded 1/1 calls" in report
+    assert "[SERVICE]" not in report and "[DECODE]" not in report
+
+
+def test_tp_only_short_collectives_use_the_requested_directory(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    worker(tmp_path, True)
+    dcp.main(["--layers", "3", "--tp-only", tr.BEFORE])
+    assert "no matched in-target TP site at or above 1800 us" in capsys.readouterr().out
 
 
 def test_rank0_and_partial_exports_keep_local_evidence(tmp_path, monkeypatch, capsys):

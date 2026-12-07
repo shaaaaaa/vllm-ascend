@@ -590,6 +590,71 @@ def clock_bounds(cohorts, count):
     return (u if anchors >= 2 and all(u[i][i] >= 0 for i in range(count)) else None), anchors
 
 
+def arrival_bounds(sites, ids, u):
+    t = sites[0].task
+    d = t.end - t.start
+    low = min(d, max(0, max(s.task.start - t.start - u[j][0] for j, s in enumerate(sites))))
+    high = min(d, max(0, max(s.task.start - t.start + u[0][j] for j, s in enumerate(sites))))
+    for i, s in enumerate(sites):
+        if all(i == j or s.task.start - other.task.start > u[i][j] for j, other in enumerate(sites)):
+            return low, high, ids[i]
+    return low, high, None
+
+
+def long_tail_summary(ref, cohorts, clocks, ids, layer_stats):
+    # The population includes unmapped calls. Only unique, byte-matched sites enter the arrival breakdown.
+    tails = [t for t in ref.physical if t.end - t.start >= ref.long_ns and placement(ref, t)[0] == "inside target"]
+    if not tails:
+        return
+    total, before_lo, before_hi = 0, 0, 0
+    last_ranks, roles, majority = Counter(), Counter(), Counter()
+    kv_pairs = defaultdict(list)
+    for t in tails:
+        if t not in ref.hits:
+            continue
+        start, hit = ref.hits[t]
+        rounds = cohorts.get(start)
+        u = clocks.get(start)
+        if not rounds or u is None:
+            continue
+        sites = matched_sites(rounds, (hit.layer, hit.role))
+        if not sites or sites[0].task != t:
+            continue
+        lo, hi, last = arrival_bounds(sites, ids, u)
+        duration = t.end - t.start
+        total += duration
+        before_lo += lo
+        before_hi += hi
+        last_ranks[last if last is not None else "unresolved"] += 1
+        roles[hit.role] += 1
+        majority["before" if lo > duration / 2 else "after" if hi < duration / 2 else "unresolved"] += 1
+        if hit.role == "O projection" and last not in (None, 0):
+            pair = [
+                layer_stats.get((i, rounds[ids.index(i)].start, hit.layer), {}).get("pending_us") for i in (0, last)
+            ]
+            if all(value is not None for value in pair):
+                kv_pairs[last].append(pair)
+    all_ms = sum(t.end - t.start for t in tails) / MS
+    print(
+        f"[TP LONG] rank0 in-target cutoff={ref.long_ns / US:g} us; "
+        f"four-rank bounded {sum(roles.values())}/{len(tails)} calls, "
+        f"{total / MS:.3f}/{all_ms:.3f} summed task ms"
+    )
+    if total:
+        print(
+            f"  bounded calls, duration-weighted before last TP entry=[{100 * before_lo / total:.1f},"
+            f"{100 * before_hi / total:.1f}]%, after last entry=[{100 * (1 - before_hi / total):.1f},"
+            f"{100 * (1 - before_lo / total):.1f}]%; majority counts={dict(majority)}"
+        )
+        print(f"  bounded sites={dict(roles)} latest rank counts={dict(last_ranks)}")
+    for rank, pairs in sorted(kv_pairs.items()):
+        a, b = map(mean, zip(*pairs))
+        print(
+            f"  O projections with r{rank} uniquely last and verified layer KV waits n={len(pairs)}: "
+            f"mean consumer KV_pending_us r0={a:.1f} r{rank}={b:.1f} diff={b - a:+.1f}"
+        )
+
+
 def peers_report(ranks, targets):
     if len(ranks) == 1:
         print("[TP] rank 0 only; peer entry and post-rendezvous time=n/a")
@@ -599,9 +664,22 @@ def peers_report(ranks, targets):
     links = [aligned_rounds(ref.rounds, ranks[i].rounds) for i in ids[1:]]
     cohorts = {k: [r, *(m[k] for m in links)] for k, r in ref.rounds.items() if all(k in m for m in links)}
     u, anchors = clock_bounds(cohorts, len(ids))
+    # Long captures may have clock drift. If a global correction conflicts with the observations,
+    # bound each replay using only collective rendezvous observed during that replay.
+    clocks = {k: u if u is not None else clock_bounds({k: rounds}, len(ids))[0] for k, rounds in cohorts.items()}
+    layer_stats = {
+        (i, r["start"], layer): stats
+        for i, run in ranks.items()
+        for r in run.rows
+        for layer, stats in r["layer_stats"].items()
+    }
     print(
-        f"[TP] ranks={ids} uniquely matched replays={len(cohorts)}/{len(ref.rounds)} same-site clock anchors={anchors}"
+        f"[TP] ranks={ids} uniquely matched replays={len(cohorts)}/{len(ref.rounds)} same-site clock anchors={anchors} "
+        f"clock scope={'capture' if u is not None else 'per replay'}, "
+        f"bounded replays={sum(v is not None for v in clocks.values())}"
     )
+    if ids == [0, 1, 2, 3]:
+        long_tail_summary(ref, cohorts, clocks, ids, layer_stats)
     for t in targets:
         if t not in ref.hits:
             continue
@@ -615,22 +693,17 @@ def peers_report(ranks, targets):
             f"  ts_us={timestamp(t.start)} L{hit.layer} {hit.role} kernel duration_us="
             + " ".join(f"r{rank}:{(s.task.end - s.task.start) / US:.1f}" for rank, s in zip(ids, sites))
         )
-        if u is None:
+        clock = clocks.get(start)
+        if clock is None:
             print("    clock bounds unavailable; showing within-rank approach times")
         else:
             d = t.end - t.start
-            low = min(d, max(0, max(s.task.start - t.start - u[j][0] for j, s in enumerate(sites))))
-            high = min(d, max(0, max(s.task.start - t.start + u[0][j] for j, s in enumerate(sites))))
-            last = [
-                ids[i]
-                for i, s in enumerate(sites)
-                if all(i == j or s.task.start - other.task.start > u[i][j] for j, other in enumerate(sites))
-            ]
+            low, high, last = arrival_bounds(sites, ids, clock)
             if ids == [0, 1, 2, 3]:
                 print(
                     f"    rank0 before last TP entry_us=[{low / US:.1f},{high / US:.1f}] "
                     f"after last entry_us=[{(d - high) / US:.1f},{(d - low) / US:.1f}] "
-                    f"latest rank={last[0] if last else 'unresolved within clock bounds'}"
+                    f"latest rank={last if last is not None else 'unresolved within clock bounds'}"
                 )
                 if low > d / 2:
                     print("    most of rank0's interval elapses before the last participant enters")
@@ -647,42 +720,20 @@ def peers_report(ranks, targets):
             and all(s.approach and s.approach.previous == hit.approach.previous for s in sites)
         ):
             print(f"    from previous TP {hit.approach.previous} end to this entry (local us); overlaps are inclusive")
-            for rank, s in zip(ids, sites):
+            for rank, s, replay in zip(ids, sites, rs):
                 a = s.approach
                 gap_us = s.pred_gap / US if s.pred_gap is not None else None
+                pending = layer_stats.get((rank, replay.start, hit.layer), {}).get("pending_us")
                 print(
                     f"      r{rank} elapsed={a.elapsed / US:.1f} vs_r0={(a.elapsed - hit.approach.elapsed) / US:+.1f} "
                     f"main_gap={a.main_gap / US:.1f} SFA={a.sfa / US:.1f} "
                     f"copy={a.copy / US:.1f} DMA={a.dma / US:.1f} last_main={s.predecessor} "
-                    f"last_kernel={s.pred_duration / US:.1f} end_to_entry={tr.fmt(gap_us, 1)}"
+                    f"last_kernel={s.pred_duration / US:.1f} end_to_entry={tr.fmt(gap_us, 1)} "
+                    f"this_layer_consumer_KV_pending={tr.fmt(pending, 1)}"
                 )
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("baseline", nargs="?", default=tr.BEFORE)
-    parser.add_argument("no_dcp", nargs="?", default=NO_DCP)
-    parser.add_argument("--profile-root", type=Path, default=Path("vllm_profile/D_dp0"))
-    parser.add_argument(
-        "--ranks",
-        nargs="+",
-        type=int,
-        choices=range(4),
-        default=[0, 1, 2, 3],
-        help="candidate TP ranks to inspect for late entries; uses existing exports",
-    )
-    parser.add_argument("--long-us", type=float, default=1800)
-    parser.add_argument("--layers", type=int, default=78)
-    args = parser.parse_args(argv)
-    if args.layers < 2 or not 0 < args.long_us < float("inf"):
-        parser.error("use at least two layers and a finite positive --long-us")
-    paths = [tr.resolve_input(s, args.profile_root) for s in (args.baseline, args.no_dcp)]
-    for path in paths:
-        if not path.is_file():
-            raise ValueError(f"Rank 0 needs an exported trace_view.json: {path}")
-    if paths[0] == paths[1]:
-        raise ValueError("Select two distinct captures.")
-    manifests = [tr.manifest_for(p, None) for p in paths]
+def print_service(manifests):
     services = [tr.serving(m, source) for m, source in manifests]
     status = tr.workload_status(*services)
     print(
@@ -694,7 +745,6 @@ def main(argv=None):
     )
     if status.startswith("different_"):
         print("[SERVICE] workload differs; matched device deltas below describe padded graph work.")
-    threshold = round(args.long_us * US)
     ready = all(s["requests"] and s["tpot_ms_per_output_token"]["n"] == s["requests"] for s in services)
     if status == "same_inputs" and ready and services[0]["actual_tokens_total"] == services[1]["actual_tokens_total"]:
         print(
@@ -702,9 +752,50 @@ def main(argv=None):
             f"{services[1]['tpot_ms_per_output_token']['mean'] - services[0]['tpot_ms_per_output_token']['mean']:+.3f} "
             f"ms/output token; timed requests={services[0]['requests']}/{services[1]['requests']}"
         )
-    before, after = [read_primary(p, args.layers, threshold) for p in paths]
-    matches = compare_runs(before, after, status)
-    associated = scope_report(before, after, threshold)
+    return status
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline", nargs="?", help="baseline capture, or DCP-off capture with --tp-only")
+    parser.add_argument("no_dcp", nargs="?")
+    parser.add_argument("--profile-root", type=Path, default=Path("vllm_profile/D_dp0"))
+    parser.add_argument(
+        "--ranks",
+        nargs="+",
+        type=int,
+        choices=range(4),
+        default=[0, 1, 2, 3],
+        help="candidate TP ranks to inspect for late entries; uses existing exports",
+    )
+    parser.add_argument("--long-us", type=float, default=1800)
+    parser.add_argument("--tp-only", action="store_true", help="inspect collective tails in the candidate capture only")
+    parser.add_argument("--export-missing", action="store_true", help="export only this DCP-off capture's raw TP peers")
+    parser.add_argument("--layers", type=int, default=78)
+    args = parser.parse_args(argv)
+    if args.layers < 2 or not 0 < args.long_us < float("inf"):
+        parser.error("use at least two layers and a finite positive --long-us")
+    selectors = (
+        [args.no_dcp or args.baseline or NO_DCP]
+        if args.tp_only
+        else [args.baseline or tr.BEFORE, args.no_dcp or NO_DCP]
+    )
+    paths = [tr.resolve_input(s, args.profile_root) for s in selectors]
+    for path in paths:
+        if not path.is_file():
+            raise ValueError(f"Rank 0 needs an exported trace_view.json: {path}")
+    if len(set(paths)) != len(paths):
+        raise ValueError("Select two distinct captures.")
+    manifests = [tr.manifest_for(p, None) for p in paths]
+    threshold = round(args.long_us * US)
+    before, matches, associated = None, {}, []
+    if not args.tp_only:
+        status = print_service(manifests)
+        before = read_primary(paths[0], args.layers, threshold)
+    after = read_primary(paths[-1], args.layers, threshold)
+    if before is not None:
+        matches = compare_runs(before, after, status)
+        associated = scope_report(before, after, threshold)
     targets = around_two_ms(after.physical, threshold)
     # A global tail can fall in draft/sampling. Include a verified target TP site tail as well.
     anchored = [t for t, (_, s) in after.hits.items() if s.role != "unmapped"]
@@ -713,7 +804,12 @@ def main(argv=None):
         print_tail(before, after, matches, t)
     if any(t in after.hits and after.hits[t][1].role != "unmapped" for t in targets):
         ranks = {0: after}
-        cohort = tr.discover_workers(paths[1], manifests[1][0], sorted(set(args.ranks) | {0}), timedelta(seconds=3))
+        cohort = tr.discover_workers(paths[-1], manifests[-1][0], sorted(set(args.ranks) | {0}), timedelta(seconds=3))
+        if args.export_missing:
+            tr.export_missing_workers([cohort], [rank for rank in cohort if rank])
+        need_kv_waits = any(
+            stats.get("pending_us") is not None for r in after.rows for stats in r["layer_stats"].values()
+        )
         for rank, worker in sorted(cohort.items()):
             if not rank:
                 continue
@@ -722,10 +818,16 @@ def main(argv=None):
                 continue
             print(f"[PEER] r{rank} reading {worker.trace}", file=sys.stderr, flush=True)
             try:
-                ranks[rank] = read_peer(worker.trace, args.layers)
+                ranks[rank] = (
+                    read_primary(worker.trace, args.layers, threshold)
+                    if need_kv_waits
+                    else read_peer(worker.trace, args.layers)
+                )
             except (ValueError, OSError) as error:
                 print(f"[PEER] r{rank} unavailable: {error}")
         peers_report(ranks, targets)
+    elif args.tp_only:
+        print(f"[TP] no matched in-target TP site at or above {args.long_us:g} us on rank 0")
 
 
 if __name__ == "__main__":
