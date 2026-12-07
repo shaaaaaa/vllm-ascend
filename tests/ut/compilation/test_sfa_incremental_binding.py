@@ -229,13 +229,20 @@ def test_ring_binds_all_captured_device_readers_and_publishes_only_changed_sourc
         return value
 
     first, second = source(1000), source(2000)
-    a.bind([first, second])
+    pool.prepare_ring_source(first)
+    pool.prepare_ring_source(second)
+    assert snapshots == [] and table.last_upload is None
+    with monkeypatch.context() as patch:
+        patch.setattr(dma, "_descriptor_words", Mock(side_effect=AssertionError("rebuilt on submit")))
+        a.bind([first, second])
     stage = table.last_upload
     assert a.graph.source_bindings[4].host_dma_staging is None
     assert a.bind([first, second]) is False and len(snapshots) == 1
     a.bind([second, first])
     a.bind([first])
     assert table.last_upload is stage and len(snapshots) == 3
+    first.host_dma_pointer_loader.assert_called_once()
+    second.host_dma_pointer_loader.assert_called_once()
     torch.testing.assert_close(snapshots[0][:, [1, 0]], snapshots[1][:, :2])
     torch.testing.assert_close(snapshots[0][:, 0], snapshots[2][:, 0])
     assert snapshots[2][:, 1:].eq(0).all()
@@ -245,12 +252,19 @@ def test_ring_binds_all_captured_device_readers_and_publishes_only_changed_sourc
     assert not extra.bind_batch.call_args.kwargs["bind_limits"]
     assert extra.ptrs[0, 0] == 1000 and extra.ptrs[:, 4:].eq(0).all()
     assert extra.valid_tokens.flatten().tolist() == [256, 0, 0, 0]
+    a.graph.run(Mock())
+    active = a.graph.source_bindings[4]
+    successor = source(2000)
+    pool.prepare_ring_source(successor)
+    assert not active.completion.ready and a.graph.source_bindings[4] is active
+    assert len(snapshots) == 3 and extra.ptrs[0, 0] == 1000
+    torch.testing.assert_close(stage, snapshots[-1])
     bad = source(3000)
     bad.layers[1].chunk_ptrs_npu = torch.zeros(1, dtype=torch.float32)
     with pytest.raises(ValueError, match="contiguous int64"):
         a.bind([second, bad])
     torch.testing.assert_close(stage, snapshots[-1])
-    a.bind([second])
+    a.bind([successor])
     assert extra.ptrs[0, 0] == 2000 and len(snapshots) == 4
 
 

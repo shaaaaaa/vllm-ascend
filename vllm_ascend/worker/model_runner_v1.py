@@ -7731,6 +7731,14 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             expected_outer_islands = len(self._staged_sfa_impls) + 1
             if envs_ascend.VLLM_ASCEND_SFA_FULL_GRAPH:
                 graph_entry_count = self._sfa_full_graph.seal(graph_keys)
+                overlap = self._sfa_full_graph.retrieval_overlap
+                if (
+                    overlap is not None and overlap.ring_dma
+                    and not self._profiling_cudagraph_memory and has_kv_transfer_group()
+                ):
+                    configure = getattr(get_kv_transfer_group(), "set_sparse_host_source_preparer", None)
+                    if callable(configure):
+                        configure(overlap.dma_pool.prepare_ring_source)
             else:
                 graph_entry_count = ACLGraphWrapper.seal_staged_entries(
                     graph_keys,

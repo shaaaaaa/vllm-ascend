@@ -83,6 +83,7 @@ def routing():
         "_staged_sfa_capture_keys",
         "_staged_sfa_dummy_graph_key",
         "_warmup_and_capture",
+        "capture_model",
     }
     definitions(root / "worker/model_runner_v1.py", names, ns, class_name="NPUModelRunner")
     runner_type = type("RunnerRouting", (), {name: ns[name] for name in names})
@@ -642,6 +643,35 @@ def test_live_runner_passes_bounded_flag_only_to_ragged_metadata(routing):
         ns["staged_sfa_graph_key"] = key
         for expr in expressions:
             assert eval(compile(ast.Expression(expr), str(path), "eval"), ns) is expected
+
+
+@pytest.mark.parametrize("ring,profiling", [(True, False), (True, True), (False, False)])
+def test_final_ring_capture_registers_the_cold_source_preparer(routing, ring, profiling):
+    runner, ns, _, _, _ = routing
+    connector = Mock()
+    pool = SimpleNamespace(prepare_ring_source=Mock())
+    runner._profiling_cudagraph_memory = profiling
+    runner._sfa_full_graph = SimpleNamespace(
+        seal=Mock(return_value=1),
+        retrieval_overlap=SimpleNamespace(ring_dma=ring, dma_pool=pool),
+    )
+    runner.vllm_config.speculative_config = runner.speculative_config
+    runner._reset_staged_sfa_startup_capture = Mock()
+    runner._collect_staged_sfa_impls = lambda: (("layer", Mock()),)
+    ns.update(
+        _torch_cuda_wrapper=nullcontext,
+        _replace_gpu_model_runner_function_wrapper=lambda _: nullcontext(),
+        GPUModelRunner=type("Parent", (), {"capture_model": lambda _: 1}),
+        staged_sfa_graph_capture_sizes=lambda _: (2,),
+        has_kv_transfer_group=lambda: True,
+        get_kv_transfer_group=lambda: connector,
+    )
+    assert runner.capture_model() == 1
+    runner._sfa_full_graph.seal.assert_called_once()
+    if ring and not profiling:
+        connector.set_sparse_host_source_preparer.assert_called_once_with(pool.prepare_ring_source)
+    else:
+        connector.set_sparse_host_source_preparer.assert_not_called()
 
 
 def test_seal_uses_both_captured_profiles(routing):
