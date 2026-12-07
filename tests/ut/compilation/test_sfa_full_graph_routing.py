@@ -25,6 +25,8 @@ class BatchDescriptor:
 
 @pytest.fixture
 def routing():
+    from vllm.v1.core.dsa_shared_pool import dsa_scratch_multiplier
+
     root = Path(__file__).resolve().parents[3] / "vllm_ascend"
     env = SimpleNamespace(VLLM_ASCEND_SFA_FULL_GRAPH=True, VLLM_ASCEND_SFA_STAGED_GRAPH_CAPTURE_SIZES="1")
     modes = SimpleNamespace(NONE="none", PIECEWISE="piecewise", FULL="full")
@@ -40,6 +42,7 @@ def routing():
         CUDAGraphMode=modes,
         AscendAttentionState=states,
         staged_sfa_graph_configured=lambda _: True,
+        dsa_scratch_multiplier=dsa_scratch_multiplier,
         has_kv_transfer_group=lambda: False,
         cold_perf_detailed_enabled=lambda: False,
         parent_process=lambda: object(),  # Fixture represents a worker child.

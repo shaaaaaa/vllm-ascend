@@ -450,14 +450,16 @@ def test_host_dma_loads_only_shared_consumers_and_keeps_indexers_inline(runtime,
     groups, impls, caches = topology((4, 1))
     owner = module.SharedRetrievalOverlap(multi_layer=True, ring_dma=ring)
     received = []
+    register = Mock()
 
     def make_job(edges, *args, **kwargs):
+        register.assert_called_once_with(2, tuple((i, e.transfer) for i, e in enumerate(edges, 1)))
         assert kwargs["direct"] is ring
         return NS(begin=lambda payload: received.append(payload[1].clone()),
                   begin_ring=lambda payload, header: received.append(header.clone()),
                   complete_layer=lambda index, edge: received.append((index, edge.destinations[0].data_ptr())))
 
-    owner.dma_pool = NS(group=make_job)
+    owner.dma_pool = NS(group=make_job, register_sources=register)
     key = Key()
     # The runner only passes shared groups; g1l0 is a real unshared indexer.
     owner.configure(tuple(impls.items()), groups[:1], caches)

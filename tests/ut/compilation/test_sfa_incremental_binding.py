@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from sfa_test_support import ROOT
+from sfa_test_support import ROOT, load_module
 from test_sfa_async_lifetime import Key, asynchronous  # noqa: F401
 from test_sfa_full_graph import graph_module  # noqa: F401
 
@@ -93,6 +93,68 @@ def test_only_changed_lane_is_written_and_old_owners_wait(managed, monkeypatch):
     observed.clear()
     a.bind(sources)
     assert observed == []
+    torch.npu.synchronize.assert_not_called()
+
+
+def test_host_dma_bulk_upload_shares_capture_rows_and_retires_staging(managed, monkeypatch):
+    a = managed
+    path = ROOT.parent / "LMCache-Ascend/lmcache_ascend/v1/npu_connector/host_dma.py"
+    dma = load_module(path, "tested_host_dma", monkeypatch)
+    pool = dma.HostDmaPool(1)
+    entries = ((1, a.transfers[1]),)  # Indexer stays on the original sfa_copy path.
+    pool.register_sources(4, entries)
+    rows = a.transfers[1].host_dma_lanes
+    pool.register_sources(4, entries)
+    assert rows is a.transfers[1].host_dma_lanes and a.transfers[0].host_dma_lanes is None
+    a.graph.retrieval_overlap = NS(dma_pool=pool)
+    table = pool.source_tables[4]
+    upload = Mock(wraps=table.upload)
+    monkeypatch.setattr(table, "upload", upload)
+
+    def source(ptr):
+        src = a.source(a.owner(), ptr=ptr)
+        src.host_dma_pointer_loader = Mock(return_value=torch.tensor([[ptr], [ptr + 256]]))
+        src.physical_chunk_token_counts, src.host_dma_descriptors = (), None
+        return src
+
+    s1, s2 = source(1000), source(2000)
+    a.bind([s1, s2])
+    first = a.graph.source_bindings[4]
+    old_values = first.host_dma_staging.numpy().copy()
+    addr1, addr2 = rows.tolist()[:2]
+    assert addr1 and addr2 and addr1 != addr2
+    assert upload.call_count == 1
+    for _ in range(32):
+        assert not a.bind([s1, s2])
+    assert upload.call_count == 1
+    a.bind([s2, s1])
+    assert rows.tolist() == [addr2, addr1, 0, 0]
+    assert first in a.graph.retired_sources
+    assert (first.host_dma_staging.numpy() == old_values).all()
+    assert a.graph.source_bindings[4].host_dma_staging.data_ptr() != first.host_dma_staging.data_ptr()
+    a.bind([s2])
+    assert rows.tolist() == [addr2, 0, 0, 0] and upload.call_count == 3
+    assert a.transfers[0].ptrs[0, 0] == 2000
+    s1.host_dma_pointer_loader.assert_called_once()
+    s2.host_dma_pointer_loader.assert_called_once()
+    first.completion.ready = True
+    a.graph.collect_retired_sources()
+    assert all(binding is not first for binding in a.graph.retired_sources)
+
+    # An exception after the H2D enqueue must keep its pinned source alive too.
+    def fail_after_copy(stage):
+        table.device_rows.copy_(stage, non_blocking=True)
+        raise RuntimeError("partial upload")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(table, "upload", fail_after_copy)
+        with pytest.raises(RuntimeError, match="partial upload"):
+            a.bind([s1])
+    assert 4 not in a.graph.source_bindings and 4 not in a.graph._table_history
+    failed = a.graph.retired_sources[-1]
+    assert failed.host_dma_staging[0, 0] == addr1 and not failed.completion.ready
+    a.bind([s2])
+    assert rows.tolist() == [addr2, 0, 0, 0]
     torch.npu.synchronize.assert_not_called()
 
 

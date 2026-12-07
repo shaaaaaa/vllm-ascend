@@ -533,6 +533,13 @@ class SharedRetrievalOverlap:
                     layout = groups
                     # A larger staging arena can serve shorter groups at the same capture size.
                     if self.dma_pool is not None:
+                        # HostDmaJob captures row addresses when each group is built.
+                        # Reuse the same contiguous table for all keys of this capacity.
+                        entries = tuple(
+                            (i, incoming[name].transfer) for i, (name, _) in enumerate(impls) if name in incoming
+                        )
+                        if entries:
+                            self.dma_pool.register_sources(key.request_capacity, entries)
                         layout = sorted(groups, key=lambda group: len(group.members), reverse=True)
                     for group in layout:
                         name, *consumers = group.members

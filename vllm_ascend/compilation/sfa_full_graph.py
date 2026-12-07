@@ -76,6 +76,7 @@ class SFASourceBinding:
     sources: tuple[Any, ...]
     lease: Any = None
     completion: Any = None
+    host_dma_staging: Any = None
 
     def matches(self, request_ids: tuple[str, ...], sources: tuple[Any, ...]) -> bool:
         # PreparedSparseSource is an immutable, request-owned snapshot. A store,
@@ -262,8 +263,16 @@ class SFAFullGraph:
             self.retired_sources.append(previous)
         try:
             if lanes != ():
+                overlap = self.retrieval_overlap
+                pool = overlap.dma_pool if overlap is not None else None
+                table = pool.source_tables.get(capacity) if pool is not None else None
+                if table is not None:
+                    binding.host_dma_staging = table.prepare_upload(sources, lanes)
+                    table.upload(binding.host_dma_staging)
                 for layer_id, transfer in enumerate(bundle[0] if bundle is not None else transfers()):
-                    if lanes is None:
+                    if table is not None:
+                        transfer.bind_batch(sources, layer_id, lanes=lanes, bind_host_dma=False)
+                    elif lanes is None:
                         transfer.bind_batch(sources, layer_id)
                     else:
                         transfer.bind_batch(sources, layer_id, lanes=lanes)
