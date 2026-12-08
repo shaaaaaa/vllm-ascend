@@ -15,6 +15,7 @@ from statistics import mean, median
 from typing import NamedTuple
 
 import compare_decode_host_dma as tr
+from decode_pack_trace import attach_pack_samples, report_pack_pairs
 
 NO_DCP = "dp0_pp0_tp0_dcp0_ep0_rank0_283551_20261206215234078_ascend_pt"
 MS = 1_000_000
@@ -228,11 +229,12 @@ class RankTrace:
                     previous = site
 
 
-def read_primary(path, layers, long_ns=1_800_000, *, kv_delivery=False):
+def read_primary(path, layers, long_ns=1_800_000, *, kv_delivery=False, pack_dir=None):
     data = RankTrace(long_ns)
     data.rows, skipped = tr.capture(path, layers, inspector=data, kv_delivery=kv_delivery)
     if not data.rows:
         raise ValueError(f"{path}: no complete {layers}-layer target decode graph ({skipped})")
+    data.has_pack = kv_delivery and attach_pack_samples(data.rows, tr.worker_directory(path), pack_dir)
     return data
 
 
@@ -756,6 +758,7 @@ def long_tail_summary(ref, cohorts, clocks, ids, layer_stats, kv_rank=None):
     last_ranks, roles, majority = Counter(), Counter(), Counter()
     kv_pairs = defaultdict(list)
     deliveries = []
+    late_packs = []
     for t in tails:
         if t not in ref.hits:
             continue
@@ -777,6 +780,8 @@ def long_tail_summary(ref, cohorts, clocks, ids, layer_stats, kv_rank=None):
         majority["before" if lo > duration / 2 else "after" if hi < duration / 2 else "unresolved"] += 1
         if hit.role == "O projection" and last not in (None, 0):
             stats = [layer_stats.get((i, rounds[ids.index(i)].start, hit.layer), {}) for i in (0, last)]
+            if last == kv_rank and all("host_pack" in s for s in stats):
+                late_packs.append(tuple(s["host_pack"] for s in stats))
             pair = [s.get("pending_us") for s in stats]
             if all(value is not None for value in pair):
                 kv_pairs[last].append(pair)
@@ -802,6 +807,7 @@ def long_tail_summary(ref, cohorts, clocks, ids, layer_stats, kv_rank=None):
             f"mean consumer KV_pending_us r0={a:.1f} r{rank}={b:.1f} diff={b - a:+.1f}"
         )
     if kv_rank is not None:
+        report_pack_pairs(late_packs, kv_rank, f"r{kv_rank} uniquely last at O projection")
         report_delivery(
             deliveries, kv_rank, f"r{kv_rank} uniquely last at O projection; {len(deliveries)} verified KV wait pairs"
         )
@@ -825,6 +831,20 @@ def peers_report(ranks, targets, kv_rank=None):
         for r in run.rows
         for layer, stats in r["layer_stats"].items()
     }
+    if kv_rank in ranks and getattr(ref, "has_pack", False):
+        # Match the replay on the same collectives used by the TP timing comparison.
+        # Other ranks may have raw-only profiles; they are not needed for this population.
+        peer_links = links[ids.index(kv_rank) - 1]
+        pairs = []
+        for row in ref.rows:
+            peer = peer_links.get(row["start"])
+            if peer is None:
+                continue
+            for layer, stats in row["layer_stats"].items():
+                other = layer_stats.get((kv_rank, peer.start, layer), {})
+                if "host_pack" in stats and "host_pack" in other:
+                    pairs.append((stats["host_pack"], other["host_pack"]))
+        report_pack_pairs(pairs, kv_rank, "all matched replays and layers")
     print(
         f"[TP] ranks={ids} uniquely matched replays={len(cohorts)}/{len(ref.rounds)} same-site clock anchors={anchors} "
         f"clock scope={'capture' if u is not None else 'per replay'}, "
@@ -933,8 +953,11 @@ def main(argv=None):
         help="compare layer KV delivery and the worker's A/B/C DMA submission times against rank 0 in existing exports",
     )
     parser.add_argument("--export-missing", action="store_true", help="export only this DCP-off capture's raw TP peers")
+    parser.add_argument("--pack-dir", type=Path, help="native CPU timing directory (default: alongside *_ascend_pt)")
     parser.add_argument("--layers", type=int, default=78)
     args = parser.parse_args(argv)
+    if args.pack_dir is not None and args.kv_rank != 1:
+        parser.error("--pack-dir requires --kv-rank 1")
     if args.layers < 2 or not 0 < args.long_us < float("inf"):
         parser.error("use at least two layers and a finite positive --long-us")
     selectors = (
@@ -954,7 +977,9 @@ def main(argv=None):
     if not args.tp_only:
         status = print_service(manifests)
         before = read_primary(paths[0], args.layers, threshold)
-    after = read_primary(paths[-1], args.layers, threshold, kv_delivery=args.kv_rank is not None)
+    after = read_primary(
+        paths[-1], args.layers, threshold, kv_delivery=args.kv_rank is not None, pack_dir=args.pack_dir
+    )
     if before is not None:
         matches = compare_runs(before, after, status)
         associated = scope_report(before, after, threshold)
@@ -964,7 +989,7 @@ def main(argv=None):
     targets = list(dict.fromkeys([*targets, *around_two_ms(anchored, threshold), *associated]))
     for t in targets:
         print_tail(before, after, matches, t)
-    if any(t in after.hits and after.hits[t][1].role != "unmapped" for t in targets):
+    if after.has_pack or any(t in after.hits and after.hits[t][1].role != "unmapped" for t in targets):
         ranks = {0: after}
         wanted = set(args.ranks) | {0}
         if args.kv_rank is not None:
@@ -984,7 +1009,9 @@ def main(argv=None):
             print(f"[PEER] r{rank} reading {worker.trace}", file=sys.stderr, flush=True)
             try:
                 ranks[rank] = (
-                    read_primary(worker.trace, args.layers, threshold, kv_delivery=rank == args.kv_rank)
+                    read_primary(
+                        worker.trace, args.layers, threshold, kv_delivery=rank == args.kv_rank, pack_dir=args.pack_dir
+                    )
                     if rank == args.kv_rank or (need_kv_waits and args.kv_rank is None)
                     else read_peer(worker.trace, args.layers)
                 )

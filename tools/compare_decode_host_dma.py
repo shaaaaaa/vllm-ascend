@@ -35,7 +35,7 @@ from typing import NamedTuple
 
 BEFORE = "dp0_pp0_tp0_dcp0_ep0_rank0_40731_20261201140435652_ascend_pt"
 AFTER = "dp0_pp0_tp0_dcp0_ep0_rank0_191659_20261206141845924_ascend_pt"
-WORKER_SUFFIX = re.compile(r"^(?P<prefix>.+)_rank(?P<rank>\d+)_\d+_(?P<stamp>\d{14,20})_ascend_pt$")
+WORKER_SUFFIX = re.compile(r"^(?P<prefix>.+)_rank(?P<rank>\d+)_(?P<pid>\d+)_(?P<stamp>\d{14,20})_ascend_pt$")
 CORE = {
     "AI_CORE",
     "AI_VECTOR_CORE",
@@ -1505,6 +1505,7 @@ def link_group_submissions(ring, cpu, submissions):
                 call = owner(first)
                 if call and meta <= call.begin <= first.start:
                     points[role] = call.begin - meta
+                    info["host_api_ns"] = call.begin
                     submit_end = call.end
                     threads.add((call.pid, cpu.thread_ids.get(call, str(call.tid))))
                     if not extra_head:

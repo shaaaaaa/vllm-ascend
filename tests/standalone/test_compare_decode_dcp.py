@@ -9,6 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import compare_decode_dcp as dcp  # noqa: E402
 import compare_decode_host_dma as tr  # noqa: E402
+import decode_pack_trace as pack  # noqa: E402
 
 
 def event(name, pid, lane, start, duration, args=None, cat=""):
@@ -276,6 +277,67 @@ def test_tp_only_recovers_abc_worker_entries_from_four_exported_traces(tmp_path,
     assert "target=C pairs=1 meta->C=31.0/34.0(+3.0,n=1) complete=1" in report
     assert "meta->A +1.0(n=1)" in report and "sum=+3.0" in report
     assert "B.return->C=9.0/10.0(+1.0,n=1)" in report
+
+
+def pack_record(layer, stamp, off_cpu=0, rows=20):
+    header = pack.HEADER.pack(
+        0x53465031,
+        layer,
+        rows,
+        rows * 1152,
+        2,
+        3,
+        10,
+        10,
+        12,
+        15,
+        25,
+        27,
+        67 + off_cpu,
+        70 + off_cpu,
+        stamp - 1,
+        stamp + 1000,
+    )
+    return header + pack.SLICE.pack(29, 41, 10, 5, 0) + pack.SLICE.pack(35, 65 + off_cpu, 29, 6, 3)
+
+
+def test_pack_file_links_only_once_and_splits_the_last_finishing_slice(tmp_path, capsys):
+    worker_dir = tmp_path / dcp.NO_DCP
+    replay = {"start": 0, "end": 10000, "layers": 78, "layer_stats": {53: {"delivery": {"host_api_ns": 5000}}}}
+    path = tmp_path / "sfa-pack-tp0-283551-42.bin"
+    path.write_bytes(pack_record(53, 5000, 100) + pack_record(54, 6000) * 2 + b"partial")
+    assert pack.attach_pack_samples([replay], worker_dir, None)
+    sample = replay["layer_stats"][53]["host_pack"]
+    assert sample["dispatch_lock"] == 10 and sample["last_finisher_start_delay"] == 8
+    assert sample["last_finisher_copy_cpu"] == 29 and sample["last_finisher_copy_off_cpu"] == 101
+    phases = (
+        "before_lock",
+        "dispatch_lock",
+        "dispatch_setup",
+        "last_finisher_start_delay",
+        "last_finisher_copy_wall",
+        "join_and_finish",
+        "prepare_dma_ranges",
+    )
+    assert sum(sample[k] for k in phases) == sample["preparation"]
+    assert 54 not in replay["layer_stats"] and "incomplete final header" in capsys.readouterr().err
+
+
+def test_pack_trace_production_report_joins_actual_rank_and_layer(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    for rank in range(4):
+        path = worker(tmp_path, False, rank)
+        rows = trace_with_ring_worker(rank)
+        path.write_text(json.dumps({"traceEvents": rows}), encoding="utf-8")
+        if rank < 2:
+            entries = [tr.ns(e["ts"]) for e in rows if e["name"] == "aclrtMemcpyBatchAsync"]
+            output = path.parents[2] / f"sfa-pack-tp{rank}-283551-42.bin"
+            output.write_bytes(b"".join(pack_record(i % 3 + 1, t, rank * 2000) for i, t in enumerate(entries)))
+    dcp.main(["--tp-only", "--kv-rank", "1", "--layers", "4", dcp.NO_DCP])
+    result = capsys.readouterr().out
+    assert "[KV PACK] all matched replays and layers: equal rows/bytes=" in result
+    assert "[KV PACK] r1 uniquely last at O projection: equal rows/bytes=1/1" in result
+    assert any("last_finisher_copy_off_cpu" in line and "+2.00" in line for line in result.splitlines())
 
 
 def test_kv_rank_reports_the_same_call_and_excludes_unknown_sizes(tmp_path, monkeypatch, capsys):
