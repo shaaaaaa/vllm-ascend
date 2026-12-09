@@ -3121,6 +3121,39 @@ public:
     }
 
 private:
+    struct WideRingOutput {
+        uint64_t base;
+        AscendC::LocalTensor<int32_t> ids;
+        AscendC::LocalTensor<int16_t> slots;
+        uint32_t written = 0;
+        uint32_t buffered = 0;
+    };
+
+    __aicore__ inline void FlushWideRing(WideRingOutput& out)
+    {
+        Sync<AscendC::HardEvent::S_MTE3>();
+        CopyLocalToGlobalExact(stateTokens_[out.base + out.written], out.ids, out.buffered);
+        CopyLocalToGlobalExact(stateSlots_[out.base + out.written], out.slots, out.buffered);
+        Sync<AscendC::HardEvent::MTE3_S>();
+        out.written += out.buffered;
+        out.buffered = 0;
+    }
+
+    __aicore__ inline void AppendWideRing(WideRingOutput& out, int32_t token, int16_t slot)
+    {
+        out.ids.SetValue(out.buffered, token);
+        out.slots.SetValue(out.buffered, slot);
+        if (++out.buffered == capacity_) FlushWideRing(out);
+    }
+
+    __aicore__ inline void ReadWideRingTile(uint64_t offset, uint32_t remaining,
+        AscendC::LocalTensor<int32_t> ids, AscendC::LocalTensor<int16_t> slots)
+    {
+        const uint32_t count = remaining < capacity_ ? remaining : capacity_;
+        CopyGlobalToLocalExact(ids, stateTokens_[offset], count);
+        CopyGlobalToLocalExact(slots, stateSlots_[offset], count);
+    }
+
     // At most W misses can move the write pointer ahead of the read pointer.
     // Keep the next W old rows in UB before overwriting GM. Each old row is
     // read once, and no second global index or additional kernel is needed.
@@ -3130,49 +3163,32 @@ private:
         const uint32_t w = capacity_;
         AscendC::LocalTensor<int32_t> oldIds[2] = {oldTokenBuf_.Get<int32_t>(), survivorTokenBuf_.Get<int32_t>()};
         AscendC::LocalTensor<int16_t> oldSlots[2] = {oldSlotBuf_.Get<int16_t>(), survivorSlotBuf_.Get<int16_t>()};
-        auto ids = mergedTokenBuf_.Get<int32_t>();
-        auto slots = mergedSlotBuf_.Get<int16_t>();
+        WideRingOutput out{base, mergedTokenBuf_.Get<int32_t>(), mergedSlotBuf_.Get<int16_t>()};
         auto newIds = currentTokenBuf_.Get<int32_t>();
         auto newSlots = priorSlotBuf_.Get<int16_t>();
-        uint32_t miss = 0, buffered = 0, written = 0;
-        auto flush = [&]() {
-            Sync<AscendC::HardEvent::S_MTE3>();
-            CopyLocalToGlobalExact(stateTokens_[base + written], ids, buffered);
-            CopyLocalToGlobalExact(stateSlots_[base + written], slots, buffered);
-            Sync<AscendC::HardEvent::MTE3_S>();
-            written += buffered;
-            buffered = 0;
-        };
-        auto append = [&](int32_t token, int16_t slot) {
-            ids.SetValue(buffered, token);
-            slots.SetValue(buffered++, slot);
-            if (buffered == w) flush();
-        };
-        auto readTile = [&](uint32_t offset, uint32_t bank) {
-            if (offset >= oldCount) return;
-            const uint32_t n = oldCount - offset < w ? oldCount - offset : w;
-            CopyGlobalToLocalExact(oldIds[bank], stateTokens_[base + offset], n);
-            CopyGlobalToLocalExact(oldSlots[bank], stateSlots_[base + offset], n);
-        };
-        readTile(0, 0);
+        uint32_t miss = 0;
+        ReadWideRingTile(base, oldCount, oldIds[0], oldSlots[0]);
         for (uint32_t start = 0, bank = 0; start < oldCount; start += w, bank ^= 1) {
-            readTile(start + w, bank ^ 1);
+            const uint32_t next = start + w;
+            if (next < oldCount) {
+                ReadWideRingTile(base + next, oldCount - next, oldIds[bank ^ 1], oldSlots[bank ^ 1]);
+            }
             Sync<AscendC::HardEvent::MTE2_S>();
             for (uint32_t j = 0; j < w && start + j < oldCount; ++j) {
                 const int16_t slot = oldSlots[bank].GetValue(j);
                 if (RingWrap(slot + ringSlots_ - begin, ringSlots_) >= ringSlots_ - w) continue;
                 const int32_t id = oldIds[bank].GetValue(j);
                 while (miss < missCount && newIds.GetValue(miss) < id) {
-                    append(newIds.GetValue(miss), newSlots.GetValue(miss));
+                    AppendWideRing(out, newIds.GetValue(miss), newSlots.GetValue(miss));
                     ++miss;
                 }
-                append(id, slot);
+                AppendWideRing(out, id, slot);
             }
             Sync<AscendC::HardEvent::S_MTE2>();
         }
-        for (; miss < missCount; ++miss) append(newIds.GetValue(miss), newSlots.GetValue(miss));
-        if (buffered) flush();
-        return written;
+        for (; miss < missCount; ++miss) AppendWideRing(out, newIds.GetValue(miss), newSlots.GetValue(miss));
+        if (out.buffered) FlushWideRing(out);
+        return out.written;
     }
 
     __aicore__ inline uint32_t MergeRingState(uint32_t oldCount, uint32_t missCount,
@@ -3279,11 +3295,12 @@ private:
             auto limit = positions.ReinterpretCast<float>();
             auto second = halfBit.ReinterpretCast<uint8_t>();
             AscendC::Cast(slots, oldSlotBuf_.Get<int16_t>(), AscendC::RoundMode::CAST_NONE, width);
-            AscendC::Duplicate(limit, static_cast<float>(begin), width);
+            // Ring slots fit in int16. The AICore scalar conversion accepts signed integers.
+            AscendC::Duplicate(limit, static_cast<float>(static_cast<int32_t>(begin)), width);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Compare(keep, slots, limit, AscendC::CMPMODE::GE, width);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Duplicate(limit, static_cast<float>(end), width);
+            AscendC::Duplicate(limit, static_cast<float>(static_cast<int32_t>(end)), width);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Compare(second, slots, limit, AscendC::CMPMODE::LT, width);
             AscendC::PipeBarrier<PIPE_V>();
