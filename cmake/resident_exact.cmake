@@ -1,6 +1,9 @@
 set(RESIDENT_BASE_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../csrc/kernels/resident_sorted_cache.cpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RESIDENT_BASE_SOURCE}")
 file(READ "${RESIDENT_BASE_SOURCE}" resident_source)
+# The generated kernels resolve quoted includes in the build directory.
+configure_file("${CMAKE_CURRENT_LIST_DIR}/../csrc/kernels/sfa_preload_boundary.h"
+    "${CMAKE_CURRENT_BINARY_DIR}/sfa_preload_boundary.h" COPYONLY)
 
 function(generate_resident_variant variant output)
     set(source "${resident_source}")
