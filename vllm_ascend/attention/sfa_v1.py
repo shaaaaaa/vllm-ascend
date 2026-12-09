@@ -1991,7 +1991,8 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             for i, boundary in (preload_rows or {}).items():
                 if boundary < 0:
                     shifts[i] = ~boundary >> 15
-            self._preload_shifts.update_prepared(tuple(shifts))
+            # Graph warmup and serving reuse this graph input on different streams.
+            self._preload_shifts.update_prepared(tuple(shifts), wait_for_previous_stream=True)
             preload_shifts = self._preload_shifts.tensor[:size]
             common_attn_metadata.sfa_preload_shifts = preload_shifts
             preload_key_lens = preload_lengths[:size]

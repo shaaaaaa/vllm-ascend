@@ -32,7 +32,7 @@ class SFARemapBoundaryBuffer:
     is a different value, so switching graph capacities cannot reuse stale tails.
     This caches boundaries, never selected tokens or request source ownership.
     Changed NPU values use bounded pinned staging; copy events protect CPU reuse,
-    while same-stream ordering protects the stable device destination.
+    while stream ordering protects the stable device destination.
     """
 
     def __init__(self, tensor: torch.Tensor) -> None:
@@ -76,14 +76,18 @@ class SFARemapBoundaryBuffer:
             raise
         self._next_upload = (index + 1) % MAX_PENDING_BOUNDARY_UPLOADS
 
-    def update_prepared(self, values: tuple[int, ...]) -> None:
-        """Upload already-validated dummy boundaries with owned staging."""
+    def update_prepared(self, values: tuple[int, ...], *, wait_for_previous_stream: bool = False) -> None:
+        """Upload prepared values. A stream handoff also orders pending readers."""
         if self._failed:
             raise RuntimeError("SFA boundary upload failed; staging cannot be reused")
         if self.tensor.device.type == "npu":
             stream = torch.npu.current_stream(self.tensor.device)
             if self._stream is not None and self._stream != stream:
-                raise RuntimeError("SFA boundary upload and consumption must stay on one stream")
+                if not wait_for_previous_stream:
+                    raise RuntimeError("SFA boundary upload and consumption must stay on one stream")
+                # The H2D event only covers the write. A graph may still read
+                # this address afterwards, including when the values are cached.
+                stream.wait_stream(self._stream)
             self._stream = stream
         if values != self._values:
             # Prepared values were validated by the caller, not this live layout.
