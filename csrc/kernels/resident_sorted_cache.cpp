@@ -4584,7 +4584,8 @@ void dsa_resident_sorted_plan_no_remap_impl(
     uint32_t generationStride,
     uint32_t blockTableWidth,
     uint32_t blockSize,
-    uint32_t coreCount, uint32_t, uint32_t, void*, void*, uint32_t, bool, uint32_t)
+    uint32_t coreCount, uint32_t, uint32_t, void*, void*, uint32_t, bool,
+    [[maybe_unused]] uint32_t stateStride, [[maybe_unused]] uint32_t ringSlots)
 {
     dsa_resident_sorted_finalize_kernel<<<
         ResidentPhysicalBlockCount(requestCount, coreCount),

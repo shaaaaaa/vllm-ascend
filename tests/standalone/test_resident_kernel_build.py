@@ -7,10 +7,35 @@ import sys
 from pathlib import Path
 
 import pytest
+import regex as re
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from check_stream_priority import toolkit  # noqa: E402
+
+
+def test_resident_host_launchers_match_serving_abi(tmp_path):
+    compiler = shlex.split(os.environ.get("CXX", "c++"))
+    if not compiler or not shutil.which(compiler[0]):
+        pytest.skip("requires a host C++ compiler")
+
+    # The binding and the AscendC launchers compile separately. Compare their actual
+    # types without pulling PyTorch or device-only kernel bodies into this CPU test.
+    signature = re.compile(r"\bvoid\s+(dsa_resident_\w+_impl)\s*\(([^();{}]*)\)")
+    header = (ROOT / "csrc/ops.h").read_text(encoding="utf-8")
+    source = (ROOT / "csrc/kernels/resident_sorted_cache.cpp").read_text(encoding="utf-8")
+    declared = dict(signature.findall(header))
+    defined = dict(signature.findall(source))
+    assert "dsa_resident_sorted_plan_no_remap_impl" in defined
+    checks = [
+        f"using Expected_{name} = void({declared[name]});\n"
+        f"void {name}({params});\n"
+        f'static_assert(std::is_same_v<Expected_{name}, decltype({name})>, "{name}");'
+        for name, params in defined.items()
+    ]
+    probe = tmp_path / "resident_abi.cpp"
+    probe.write_text("#include <stdint.h>\n#include <type_traits>\n" + "\n".join(checks), encoding="utf-8")
+    subprocess.run([*compiler, "-std=c++17", "-c", str(probe), "-o", str(tmp_path / "resident_abi.o")], check=True)
 
 
 @pytest.mark.parametrize("variant", ["exact", "membership", "dcp", "dcp_free_slots"])
