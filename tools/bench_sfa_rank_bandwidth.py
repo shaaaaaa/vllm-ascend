@@ -67,10 +67,17 @@ def source_tables(lanes, history):
     return memory, desc, handles
 
 
-def sample(job, header, group_us):
+def sample(job, header, group_us, *, synchronize_device):
     raw = job.last_sample()
-    spans, ranges, calls = job.h2d_time_us(), job.dma_ranges(), job.h2d_api_calls()
+    ranges, calls = job.dma_ranges(), job.h2d_api_calls()
     count = int(header[:, 0].sum())
+    if count:
+        # The graph waits for KV on its own stream. The timestamps belong to
+        # the native pack worker's separate DMA stream in the same context.
+        synchronize_device()
+        spans = job.h2d_time_us()
+    else:
+        spans = (0.0,) * len(LAYERS)
     payload = count * (K_BYTES + PE_BYTES)
     segments = 2 * int(np.count_nonzero(header[:, 0]) + np.count_nonzero(header[:, 0] + header[:, 1] > CAPACITY))
     if len(raw) != 17 or not all(len(x) == 3 for x in (spans, ranges, calls)):
@@ -141,7 +148,8 @@ class Ring:
         self.end.record()
         self.end.synchronize()
         ended = time.monotonic_ns()
-        data = sample(self.job, header, self.start.elapsed_time(self.end) * 1000)
+        group_us = self.start.elapsed_time(self.end) * 1000
+        data = sample(self.job, header, group_us, synchronize_device=self.torch.npu.synchronize)
         data.update(start=started, end=ended)
         return data
 
@@ -265,8 +273,8 @@ def worker(rank, args, root, barrier):
                         barrier.wait()
                         if which is None or which == rank:
                             ring.graph.replay()
-                            torch.npu.synchronize()
-                            layers = sample(ring.job, head, 0)["layers"]
+                            torch.npu.current_stream().synchronize()
+                            layers = sample(ring.job, head, 0, synchronize_device=torch.npu.synchronize)["layers"]
                             result["profile_cases"].append(
                                 [misses, "together" if which is None else "solo", trial, layers]
                             )

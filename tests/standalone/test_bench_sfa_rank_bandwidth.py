@@ -52,12 +52,24 @@ def diagnostics(rank, head):
     count = int(head[:, 0].sum())
     nrange = int(2 * (np.count_nonzero(head[:, 0]) + np.count_nonzero(head[:, 1] + head[:, 0] > bench.CAPACITY)))
     wire = count * (bench.K_BYTES + bench.PE_BYTES)
-    spans = [0 if not count else 2700 + 400 * rank + layer for layer in range(3)]
+    timestamps_ready = False
+
+    def synchronize_device():
+        nonlocal timestamps_ready
+        assert count
+        timestamps_ready = True
+
+    def read_h2d():
+        if not count or not timestamps_ready:
+            raise RuntimeError("SFA host DMA read H2D device events rc=107006")
+        return [2700 + 400 * rank + layer for layer in range(3)]
+
     job = SimpleNamespace(
         last_sample=lambda: [2, 3] + [11 + rank, 4, count, wire] * 3 + [4] * 3,
-        h2d_time_us=lambda: spans,
+        h2d_time_us=read_h2d,
         dma_ranges=lambda: [nrange] * 3,
         h2d_api_calls=lambda: [int(bool(count))] * 3,
+        synchronize_device=synchronize_device,
     )
     return job
 
@@ -77,7 +89,8 @@ def cpu_worker(rank, args, root, barrier):
 
         def run(self, head):
             start = time.monotonic_ns()
-            data = bench.sample(diagnostics(self.rank, head), head, 4050 + self.rank)
+            job = diagnostics(self.rank, head)
+            data = bench.sample(job, head, 4050 + self.rank, synchronize_device=job.synchronize_device)
             return dict(data, start=start, end=time.monotonic_ns())
 
     ring = Fixture(rank)
@@ -103,7 +116,39 @@ def test_run_both_arms_four_ranks_and_report_same_input_tails(capsys, tmp_path):
     job = diagnostics(1, bench.inputs(2, 410, 410, 0)[1])
     job.dma_ranges = lambda: [0] * 3
     with pytest.raises(RuntimeError, match="observed"):
-        bench.sample(job, bench.inputs(2, 410, 410, 0)[1], 1)
+        bench.sample(job, bench.inputs(2, 410, 410, 0)[1], 1, synchronize_device=job.synchronize_device)
+
+
+def test_empty_group_rejects_reported_uploads():
+    _, head = bench.inputs(2, 512, 0, 0)
+    job = diagnostics(0, head)
+    job.h2d_api_calls = lambda: [1, 0, 0]
+    with pytest.raises(RuntimeError, match="A invalid H2D call count"):
+        bench.sample(job, head, 10, synchronize_device=job.synchronize_device)
+
+
+@pytest.mark.parametrize("misses", [0, 1, 410])
+def test_replay_measures_group_before_reading_dma_timestamps(misses, monkeypatch):
+    _, head = bench.inputs(2, 512, misses, 0)
+    job = diagnostics(0, head)
+    clock = [10]
+    monkeypatch.setattr(bench, "time", SimpleNamespace(monotonic_ns=lambda: clock[-1]))
+
+    def sync_device():
+        assert clock[-1] == 20  # The consumer already saw all three KV publications.
+        clock.append(100)
+        job.synchronize_device()
+
+    ring = object.__new__(bench.Ring)
+    ring.job = job
+    ring.graph = SimpleNamespace(replay=lambda: None)
+    ring.start = SimpleNamespace(record=lambda: None, elapsed_time=lambda end: 1.25)
+    ring.end = SimpleNamespace(record=lambda: None, synchronize=lambda: clock.append(20))
+    ring.torch = SimpleNamespace(npu=SimpleNamespace(synchronize=sync_device))
+    data = ring.run(head)
+    assert (data["group"], data["start"], data["end"]) == (1250, 10, 20)
+    assert [layer["dma"] for layer in data["layers"]] == ([2700, 2701, 2702] if misses else [0.0] * 3)
+    assert clock[-1] == (100 if misses else 20)
 
 
 def test_physical_dma_ignores_metadata_and_links_batch_queue(tmp_path, capsys):
