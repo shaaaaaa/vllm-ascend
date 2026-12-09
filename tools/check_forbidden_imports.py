@@ -50,6 +50,7 @@ CHECK_IMPORTS = {
         # These offline trace tools must run with the system Python on the profile host.
         allowed_files={
             "tools/compare_decode_host_dma.py",
+            "tools/cut_decode_trace.py",
             "tools/decode_lite.py",
             "tools/replay_gap.py",
         },
