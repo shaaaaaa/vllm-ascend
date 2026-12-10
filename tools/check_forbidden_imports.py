@@ -49,6 +49,7 @@ CHECK_IMPORTS = {
         allowed_pattern=re.compile(r"^\s*import\s+regex(\s*|\s+as\s+re\s*)$"),
         # These offline trace tools must run with the system Python on the profile host.
         allowed_files={
+            "tools/analyze_sfa_pack.py",
             "tools/compare_decode_host_dma.py",
             "tools/cut_decode_trace.py",
             "tools/decode_lite.py",
