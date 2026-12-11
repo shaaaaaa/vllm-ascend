@@ -89,6 +89,7 @@ TILING_DATA_FIELD_DEF(uint32_t, usedCoreNum)
 TILING_DATA_FIELD_DEF(uint32_t, blockSize)
 TILING_DATA_FIELD_DEF(uint32_t, maxBlockNumPerBatch)
 TILING_DATA_FIELD_DEF(uint32_t, sparseMode)
+TILING_DATA_FIELD_DEF(uint32_t, scaleTableOffset)
 END_TILING_DATA_DEF
 REGISTER_TILING_DATA_CLASS(LightningIndexerQuant, LIQTilingData)
 
@@ -135,6 +136,7 @@ public:
     bool pageAttentionFlag = false;
     int32_t blockSize = 0;
     uint32_t maxBlockNumPerBatch = 0;
+    uint32_t scaleTableOffset = 0;
     // Mask
     int32_t sparseMode = 0;
     // Others Flag

@@ -131,7 +131,7 @@ def test_mixed_pool_uses_common_ownership_with_c8_physical_block_mapping(api):
         assert torch.all(scale[block * 2] == 0.25)
 
 
-@pytest.mark.parametrize("shared", [False, True, "paired", "banked"])
+@pytest.mark.parametrize("shared", [False, True, "paired", "banked", "resident"])
 @pytest.mark.parametrize("aligned", [False, True])
 def test_runner_allocates_mixed_indexers_and_shared_consumers(api, monkeypatch, shared, aligned):
     core_path = ROOT.parent / "vllm/vllm/v1/core/dsa_shared_pool.py"
@@ -164,8 +164,8 @@ def test_runner_allocates_mixed_indexers_and_shared_consumers(api, monkeypatch, 
         indexer_paired_banks=shared == "paired",
     )
     layer_specs = {**dict.fromkeys(latent_names, latent_spec), **dict.fromkeys(index_names, index_spec)}
-    group0 = NS(layer_names=latent_names, backend=None)
-    group1 = NS(layer_names=index_names, backend=None)
+    group0 = NS(layer_names=latent_names, kv_cache_spec=latent_spec, backend=None)
+    group1 = NS(layer_names=index_names, kv_cache_spec=index_spec, backend=None)
     tensors = []
     for i, name in enumerate(latent_names):
         paired = [name, index_names[i]] if shared and i < 2 else [name]
@@ -175,6 +175,10 @@ def test_runner_allocates_mixed_indexers_and_shared_consumers(api, monkeypatch, 
         layout = core.dsa_shared_block_layout(latent_spec, index_spec, 2, prefill_child=True)
         tensors = [NS(shared_by=latent_names + index_names,
                       size=7 * (layout.bundle_page_size_bytes + layout.scale_bytes_per_bundle))]
+    resident = None
+    if shared == "resident":
+        resident = core.DSAResidentBlockLayout(core.DSAResidentBundle.from_groups(group0, group1), 2)
+        tensors = [NS(shared_by=latent_names + index_names, size=3 * resident.model.bundle_bytes)]
     if not shared:
         tensors += [NS(shared_by=[name], size=5 * index_spec.page_size_bytes) for name in index_names]
     config = NS(
@@ -182,6 +186,7 @@ def test_runner_allocates_mixed_indexers_and_shared_consumers(api, monkeypatch, 
         kv_cache_tensors=tensors,
         kv_cache_groups=[group0, group1],
         dsa_paired_bank_slots=3 if shared == "paired" else 0,
+        dsa_resident_layout=resident,
     )
     runner = ns["Runner"]()
     runner.kv_cache_config = config
@@ -202,6 +207,23 @@ def test_runner_allocates_mixed_indexers_and_shared_consumers(api, monkeypatch, 
     bf16, c8 = views[index_names[0]], views[index_names[1]]
     assert len(bf16) == 1 and bf16[0].dtype == torch.bfloat16
     assert len(c8) == 2 and [t.dtype for t in c8] == [torch.int8, torch.float16]
+    if resident is not None:
+        arena = next(iter(views.values()))[0].untyped_storage()
+        assert arena.nbytes() == tensors[0].size + (2 * 1024**2 if aligned else 0)
+        for owner, names in enumerate((latent_names, index_names)):
+            for name in names:
+                for t, plane in zip(views[name], resident.physical_planes[owner][name], strict=True):
+                    assert t.is_contiguous() and t.shape[0] == plane.physical_blocks
+                    assert t.untyped_storage().data_ptr() == arena.data_ptr()
+        for layer in latent_names:
+            for t in views[layer]:
+                t[1].fill_(7)
+        for layer in index_names:
+            for t, plane in zip(views[layer], resident.physical_planes[1][layer], strict=True):
+                for base, stride in plane.addresses:
+                    t[base + 2 * stride].fill_(13)
+        assert all(torch.all(t[1] == 7) for name in latent_names for t in views[name])
+        return
     blocks = 126 if shared == "banked" else 54 if shared == "paired" else 27 if shared else 5
     assert bf16[0].shape[0] == blocks
     assert c8[0].shape[0] == c8[1].shape[0] == blocks * (2 if shared is True or shared == "banked" else 1)
@@ -283,7 +305,7 @@ def test_prefill_rebind_owns_physical_metadata_for_each_bank(api):
     exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), ns)
     builder = NS(enable_dsa_cp=False,
                  _mixed_indexer_metadata=api["MixedIndexerMetadata"](2, 18, 8, torch.device("cpu")))
-    template = NS(attn_state=0, num_decode_tokens=0, indexer_c8_block_table=torch.tensor([999]),
+    template = NS(attn_state=0, num_decode_tokens=0, cum_query_lens=torch.tensor([3]), indexer_c8_block_table=torch.tensor([999]),
                   indexer_c8_slot_mapping=torch.tensor([999]))
     results = []
     for bank in (18, 72, 18):
@@ -339,6 +361,9 @@ def test_runner_specs_charge_retained_alignment_and_select_dcp(api, monkeypatch,
     runner.use_sparse = runner.dsa_unbundle = runner.dsa_shared_pool = True
     runner.use_sparse_c8_indexer = runner.dsa_free_paged = False
     runner.block_size, runner.sparse_head_dim = 128, (512, 64, 128)
+    # The production proxy uses kv_both even on the decode receiver.
+    runner.is_kv_producer = runner.is_kv_consumer = bool(connector)
+    runner._supports_resident_indexer_pages = lambda: True
     runner.kv_cache_dtype, runner.device = torch.bfloat16, torch.device("cpu")
     runner.vllm_config = NS(cache_config=NS(cache_dtype="auto"),
                             kv_transfer_config=object() if connector else None)
@@ -362,13 +387,15 @@ def test_runner_specs_charge_retained_alignment_and_select_dcp(api, monkeypatch,
         assert latent.dsa_compact_startup_scratch_tokens == 2048
         assert index.dsa_compact_startup_scratch_tokens == 0
         assert index.indexer_c8_layer_names == ("model.layers.1.self_attn.indexer.k_cache",)
-        assert index.indexer_paired_banks and index.shared_pool_alignment_bytes == 2 * 1024**2
+        assert index.dsa_model_resident_pool and not index.indexer_paired_banks
+        assert index.shared_pool_alignment_bytes == 2 * 1024**2
         del runner.vllm_config._dsa_decoder_dcp_policy
         with pytest.raises(ValueError, match="indexer C8 does not support"):
             runner.get_kv_cache_spec()
         return
     if not prefill:
-        assert index.shared_pool_alignment_bytes == 0  # Keep ordinary/D policy unchanged.
+        assert index.dsa_model_resident_pool
+        assert index.shared_pool_alignment_bytes == (2 * 1024**2 if connector else 0)
         return
     config = NS(kv_cache_tensors=[NS(size=2 * 589824, shared_by=list(specs))],
                 kv_cache_groups=[NS(layer_names=list(specs))])

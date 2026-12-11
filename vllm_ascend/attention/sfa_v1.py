@@ -2278,6 +2278,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.is_kv_producer and envs.VLLM_ASCEND_LAYERWISE_PREFILL_P_NODE
         )
         self.layer_name = kwargs.get("layer_name")
+        self.model_resident_pool = False
+        self.resident_indexer_map = None
         if self._layerwise_prefill_p_node:
             self._layerwise_prefill_mtp = bool(
                 speculative_config is not None and speculative_config.method in ("mtp", "deepseek_mtp")
@@ -3356,7 +3358,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.has_indexer and self.use_sparse_c8_indexer:
             if kv_cache[2].dtype != torch.int8 or kv_cache[3].dtype != torch.float16:
                 return "the C8 indexer requires int8 keys and float16 scales"
-            if kv_cache[2].shape[:3] != kv_cache[3].shape[:3]:
+            # Separate native key/scale page tables carry the same logical ownership.
+            if self.resident_indexer_map is None and kv_cache[2].shape[:3] != kv_cache[3].shape[:3]:
                 return "the C8 indexer keys and scales must share block ownership"
         cache_dtypes = {cache.dtype for cache in (kv_cache[:2] if self.use_sparse_c8_indexer else kv_cache)}
         if len(cache_dtypes) != 1:
@@ -3956,6 +3959,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         resident_reads: list[torch.Tensor] | None = None,
         resident_writes: list[torch.Tensor] | None = None,
         indexer_scale_cache: torch.Tensor | None = None,
+        resident_indexer_map: torch.Tensor | None = None,
         qkv_prefetch=None,
         cp_query_lens: torch.Tensor | None = None,
         cp_key_lens: torch.Tensor | None = None,
@@ -4071,7 +4075,20 @@ class AscendSFAImpl(MLAAttentionImpl):
             if query_ready is not None:
                 query_ready(ql_nope, q_pe)
 
-        if self.has_indexer:
+        if resident_indexer_map is not None:
+            from vllm_ascend.ops.triton.spec_decode.resident_indexer import write_resident_indexer
+
+            indexer_block_table = write_resident_indexer(
+                k_li,
+                k_li_scale,
+                indexer_cache,
+                indexer_scale_cache,
+                indexer_slot_mapping,
+                row_req_indices,
+                indexer_block_table,
+                resident_indexer_map,
+            )
+        elif self.has_indexer:
             if self.use_sparse_c8_indexer:
                 scale_slots, scale_updates = self._mask_staged_index_scatter_padding(
                     indexer_slot_mapping,
@@ -4710,7 +4727,10 @@ class AscendSFAImpl(MLAAttentionImpl):
             producer_event.record()
             state.producer_event = producer_event
         initialized_capacity = state.initialized_cache_capacity
-        if is_dummy and graph_key.request_capacity > initialized_capacity:
+        # The model-wide arena was cleared at allocation. Its indexer views
+        # include pages owned by other layers, so clearing a view here would
+        # overwrite a different owner's data during a later graph warmup.
+        if is_dummy and not self.model_resident_pool and graph_key.request_capacity > initialized_capacity:
             if qkv_prefetch is not None:
                 raise RuntimeError("shared prefetch destination was not initialized before its indexer fork")
             # Warmup can touch cache storage before exec_kv. Preserve that
@@ -4819,6 +4839,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             resident_reads=resident_reads,
             resident_writes=resident_writes,
             indexer_scale_cache=kv_cache[3] if self.has_indexer and self.use_sparse_c8_indexer else None,
+            resident_indexer_map=self.resident_indexer_map,
             **({"qkv_prefetch": qkv_prefetch} if qkv_prefetch is not None else {}),
             cp_query_lens=(attn_metadata.dsa_cp_context.actual_seq_lengths_query if self.dsa_cp_decoder else None),
             cp_key_lens=(attn_metadata.dsa_cp_context.actual_seq_lengths_key if self.dsa_cp_decoder else None),
@@ -5190,6 +5211,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
         if self.use_sparse_c8_indexer and attn_metadata.indexer_c8_slot_mapping is not None:
             idx_slot_mapping = attn_metadata.indexer_c8_slot_mapping
+        resident_table = None
         slot_mapping_cp = None
         if self.enable_dsa_cp:
             assert attn_metadata.dsa_cp_context is not None
@@ -5434,30 +5456,54 @@ class AscendSFAImpl(MLAAttentionImpl):
             index_slots = idx_slot_mapping[:actual_tokens]
             keys = k_li[:actual_tokens].view(-1, k_li.shape[-1])
             key_cache = kv_cache[2].view(-1, keys.shape[-1])
-            key_slots = index_slots
-            mask_indexer_writes = dcp is not None and dcp.mask_indexer_writes
-            if mask_indexer_writes:
-                # Draft rejection leaves -1 slots. ScatterNdUpdate requires
-                # in-bounds indices, so alias them with idempotent writes.
-                key_slots, keys = self._mask_staged_index_scatter_padding(
-                    index_slots, keys, index_slots, key_cache,
+            if self.resident_indexer_map is not None:
+                from vllm_ascend.ops.triton.spec_decode.resident_indexer import write_resident_indexer
+
+                resident_table = write_resident_indexer(
+                    keys,
+                    k_li_scale[:actual_tokens] if self.use_sparse_c8_indexer else None,
+                    kv_cache[2],
+                    kv_cache[3] if self.use_sparse_c8_indexer else None,
+                    index_slots,
+                    None,
+                    attn_metadata.indexer_block_table,
+                    self.resident_indexer_map,
                 )
-            torch_npu.npu_scatter_nd_update_(
-                key_cache, key_slots.view(-1, 1), keys,
-            )  # b, s, n, d
-            if self.use_sparse_c8_indexer:
-                assert len(kv_cache) == 4
-                assert k_li_scale is not None
-                scales = k_li_scale[:actual_tokens].view(-1, k_li_scale.shape[-1])
-                scale_cache = kv_cache[3].view(-1, scales.shape[-1])
-                scale_slots = index_slots
+            else:
+                key_slots = index_slots
+                mask_indexer_writes = dcp is not None and dcp.mask_indexer_writes
                 if mask_indexer_writes:
-                    scale_slots, scales = self._mask_staged_index_scatter_padding(
-                        index_slots, scales, index_slots, scale_cache,
+                    # Draft rejection leaves -1 slots. ScatterNdUpdate requires
+                    # in-bounds indices, so alias them with idempotent writes.
+                    key_slots, keys = self._mask_staged_index_scatter_padding(
+                        index_slots,
+                        keys,
+                        index_slots,
+                        key_cache,
                     )
                 torch_npu.npu_scatter_nd_update_(
-                    scale_cache, scale_slots.view(-1, 1), scales,
-                )
+                    key_cache,
+                    key_slots.view(-1, 1),
+                    keys,
+                )  # b, s, n, d
+                if self.use_sparse_c8_indexer:
+                    assert len(kv_cache) == 4
+                    assert k_li_scale is not None
+                    scales = k_li_scale[:actual_tokens].view(-1, k_li_scale.shape[-1])
+                    scale_cache = kv_cache[3].view(-1, scales.shape[-1])
+                    scale_slots = index_slots
+                    if mask_indexer_writes:
+                        scale_slots, scales = self._mask_staged_index_scatter_padding(
+                            index_slots,
+                            scales,
+                            index_slots,
+                            scale_cache,
+                        )
+                    torch_npu.npu_scatter_nd_update_(
+                        scale_cache,
+                        scale_slots.view(-1, 1),
+                        scales,
+                    )
             if self.is_kv_producer:
                 attn_metadata.reshape_cache_event.record()
 
@@ -5484,6 +5530,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     sin=sin,
                     actual_seq_lengths_query=actual_seq_lengths_query,
                     actual_seq_lengths_key=actual_seq_lengths_key,
+                    **({"indexer_block_table_override": resident_table} if resident_table is not None else {}),
                 )
                 if self.dsa_cp_decoder:
                     topk_indices = self._cp_global_topk(topk_indices, attn_metadata.num_input_tokens)

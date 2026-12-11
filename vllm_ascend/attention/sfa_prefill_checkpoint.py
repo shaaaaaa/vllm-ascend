@@ -54,6 +54,21 @@ def assert_same_tree(expected: Any, actual: Any, label: str) -> None:
 class CacheBinding:
     caches: tuple[torch.Tensor, ...]
     block_table: torch.Tensor
+    page_coefficients: torch.Tensor | None = None
+
+    def physical_pages(self, logical: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        if self.page_coefficients is None:
+            pages = (logical,) * len(self.caches)
+        else:
+            fields = self.page_coefficients.detach().cpu()
+            if fields.ndim != 3 or fields.shape[0] != len(self.caches) or fields.shape[2] != 2:
+                raise ParityError("Invalid resident indexer page coefficients")
+            parent, child = logical // fields.shape[1], logical % fields.shape[1]
+            pages = tuple(field[child, 0] + parent * field[child, 1] for field in fields)
+        for cache, ids in zip(self.caches, pages, strict=True):
+            if cache.ndim != 4 or bool(((ids < 0) | (ids >= cache.shape[0])).any()):
+                raise ParityError("Prefill block table addresses invalid KV storage")
+        return pages
 
 
 def _blocks(binding: CacheBinding) -> torch.Tensor:
@@ -63,9 +78,6 @@ def _blocks(binding: CacheBinding) -> torch.Tensor:
     blocks = torch.unique(table[table >= 0]).long()
     if not blocks.numel():
         raise ParityError("No allocated prefill KV blocks")
-    for cache in binding.caches:
-        if cache.ndim != 4 or int(blocks[-1]) >= cache.shape[0]:
-            raise ParityError("Prefill block table addresses invalid KV storage")
     return blocks
 
 
@@ -78,7 +90,10 @@ def capture_caches(bindings: dict[str, CacheBinding]) -> dict:
             "blocks": blocks,
             # Include partial blocks and scratch slots: MTP can populate these
             # before the first target decode. Never serialize raw host pointers.
-            "values": tuple(copy_tree(cache.index_select(0, blocks.to(cache.device))) for cache in binding.caches),
+            "values": tuple(
+                copy_tree(cache.index_select(0, ids.to(cache.device)))
+                for cache, ids in zip(binding.caches, binding.physical_pages(blocks), strict=True)
+            ),
         }
     return result
 
@@ -107,19 +122,19 @@ def plan_cache_restore(snapshot: dict, bindings: dict[str, CacheBinding]) -> dic
         for cache, value in zip(binding.caches, saved["values"]):
             if value.shape != (len(destinations), *cache.shape[1:]) or value.dtype != cache.dtype:
                 raise ParityError(f"{name}: prefill cache shape/dtype differs")
-        plan[name] = destinations
+        plan[name] = binding.physical_pages(destinations)
     return plan
 
 
-def restore_cache_group(saved: dict, binding: CacheBinding, blocks: torch.Tensor) -> None:
-    for cache, value in zip(binding.caches, saved["values"]):
+def restore_cache_group(saved: dict, binding: CacheBinding, pages: tuple[torch.Tensor, ...]) -> None:
+    for cache, value, blocks in zip(binding.caches, saved["values"], pages, strict=True):
         cache.index_copy_(0, blocks.to(cache.device), value.to(cache.device))
 
 
 def verify_cache_restore(snapshot: dict, bindings: dict[str, CacheBinding], plan: dict) -> None:
     for name, binding in bindings.items():
         for index, (cache, value) in enumerate(zip(binding.caches, snapshot[name]["values"])):
-            restored = cache.index_select(0, plan[name].to(cache.device))
+            restored = cache.index_select(0, plan[name][index].to(cache.device))
             assert_same_tree(value, restored, f"{name}.restored_KV[{index}]")
 
 

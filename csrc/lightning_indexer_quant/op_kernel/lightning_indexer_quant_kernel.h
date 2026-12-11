@@ -429,7 +429,11 @@ __aicore__ inline void LIQPreload<LIQT>::Init(__gm__ uint8_t *query, __gm__ uint
         weightsGm.SetGlobalBuffer((__gm__ half *)weights);
         qScaleGm.SetGlobalBuffer((__gm__ half *)queryScale);
         kScaleGm.SetGlobalBuffer((__gm__ half *)keyScale);
-        blockTableGm.SetGlobalBuffer((__gm__ int32_t *)blockTable);
+        auto scalePages = reinterpret_cast<__gm__ int32_t *>(blockTable);
+        if (tiling->scaleTableOffset != 0) {
+            scalePages += tiling->scaleTableOffset;
+        }
+        blockTableGm.SetGlobalBuffer(scalePages);
         vectorService.InitVecInputTensor(weightsGm, qScaleGm, kScaleGm, indiceOutGm, blockTableGm);
         vectorService.InitVecWorkspaceTensor(weightWorkspaceGm, mm1ResGm, vec1ResGm, vec1ParamGm);
     } else {

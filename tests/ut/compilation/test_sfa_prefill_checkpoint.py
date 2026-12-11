@@ -296,6 +296,7 @@ def test_actual_sfa_cache_binding_preserves_groups_and_excludes_capture_dummy_st
     impl = worker.AscendSFAImpl()
     impl.has_indexer = has_indexer
     impl.use_sparse_c8_indexer = c8
+    impl.resident_indexer_map = None
     impl.dsa_offload_unbundle = True
     impl._sorted_resident_state = SimpleNamespace(
         dummy_state_base=1,
@@ -399,3 +400,21 @@ def test_c8_prefill_checkpoint_roundtrip_preserves_key_and_scale_bits(checkpoint
     checkpoint.verify_cache_restore(saved, destination, plan)
     assert not destination["indexer"].caches[0][0].any()
     assert not destination["indexer"].caches[1][0].any()
+
+
+def test_checkpoint_maps_key_and_scale_independently(checkpoint):
+    caches = (
+        torch.arange(12 * 2 * 128).to(torch.int8).view(12, 2, 1, 128),
+        torch.arange(20 * 2).to(torch.float16).view(20, 2, 1, 1),
+    )
+    logical = torch.tensor([[2, 3, 4, -1]])
+    fields = torch.tensor([[[0, 4], [1, 4]], [[0, 8], [3, 8]]])
+    source = {"indexer": checkpoint.CacheBinding(caches, logical, fields)}
+    snapshot = checkpoint.capture_caches(source)
+    values = snapshot["indexer"]["values"]
+    assert torch.equal(values[0], caches[0][[4, 5, 8]])
+    assert torch.equal(values[1], caches[1][[8, 11, 16]])
+    dest = {"indexer": checkpoint.CacheBinding(tuple(torch.zeros_like(t) for t in caches), logical)}
+    plan = checkpoint.plan_cache_restore(snapshot, dest)
+    checkpoint.restore_cache_group(snapshot["indexer"], dest["indexer"], plan["indexer"])
+    checkpoint.verify_cache_restore(snapshot, dest, plan)

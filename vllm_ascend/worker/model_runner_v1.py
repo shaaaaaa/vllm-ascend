@@ -5287,7 +5287,18 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             'num_blocks_per_group',
             None,
         )
-        if configured_blocks_per_group is None:
+        resident = getattr(self.kv_cache_config, "dsa_resident_layout", None)
+        first_latent = 0
+        if resident is not None:
+            # Indexer dummy pages occupy the first parents (including padding).
+            # Use disjoint parents for simultaneous latent and indexer writes.
+            iw = resident.indexer_blocks_per_bundle
+            first_latent = ((batch_size + iw - 1) // iw) * resident.latent_blocks_per_bundle
+            parents = resident.capacity_bundles + 1
+            available_blocks_per_group = (
+                parents * resident.latent_blocks_per_bundle - first_latent, parents * iw,
+            )
+        elif configured_blocks_per_group is None:
             available_blocks_per_group = (
                 getattr(self.kv_cache_config, 'num_blocks', None),
             ) * len(block_tables)
@@ -5366,6 +5377,8 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 batch_size,
                 dtype=block_table.block_table.np.dtype,
             ).reshape(-1, 1)
+            if group_index == 0 and first_latent:
+                physical_blocks += first_latent
             block_table.block_table.np[:batch_size, :] = physical_blocks
             block_table.num_blocks_per_row[:batch_size] = (
                 block_table.max_num_blocks_per_req
@@ -6102,10 +6115,30 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             )
         self._validate_dsa_compact_startup_policy(kv_cache_config)
         self._validate_sfa_layerwise_connector_cudagraph_mode()
+        previous_resident = getattr(getattr(self, "kv_cache_config", None), "dsa_resident_layout", None)
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
         slots = getattr(kv_cache_config, "dsa_paired_bank_slots", 0)
         self.ascend_config.indexer_hbm_block_map = paired_bank_indexer_block_map(slots) if slots else None
+        resident = getattr(kv_cache_config, "dsa_resident_layout", None)
+        context = self.compilation_config.static_forward_context
+        if previous_resident is not None:
+            for name, _ in previous_resident.model.latent_pages:
+                context[name].impl.model_resident_pool = False
+                context[name].impl.resident_indexer_map = None
+        if resident is not None:
+            for name, _ in resident.model.latent_pages:
+                context[name].impl.model_resident_pool = True
+            # Tiny immutable address coefficients. All replays share this allocation.
+            planes = resident.physical_planes[1]
+            coefficients = [field.addresses for fields in planes.values() for field in fields]
+            device_maps = torch.tensor(coefficients, dtype=torch.int64, device=self.device)
+            start = 0
+            for name, fields in planes.items():
+                attention = name.removesuffix(".indexer.k_cache") + ".attn"
+                impl = context[attention].impl
+                impl.resident_indexer_map = device_maps[start:start + len(fields)]
+                start += len(fields)
         self._mamba_copy_bufs = None
         self.may_add_encoder_only_layers_to_kv_cache_config()
         self.maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
@@ -6327,6 +6360,21 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         # the same tensor format must be maintained even if some layers
         # have only linear or attention layers, for example, the mtp layer.
         self.hybrid_with_attn_and_mamba = False
+        resident = getattr(kv_cache_config, "dsa_resident_layout", None)
+        if resident is not None:
+            [allocation] = kv_cache_config.kv_cache_tensors
+            align = self.vllm_config.kv_transfer_config is not None
+            raw = torch.zeros(allocation.size + (alignment if align else 0), dtype=torch.uint8, device=self.device)
+            if align:
+                raw = self._align_memory(raw, alignment)[:allocation.size]
+            for group_planes, group_sizes in zip(resident.physical_planes,
+                                                  (resident.model.latent_pages, resident.model.indexer_pages)):
+                for name, sizes in group_sizes:
+                    kv_cache_raw_tensors[name] = tuple(
+                        raw.narrow(0, field.offset, field.physical_blocks * size)
+                        for field, size in zip(group_planes[name], sizes, strict=True)
+                    )
+            return kv_cache_raw_tensors
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             use_mamba, use_attn = False, False
             for layer_name in kv_cache_tensor.shared_by:
@@ -6607,7 +6655,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     layer_c8 = self.use_sparse_c8_indexer and (
                         self._mixed_indexer_c8_names is None or layer_name in self._mixed_indexer_c8_names
                     )
-                    if self.dsa_shared_pool and (
+                    if self.dsa_shared_pool and getattr(kv_cache_config, "dsa_resident_layout", None) is None and (
                         len(raws) == 1 or (self.use_sparse_c8_indexer and "indexer" in layer_name)
                     ):
                         view_key = (id(raws[0]), "indexer" in layer_name, layer_c8)
@@ -6640,7 +6688,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                         nb = raws[0].numel() // (bs * nh * index_head_dim * key_dtype.itemsize)
                         kv_caches[layer_name] = (raws[0].view(key_dtype).view(nb, bs, nh, index_head_dim),)
                         if layer_c8:
-                            kv_caches[layer_name] += (raws[1].view(self.c8_k_scale_cache_dtype).view(nb, bs, nh, 1),)
+                            kv_caches[layer_name] += (raws[1].view(self.c8_k_scale_cache_dtype).view(-1, bs, nh, 1),)
                     else:  # latent group: (k_nope, k_pe)
                         nb = raws[0].numel() // (bs * nh * kv_lora_rank * elt)
                         k_nope = raws[0].view(spec.dtype).view(nb, bs, nh, kv_lora_rank)
@@ -6906,7 +6954,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 group.kv_cache_spec for group in kv_cache_config.kv_cache_groups
                 if group.kv_cache_spec.head_size == self.sparse_head_dim[-1]
             )
-            shared_layout = dsa_shared_block_layout(
+            shared_layout = getattr(kv_cache_config, "dsa_resident_layout", None) or dsa_shared_block_layout(
                 latent_spec, indexer_spec, prefill_child=self.layerwise_prefill_p_node,
             )
         for i, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
@@ -7095,6 +7143,21 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                             )
                     else:
                         self.reorder_batch_threshold = reorder_batch_threshold_i  # noqa
+
+    def _supports_resident_indexer_pages(self) -> bool:
+        from vllm.triton_utils import HAS_TRITON
+
+        if not HAS_TRITON:
+            return False
+        transfer = self.vllm_config.kv_transfer_config
+        if transfer is None:
+            return True
+        # A connector issuing block transport must address the same native pages as attention.
+        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+        connector = KVConnectorFactory.get_connector_class(transfer)
+        supports = getattr(connector, "supports_resident_indexer_pages", None)
+        return supports is not None and supports(self.vllm_config)
 
     def _get_dsa_compact_startup_policy(self) -> tuple[int, int] | None:
         """Query configuration without creating the worker connector before sizing."""
@@ -7330,6 +7393,19 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             ):
                 raise ValueError("Decoder DCP requires exactly the latent and indexer cache layouts")
             if indexer_names:
+                transfer = self.vllm_config.kv_transfer_config
+                resident = (self.dsa_shared_pool and not self.layerwise_prefill_p_node
+                            and self.block_size == 128 and self.sparse_head_dim[-1] == 128
+                            and (transfer is None or self.is_kv_consumer)
+                            and getattr(self.parallel_config, "prefill_context_parallel_size", 1) == 1
+                            and (getattr(self.parallel_config, "decode_context_parallel_size", 1) == 1
+                                 or dcp is not None)
+                            and self._supports_resident_indexer_pages())
+                if resident:
+                    for name in indexer_names:
+                        object.__setattr__(kv_cache_spec[name], "dsa_model_resident_pool", True)
+                        object.__setattr__(kv_cache_spec[name], "shared_pool_alignment_bytes",
+                                           2 * 1024 * 1024 if transfer is not None else 0)
                 if self.layerwise_prefill_p_node and self.dsa_shared_pool:
                     # Every P slab retains one aligned backing, including BF16.
                     # Charge it before core sizing chooses the parent capacity.
@@ -7348,14 +7424,14 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                             object.__setattr__(kv_cache_spec[name], "indexer_c8_layer_names", names)
                             object.__setattr__(
                                 kv_cache_spec[name], "indexer_paired_banks",
-                                self.dsa_shared_pool and not self.layerwise_prefill_p_node,
+                                self.dsa_shared_pool and not self.layerwise_prefill_p_node and not resident,
                             )
                             object.__setattr__(kv_cache_spec[name], "shared_pool_alignment_bytes",
                                                2 * 1024 * 1024 if self.dsa_shared_pool
                                                and (self.layerwise_prefill_p_node
                                                     or self.vllm_config.kv_transfer_config is not None) else 0)
                     self.ascend_config.indexer_c8_shared_block_factor = (
-                        2 if self._mixed_indexer_c8_names is not None and self.dsa_shared_pool else 1
+                        2 if self._mixed_indexer_c8_names is not None and self.dsa_shared_pool and not resident else 1
                     )
                 if self.use_sparse_c8_indexer:
                     if self.layerwise_prefill_p_node and self._mixed_indexer_c8_names is None:

@@ -550,7 +550,8 @@ ge::graphStatus LIQInfoParser::ValidateInputShapesMatch()
         OPS_ERR_IF((kLayout_ == DataLayout::PA_BSND) &&
                 ((opParamInfo_.actualSeqLengthsK.tensor->GetShapeSize() != bSize_) ||
                 (opParamInfo_.blockTable.tensor != nullptr &&
-                opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(0) != bSize_)),
+                opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(0) != bSize_ &&
+                 opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(0) != 2ULL * bSize_)),
             OPS_LOG_E(
                 opName_,
                 "TND case input actual_seq_lengths_query, actual_seq_lengths_key, block_table dim 0 are %u, %u, %u respectively, they must be same.",
@@ -579,7 +580,8 @@ ge::graphStatus LIQInfoParser::ValidateInputShapesMatch()
         OPS_ERR_IF((kLayout_ == DataLayout::PA_BSND) &&
                     ((opParamInfo_.weights.shape->GetStorageShape().GetDim(0) != bSize_) ||
                     (opParamInfo_.blockTable.tensor != nullptr &&
-                    opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(0) != bSize_) ||
+                    opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(0) != bSize_ &&
+                 opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(0) != 2ULL * bSize_) ||
                     (opParamInfo_.actualSeqLengthsK.tensor->GetShapeSize() != bSize_) ||
                     (opParamInfo_.attenOut.shape->GetStorageShape().GetDim(0) != bSize_)),
                    OPS_LOG_E(opName_,
@@ -670,6 +672,10 @@ ge::graphStatus LIQInfoParser::CheckScaleShape()
     for (uint32_t i = 0; i < (kShapeDim - 1); i++) {
         uint32_t dimValueKeyScale = opParamInfo_.key_dequant_scale.shape->GetStorageShape().GetDim(i);
         uint32_t dimValueKey = opParamInfo_.key.shape->GetStorageShape().GetDim(i);
+        if (i == 0 && kLayout_ == DataLayout::PA_BSND && dimValueKeyScale > 0 &&
+            opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(0) == 2ULL * bSize_) {
+            continue;  // The second batch of page tables addresses a separate scale plane.
+        }
         OPS_ERR_IF(dimValueKeyScale != dimValueKey,
                    OPS_LOG_E(opName_, "key_dequant_scale's shape[%u] %u and key's shape[%u] %u is not same", i,
                              dimValueKeyScale, i, dimValueKey),
@@ -699,6 +705,10 @@ void LIQInfoParser::GenerateInfo(LIQTilingInfo &liqInfo)
 
     liqInfo.blockSize = blockSize_;
     liqInfo.maxBlockNumPerBatch = maxBlockNumPerBatch_;
+    if (kLayout_ == DataLayout::PA_BSND &&
+        opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(0) == 2ULL * bSize_) {
+        liqInfo.scaleTableOffset = bSize_ * maxBlockNumPerBatch_;
+    }
 
     liqInfo.pageAttentionFlag = (kLayout_ == DataLayout::PA_BSND);
     liqInfo.sparseMode = *opParamInfo_.sparseMode;
@@ -786,6 +796,7 @@ ge::graphStatus LightningIndexerQuantTiling::DoTiling(LIQTilingInfo *tilingInfo)
     tilingData_.set_gSize(tilingInfo->gSize);
     tilingData_.set_blockSize(tilingInfo->blockSize);
     tilingData_.set_maxBlockNumPerBatch(tilingInfo->maxBlockNumPerBatch);
+    tilingData_.set_scaleTableOffset(tilingInfo->scaleTableOffset);
     tilingData_.set_sparseMode(tilingInfo->sparseMode);
     tilingData_.set_usedCoreNum(blockDim);
     tilingData_.SaveToBuffer(context_->GetRawTilingData()->GetData(), context_->GetRawTilingData()->GetCapacity());

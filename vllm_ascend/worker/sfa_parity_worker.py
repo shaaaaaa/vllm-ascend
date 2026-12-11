@@ -484,7 +484,9 @@ class SFAParityWorker(NPUWorker):
                 index_table = item.indexer_c8_block_table
             bindings[name] = CacheBinding(tuple(caches[:2]), item.block_table[:1])
             if index_name is not None:
-                bindings[index_name] = CacheBinding(tuple(caches[2:]), index_table[:1])
+                bindings[index_name] = CacheBinding(
+                    tuple(caches[2:]), index_table[:1], impl.resident_indexer_map
+                )
             metadata[name] = {
                 key: copy_tree(getattr(item, key, None))
                 for key in (

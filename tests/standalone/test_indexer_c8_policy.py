@@ -166,13 +166,13 @@ def test_runner_startup_uses_resolved_policy(mask, shared, p_node):
     )
     exec(
         compile(ast.Module(body=[selection], type_ignores=[]), str(source), "exec"),
-        dict(self=runner, indexer_names=names, kv_cache_spec=specs),
+        dict(self=runner, indexer_names=names, kv_cache_spec=specs, resident=shared and not p_node),
     )
     assert runner.use_sparse_c8_indexer == any(mask)
     mixed = any(mask) and not all(mask)
-    assert config.indexer_c8_shared_block_factor == (2 if shared and mixed else 1)
+    assert config.indexer_c8_shared_block_factor == (2 if p_node and shared and mixed else 1)
     for spec in specs.values():
         assert spec.cache_sparse_c8 == any(mask)
         assert spec.indexer_c8_layer_names == ((names[1],) if mixed else None)
         if mixed:
-            assert spec.indexer_paired_banks == (shared and not p_node)
+            assert not spec.indexer_paired_banks

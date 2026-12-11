@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Write current indexer KV and translate its paged-attention table in one launch."""
+
+import torch
+from vllm.triton_utils import tl, triton
+
+
+@triton.jit
+def _page(logical, equations, WIDTH: tl.constexpr, PLANE: tl.constexpr):
+    block = tl.maximum(logical, 0).to(tl.int32)
+    row = ((PLANE * WIDTH) + block % WIDTH) * 2
+    base = tl.load(equations + row)
+    stride = tl.load(equations + row + 1)
+    return base + (block // WIDTH) * stride
+
+
+@triton.jit
+def _store_indexer_kv(
+    keys,
+    scales,
+    key_cache,
+    scale_cache,
+    mapping,
+    requests,
+    logical_table,
+    physical_table,
+    equations,
+    num_slots,
+    table_size,
+    TABLE_COLS: tl.constexpr,
+    TABLE_STRIDE: tl.constexpr,
+    TABLE_BLOCKS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    KEY_DIM: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+    MASK_REQUESTS: tl.constexpr,
+    KEY_STRIDE: tl.constexpr,
+    SCALE_STRIDE: tl.constexpr,
+):
+    program = tl.program_id(0)
+    if program < TABLE_BLOCKS:
+        i = program * 128 + tl.arange(0, 128)
+        safe = tl.where(i < table_size, i, 0)
+        logical = tl.load(logical_table + safe // TABLE_COLS * TABLE_STRIDE + safe % TABLE_COLS)
+        key_block = _page(logical, equations, WIDTH, 0)
+        tl.store(physical_table + i, tl.where(logical < 0, logical, key_block), i < table_size)
+        if HAS_SCALE:
+            scale_block = _page(logical, equations, WIDTH, 1)
+            tl.store(physical_table + table_size + i, tl.where(logical < 0, logical, scale_block), i < table_size)
+    else:
+        rows = (program - TABLE_BLOCKS) * 8 + tl.arange(0, 8)
+        safe = tl.where(rows < num_slots, rows, 0)
+        slot = tl.load(mapping + safe)
+        live = (rows < num_slots) & (slot >= 0)
+        if MASK_REQUESTS:
+            live = live & (tl.load(requests + safe) >= 0)
+        safe_slot = tl.where(live, slot, 0)
+        block = safe_slot // BLOCK_SIZE
+        token = safe_slot % BLOCK_SIZE
+        target = _page(block, equations, WIDTH, 0) * BLOCK_SIZE + token
+        d = tl.arange(0, KEY_DIM)
+        updates = tl.load(keys + safe[:, None] * KEY_STRIDE + d[None, :])
+        tl.store(key_cache + target[:, None] * KEY_DIM + d[None, :], updates, live[:, None])
+        if HAS_SCALE:
+            target_scale = _page(block, equations, WIDTH, 1) * BLOCK_SIZE + token
+            values = tl.load(scales + safe * SCALE_STRIDE)
+            tl.store(scale_cache + target_scale, values, live)
+
+
+def write_resident_indexer(keys, scales, cache, scale_cache, slots, requests, table, equations):
+    rows = slots.numel()
+    batch, cols = table.shape
+    planes, width, _ = equations.shape
+    if keys.numel() != rows * 128 or cache.shape[2:] != (1, 128):
+        raise ValueError("Resident indexer scatter requires one 128-element key per input row")
+    if (planes == 2) != (scales is not None and scale_cache is not None):
+        raise ValueError("Indexer scale metadata disagrees with resident storage")
+    key_rows = keys.reshape(rows, 128)
+    physical = torch.empty((planes * batch, cols), dtype=table.dtype, device=table.device)
+    table_blocks = triton.cdiv(table.numel(), 128)
+    grid = (table_blocks + triton.cdiv(rows, 8),)
+    if grid[0] == 0:
+        return physical
+    _store_indexer_kv[grid](
+        key_rows,
+        scales if planes == 2 else keys,
+        cache,
+        scale_cache if planes == 2 else cache,
+        slots,
+        requests if requests is not None else slots,
+        table,
+        physical,
+        equations,
+        rows,
+        table.numel(),
+        TABLE_COLS=max(cols, 1),
+        TABLE_STRIDE=table.stride(0),
+        TABLE_BLOCKS=table_blocks,
+        WIDTH=width,
+        BLOCK_SIZE=cache.shape[1],
+        KEY_DIM=128,
+        HAS_SCALE=planes == 2,
+        MASK_REQUESTS=requests is not None,
+        KEY_STRIDE=key_rows.stride(0),
+        SCALE_STRIDE=scales.stride(0) if planes == 2 else 1,
+    )
+    return physical

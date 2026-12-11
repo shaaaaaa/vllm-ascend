@@ -57,7 +57,7 @@ def policy(monkeypatch):
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
     ns = dict(deepcopy=deepcopy, os=os)
     definitions(ROOT.parent / "LMCache-Ascend/lmcache_ascend/integration/vllm/lmcache_ascend_connector_v1.py",
-                {"get_dsa_compact_startup_policy", "_compact_policy_from_config", "get_dsa_compact_runtime_policy"},
+                {"_startup_config", "get_dsa_compact_startup_policy", "_compact_policy_from_config", "get_dsa_compact_runtime_policy"},
                 ns, "LMCacheAscendConnectorV1Dynamic", "Connector")
     connector_cls = ns["Connector"]
     connector_cls.supports_dsa_compact_external_load = True
@@ -184,7 +184,7 @@ def test_graph_pool_setup_failure_cannot_leave_profiling_validation_bypass(polic
 @pytest.fixture
 def decoder_dcp(policy, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT.parent / "vllm"))
-    from vllm.v1.core.dsa_shared_pool import dsa_scratch_multiplier
+    from vllm.v1.core.dsa_shared_pool import dsa_scratch_tokens
 
     config, vllm = policy.config, policy.vllm
     config.decoder_storage_mode, config.enable_async_loading = "process", True
@@ -218,7 +218,7 @@ def decoder_dcp(policy, monkeypatch):
         VLLM_ASCEND_ENABLE_DSA_LATENT_OFFLOAD=False, VLLM_ASCEND_DSA_USE_ADAPTER_CACHE=False,
     )
     ns.update(
-        dsa_scratch_multiplier=dsa_scratch_multiplier,
+        dsa_scratch_tokens=dsa_scratch_tokens,
         envs_ascend=envs, INDEX_TOPK=2048, AscendDeviceType=NS(A2="A2"), CUDAGraphMode=NS(NONE=None),
         staged_sfa_graph_configured=lambda _: False,
         get_ascend_device_type=lambda: "A2", enable_sp=lambda _: False, enable_custom_op=lambda: True,

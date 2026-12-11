@@ -164,3 +164,15 @@ def test_original_out_of_range_dummy_positions_still_fail(dummy_capture):
 def test_non_sfa_paged_attention_and_profile_lengths_are_unchanged(dummy_capture, profile, capturing, expected):
     _, select = dummy_capture
     assert select(staged_sfa_graph_dummy_run=False, profile_seq_lens=profile, is_graph_capturing=capturing) == expected
+
+
+def test_resident_dummy_groups_get_disjoint_parents(dummy_capture):
+    runner, _ = dummy_capture
+    runner.kv_cache_config.dsa_resident_layout = SimpleNamespace(
+        capacity_bundles=5, latent_blocks_per_bundle=1, indexer_blocks_per_bundle=3
+    )
+    runner._prepare_staged_sfa_dummy_block_tables(batch_size=4, positions=np.full(4, 3))
+    latent, indexer = runner.input_batch.block_table.block_tables
+    assert latent.block_table.np[:4, 0].tolist() == [2, 3, 4, 5]
+    assert indexer.block_table.np[:4, 0].tolist() == [0, 1, 2, 3]
+    assert set(latent.block_table.np[:4,0]).isdisjoint(indexer.block_table.np[:4,0] // 3)
