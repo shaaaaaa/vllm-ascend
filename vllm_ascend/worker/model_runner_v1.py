@@ -70,7 +70,6 @@ from vllm.v1.core.dsa_shared_pool import (
     PrefillLayerRef,
     build_prefill_layer_refs,
     dsa_scratch_blocks_for_topk,
-    dsa_preload_config,
     dsa_scratch_tokens,
     dsa_shared_block_layout,
     paired_bank_indexer_block_map,
@@ -933,8 +932,6 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         self._resident_state_indices = None
         self._resident_state_generations = None
         self._resident_scratch_capacity = dsa_scratch_tokens(self.decode_threshold * self.dsa_index_topk)
-        self._sfa_preload = self.dsa_shrink_latent and dsa_preload_config() is not None
-        self._sfa_preload_boundaries = None
         if self.dsa_resident_cache:
             if not (
                 0
@@ -1013,7 +1010,6 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         planner_counts = counts
         rows = boundary = packed_rows = None
         frontiers = [0] * num_reqs
-        preload = getattr(scheduler_output, "dsa_preload_boundaries", None)
         compact_ids = [req for req in requests if compact and req in compact]
         if graph_frontiers is not None:
             by_id = dict(zip(requests, graph_frontiers, strict=True))
@@ -1044,7 +1040,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     raise RuntimeError("DCP compact requests exceed the resident planner width")
                 if graph_key is not None or uniform or frontier:
                     row_cpu[start:end] = row
-                    split_cpu[start:end] = preload.get(requests[row], frontier) if preload else frontier
+                    split_cpu[start:end] = frontier
                 if (graph_key is not None or frontier) and not uniform:
                     compact_rows.extend(range(start, end))
             rows = self._dsa_dcp_rows.copy_to_gpu(padded_tokens)
@@ -1563,8 +1559,6 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             cu_num_tokens, arange = self._get_cumsum_and_arange(num_scheduled_tokens)
             np.add(self.input_batch.num_computed_tokens_cpu[req_indices], arange, out=positions_np)
 
-        preload = getattr(scheduler_output, "dsa_preload_boundaries", None)
-        self._sfa_preload_boundaries = preload
         if self.layerwise_prefill_p_node:
             for block_table in block_tables_by_bank:
                 block_table.compute_slot_mapping(req_indices, positions_np)
@@ -1578,13 +1572,6 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             for row, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
                 origins[row] = self._dsa_dcp_scratch_origin if req_id in compact_requests else 0
             tables[0].compute_slot_mapping(req_indices, positions_np, origins)
-            tables[1].compute_slot_mapping(req_indices, positions_np)
-            tables.commit_slot_mapping(total_num_scheduled_tokens)
-        elif preload and any(boundary < 0 for boundary in preload.values()):
-            tables = self.input_batch.block_table
-            shifts = np.fromiter((max(0, ~preload.get(r, 0) >> 15)
-                                  for r in self.input_batch.req_ids[:num_reqs]), dtype=np.int32, count=num_reqs)
-            tables[0].compute_slot_mapping(req_indices, positions_np + shifts[req_indices])
             tables[1].compute_slot_mapping(req_indices, positions_np)
             tables.commit_slot_mapping(total_num_scheduled_tokens)
         else:
@@ -4502,7 +4489,6 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             resident_state_generations_cpu=resident_state_generations_cpu,
             sfa_full_graph=full_graph,
             sfa_dcp=dcp_batch,
-            sfa_preload_boundaries=getattr(dsa_dcp_scheduler_output, "dsa_preload_boundaries", None),
         )
 
         if logits_indices is not None and self.cache_config.kv_sharing_fast_prefill:
@@ -4989,10 +4975,9 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     StagedSFARouteReason.COLD_COMPACT_LAYOUT, *layout_failures
                 )
         scratch_capacity = getattr(self, "_resident_scratch_capacity", query_width * index_topk)
-        preload = getattr(self, "_sfa_preload_boundaries", None)
         if any(
-            0 < frontier < scratch_capacity and not (preload and request_ids[row] in preload)
-            for row, frontier in enumerate(frontiers)
+            frontier != 0 and frontier < scratch_capacity
+            for frontier in frontiers
         ):
             return StagedSFARouteDecision(
                 StagedSFARouteAction.FATAL,
@@ -6971,13 +6956,6 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             if self.dsa_shared_pool and isinstance(kv_cache_group.kv_cache_spec, AttentionSpec):
                 if kv_cache_group.kv_cache_spec.head_size > self.sparse_head_dim[-1]:
                     blocks_per_bundle = shared_layout.latent_blocks_per_bundle
-                    if self._sfa_preload and not self.dsa_decoder_dcp:
-                        # A shifted suffix may need coordinates beyond max_model_len.
-                        # Only grow the logical table, never the per-request KV pool.
-                        max_num_blocks_per_req = max(max_num_blocks_per_req, cdiv(
-                            self._resident_scratch_capacity + sum(dsa_preload_config()) + block_sizes[i] - 1,
-                            block_sizes[i]
-                        ))
                 else:
                     blocks_per_bundle = shared_layout.indexer_blocks_per_bundle
                 max_num_blocks_per_req = cdiv(

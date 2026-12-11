@@ -316,56 +316,6 @@ def test_async_boundary_rejects_stream_change_even_for_cached_values(deferred_up
     state.drain()
 
 
-@pytest.mark.parametrize("idle_values", [(0, 0), (512, 0)])
-def test_preload_shifts_handoff_orders_readers_without_a_per_step_wait(monkeypatch, idle_values):
-    class Stream:
-        def __init__(self):
-            self.pending = []
-            self.done = 0
-            self.waits = []
-
-        def run_until(self, end):
-            while self.done < end:
-                op = self.pending[self.done]
-                self.done += 1
-                op()
-
-        def wait_stream(self, previous):
-            self.waits.append(previous)
-            self.pending.append(partial(previous.run_until, len(previous.pending)))
-
-    capture, serving = Stream(), Stream()
-    active = capture
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: active), raising=False)
-    buffer = remap.SFARemapBoundaryBuffer(SimpleNamespace(device=SimpleNamespace(type="npu")))
-    writes = []
-    observed = []
-    monkeypatch.setattr(buffer, "_upload", lambda values: active.pending.append(partial(writes.append, values)))
-
-    def read():
-        observed.append(writes[-1])
-
-    update = partial(buffer.update_prepared, wait_for_previous_stream=True)
-    update((0, 0))
-    capture.pending.append(read)
-    active = serving
-    update(idle_values)
-    serving.pending.append(read)
-    update((1024, 0))
-    serving.pending.append(read)
-    for _ in range(128):
-        update((1024, 0))
-    active = capture
-    update((0, 0))
-    capture.pending.append(read)
-
-    assert (capture.waits, serving.waits) == ([serving], [capture])
-    assert capture.done == serving.done == 0
-    assert buffer.upload_count == 3 + (idle_values != (0, 0))
-    capture.run_until(len(capture.pending))
-    assert observed == [(0, 0), idle_values, (1024, 0), (0, 0)]
-
-
 def test_async_failed_record_retains_source_and_refuses_reuse(deferred_uploads):
     state = deferred_uploads
     state.update(4096)
@@ -509,31 +459,6 @@ def test_boundary_upload_replay_on_real_npu(prepared):
     torch.npu.synchronize()
     assert torch.stack(observed).cpu().tolist() == [[v, v] for v in frontiers]
     assert len(buffer._uploads) <= remap.MAX_PENDING_BOUNDARY_UPLOADS
-
-
-def test_preload_shifts_capture_to_serving_replay_on_real_npu():
-    pytest.importorskip("torch_npu")
-    if not torch.npu.is_available():
-        pytest.skip("Requires an NPU")
-    buffer = remap.SFARemapBoundaryBuffer(torch.zeros(2, dtype=torch.int32, device="npu"))
-    update = partial(buffer.update_prepared, wait_for_previous_stream=True)
-    out = torch.empty_like(buffer.tensor)
-    graph = torch.npu.NPUGraph()
-    capture = torch.npu.Stream()
-    capture.wait_stream(torch.npu.current_stream())
-    with torch.npu.stream(capture):
-        update((0, 0))
-        with torch.npu.graph(graph, stream=capture):
-            out.copy_(buffer.tensor)
-
-    observed = []
-    steps = [(0, 0), (512, 0), (512, 0), (0, 1024), (0, 0)]
-    for shifts in steps:
-        update(shifts)
-        graph.replay()
-        observed.append(out.clone())
-    assert torch.stack(observed).cpu().tolist() == [list(shifts) for shifts in steps]
-    assert buffer.upload_count == 4
 
 
 @pytest.mark.parametrize("window", [0, 256])

@@ -32,7 +32,7 @@ class SFARemapBoundaryBuffer:
     is a different value, so switching graph capacities cannot reuse stale tails.
     This caches boundaries, never selected tokens or request source ownership.
     Changed NPU values use bounded pinned staging; copy events protect CPU reuse,
-    while stream ordering protects the stable device destination.
+    while same-stream ordering protects the stable device destination.
     """
 
     def __init__(self, tensor: torch.Tensor) -> None:
@@ -76,18 +76,14 @@ class SFARemapBoundaryBuffer:
             raise
         self._next_upload = (index + 1) % MAX_PENDING_BOUNDARY_UPLOADS
 
-    def update_prepared(self, values: tuple[int, ...], *, wait_for_previous_stream: bool = False) -> None:
-        """Upload prepared values. A stream handoff also orders pending readers."""
+    def update_prepared(self, values: tuple[int, ...]) -> None:
+        """Upload already-validated dummy boundaries with owned staging."""
         if self._failed:
             raise RuntimeError("SFA boundary upload failed; staging cannot be reused")
         if self.tensor.device.type == "npu":
             stream = torch.npu.current_stream(self.tensor.device)
             if self._stream is not None and self._stream != stream:
-                if not wait_for_previous_stream:
-                    raise RuntimeError("SFA boundary upload and consumption must stay on one stream")
-                # The H2D event only covers the write. A graph may still read
-                # this address afterwards, including when the values are cached.
-                stream.wait_stream(self._stream)
+                raise RuntimeError("SFA boundary upload and consumption must stay on one stream")
             self._stream = stream
         if values != self._values:
             # Prepared values were validated by the caller, not this live layout.
@@ -109,7 +105,6 @@ class SFARemapBoundaryBuffer:
         window: int,
         index_topk: int,
         scratch_capacity: int | None,
-        preload_by_row: dict[int, int] | None = None,
     ) -> None:
         """Refresh from CPU metadata, preserving the original remap formula.
 
@@ -156,10 +151,6 @@ class SFARemapBoundaryBuffer:
             else int(frontier)
             for request, frontier in zip(self._requests, frontiers)
         }
-        if preload_by_row:
-            for request in self._requests:
-                if request in preload_by_row:
-                    boundaries[request] = preload_by_row[request]
         # Resident rows select no external KV, regardless of query width.
         # Recheck on every frontier change, even when the row layout is cached.
         if self._wide_requests and any(boundaries[r] != 0 for r in self._wide_requests):
@@ -167,8 +158,7 @@ class SFARemapBoundaryBuffer:
         values = tuple(prompts[i] if row < 0 else boundaries[row] for i, row in enumerate(rows))
         if values == self._values:
             return
-        if any(value != 0 and value < scratch_capacity and not (preload_by_row and r in preload_by_row)
-               for r, value in boundaries.items()):
+        if any(value != 0 and value < scratch_capacity for value in boundaries.values()):
             raise RuntimeError("SFA request-union scratch would alias live KV positions")
         # A failed/partial copy must not leave the previous cache entry usable.
         self._commit(values)

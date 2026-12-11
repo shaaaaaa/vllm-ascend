@@ -34,10 +34,6 @@ def prepare_async_mtp_kernel(
     local_capacity=0,
     DCP_WORLD: tl.constexpr = 1,
     DCP_RANK: tl.constexpr = 0,
-    sparse_shifts=None,
-    sparse_lengths=None,
-    SPARSE_CP_START: tl.constexpr = 0,
-    SPARSE_CP_WIDTH: tl.constexpr = 0,
 ):
     rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     active = rows < num_reqs
@@ -48,15 +44,6 @@ def prepare_async_mtp_kernel(
     length = tl.where(active, current + 2, 0)
     tl.store(seq_common + rows, length, rows < common_capacity)
     tl.store(seq_target + rows, length, rows < target_capacity)
-    if sparse_shifts is not None:
-        shift = tl.load(sparse_shifts + tl.where(active, rows, 0), True, other=0).to(tl.int32)
-        adjusted = length + shift
-        real = active
-        if SPARSE_CP_WIDTH:
-            end = SPARSE_CP_START + SPARSE_CP_WIDTH
-            real = real & (2 * rows < end) & (2 * rows + 2 > SPARSE_CP_START)
-            adjusted -= tl.maximum(2 * rows + 2 - end, 0)
-        tl.store(sparse_lengths + rows, tl.where(real, adjusted, 0), rows < target_capacity)
     if DCP_WORLD > 1:
         # The scratch prefix is already measured in rank-local slots.
         origins = tl.load(live_origins + tl.where(active, rows, 0), True, other=0).to(tl.int32)
@@ -84,12 +71,7 @@ def prepare_async_mtp_kernel(
     # inactive lanes a valid address and use unmasked loads so the address
     # selection cannot be discarded as redundant with a load mask. Tables are
     # allocated even for padding-only programs; active addresses are unchanged.
-    kv_position = position
-    if sparse_shifts is not None:
-        kv_position = position + tl.cast(
-            tl.gather(tl.cast(shift, tl.float32, bitcast=True), lane, 0), tl.int32, bitcast=True
-        )
-    column0 = kv_position // block0
+    column0 = position // block0
     owns_token = active_token
     if DCP_WORLD > 1:
         origin = tl.cast(
@@ -104,9 +86,7 @@ def prepare_async_mtp_kernel(
     block_id0 = tl.load(table0 + offset0, True, other=0)
     block_id1 = tl.load(table1 + offset1, True, other=0)
     tl.store(positions + token, tl.where(active_token, position, 0), token < token_capacity)
-    tl.store(
-        slots0 + token, tl.where(owns_token, block_id0 * block0 + kv_position % block0, -1), token < token_capacity
-    )
+    tl.store(slots0 + token, tl.where(owns_token, block_id0 * block0 + position % block0, -1), token < token_capacity)
     tl.store(slots1 + token, tl.where(active_token, block_id1 * block1 + position % block1, -1), token < token_capacity)
     if MIXED_C8:
         physical = (

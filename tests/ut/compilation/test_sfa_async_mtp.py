@@ -69,7 +69,7 @@ class Kernel:
         def launch(*args, **kwargs):
             self.events.append("kernel")
             ptrs = [Pointer(t) for t in args[:9]]
-            for name in ("slots_c8", "table_c8", "live_origins", "seq_local", "sparse_shifts", "sparse_lengths"):
+            for name in ("slots_c8", "table_c8", "live_origins", "seq_local"):
                 if name in kwargs:
                     kwargs[name] = Pointer(kwargs[name])
             self.tl.programs = grid[0]
@@ -694,29 +694,6 @@ def test_unpadded_draft_lengths_and_padded_target_lengths(setup):
     assert common.seq_lens_cpu.tolist() == [5003, 5104, 5203]
     assert metadata["l0"].seq_lens_cpu.tolist() == [5003, 5104, 5203, 0, 0]
     assert events.index("replay") < events.index("sync")
-
-
-def test_fixed_tail_async_mtp_writes_shifted_kv_only(setup):
-    r, scheduled, shape, _, _ = setup
-    rid = r.input_batch.req_ids[0]
-    # Exercise a sub-page shift as well as the original indexer/RoPE coordinates.
-    shift = 13
-    scheduled.dsa_preload_boundaries = {rid: ~((shift << 15) | 4000)}
-    r._async_snapshot.common.sfa_preload_boundaries = scheduled.dsa_preload_boundaries
-    r.item.preload_shifts = torch.tensor([shift, 0, 0, 0, 0], dtype=torch.int32)
-    r.item.preload_key_lens = torch.zeros_like(r.item.seq_lens)
-    assert r._eligible(scheduled)
-    r._update_states(scheduled)
-    r._prepare_inputs(scheduled, np.array([2, 2, 2]))
-    metadata, _ = r._build_attention_metadata(**shape)
-    m = metadata["l0"]
-    assert m.preload_key_lens.tolist() == [5003 + shift, 5104, 5203, 0, 0]
-    b0, b1 = (g.block_size for g in r.input_batch.block_table.block_tables)
-    for index, pos in enumerate(r.positions.gpu[:6].tolist()):
-        row = index // 2
-        shifted = pos + (shift if row == 0 else 0)
-        assert int(m.slot_mapping[index]) == int(m.block_table[row, shifted // b0]) * b0 + shifted % b0
-        assert int(m.indexer_slot_mapping[index]) == int(m.indexer_block_table[row, pos // b1]) * b1 + pos % b1
 
 
 def _set_residency(r, scheduled, ns, residency):

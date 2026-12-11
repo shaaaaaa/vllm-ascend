@@ -92,7 +92,7 @@ def test_ring_plan_exact_wide_token_ids():
 
 
 @pytest.mark.parametrize("slots", [4096, 4113, 6144, 8192, 10003])
-def test_variable_ring_and_preload_kv(slots, monkeypatch):
+def test_variable_ring_scratch_capacity(slots, monkeypatch):
     pytest.importorskip("torch_npu")
     from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
         allocate_sorted_resident_state,
@@ -104,14 +104,12 @@ def test_variable_ring_and_preload_kv(slots, monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "3")
     monkeypatch.setenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", str(slots))
     device = torch.device("npu:0")
-    width, cutoff = 4096, 7808
-    shift = max(0, ((slots + 127) // 128) * 128 - cutoff)
-    encoded = ~((shift << 15) | cutoff) if shift else cutoff
+    width, cutoff = 4096, 32768
     state = allocate_sorted_resident_state(1, 1, 2, device=device, ring=True)
     work = allocate_sorted_resident_workspace(1, 2, device=device, ring=True)
     assert state.tokens.shape[-1] == max(32, (slots - width + 31) // 32 * 32)
     rows = torch.zeros(2, dtype=torch.int32, device=device)
-    bounds = torch.full_like(rows, encoded)
+    bounds = torch.full_like(rows, cutoff)
     table = torch.arange(1, 1 + (slots + 127) // 128, dtype=torch.int32, device=device)[None, :]
     ids_by_slot = [-1] * slots
     p = 0
@@ -133,7 +131,7 @@ def test_variable_ring_and_preload_kv(slots, monkeypatch):
         for q in (selected[:2048], selected[2048:]):
             history = sorted((t for t in q if t < cutoff), key=lambda t: (t % work.shard_packed.shape[1], t))
             remapped.extend(old[t] for t in history)
-            remapped.extend(t + shift for t in q if t >= cutoff)
+            remapped.extend(t for t in q if t >= cutoff)
         assert top.flatten().cpu().tolist() == remapped
         p = (p+n) % slots
 

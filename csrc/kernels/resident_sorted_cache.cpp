@@ -15,7 +15,6 @@
  */
 
 #include "kernel_operator.h"
-#include "sfa_preload_boundary.h"
 
 // Only the isolated experimental translation unit enables these fast paths.
 // The serving build keeps the original kernels without runtime flag checks.
@@ -479,17 +478,13 @@ public:
             const uint64_t inputOffset =
                 static_cast<uint64_t>(request) * requestWidth_
                 + static_cast<uint64_t>(mtpRow) * rowWidth_;
-            const int32_t encodedBoundary = ReadGlobalScalarFresh(splitBoundary_, row);
-#if RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
-            const int32_t boundary = SfaHistoryEnd(encodedBoundary);
-#else
-            const int32_t boundary = encodedBoundary;
-#endif
+            const int32_t boundary =
+                ReadGlobalScalarFresh(splitBoundary_, row);
             wideTokenIds |= boundary > (1 << 24);
 #if RESIDENT_EXPERIMENT_QUERY_MEMBERSHIP
             if (shard == 0) {
                 validRows |= 1U << mtpRow;
-                boundaries[mtpRow] = encodedBoundary;
+                boundaries[mtpRow] = boundary;
             }
 #endif
             AscendC::DataCopy(
@@ -2576,8 +2571,7 @@ public:
         const uint64_t rowOffset = static_cast<uint64_t>(row) * rowWidth_;
         const uint64_t requestShardBase =
             static_cast<uint64_t>(request) * shardCount_ * capacity_;
-        const int32_t encodedBoundary = shardCounts_.GetValue(countBase + kMembershipBoundary + query);
-        const int32_t boundary = SfaHistoryEnd(encodedBoundary);
+        const int32_t boundary = shardCounts_.GetValue(countBase + kMembershipBoundary + query);
 
         // These buffers are private to the AIV. This task does not read any
         // resident state written by sibling tasks in the same launch.
@@ -2671,10 +2665,6 @@ public:
         AscendC::Adds(input, input, ReadGlobalScalarFresh(liveOrigins_, request), rowWidth_);
         AscendC::PipeBarrier<PIPE_V>();
 #endif
-        if (encodedBoundary < 0) {
-            AscendC::Adds(input, input, SfaLiveShift(encodedBoundary), rowWidth_);
-            AscendC::PipeBarrier<PIPE_V>();
-        }
         uint64_t live = 0;
         AscendC::GatherMask(output, input, predicate.ReinterpretCast<uint32_t>(),
             true, rowWidth_, params, live);
