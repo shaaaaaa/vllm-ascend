@@ -104,10 +104,42 @@ class CopyGate:
             self.open = False
 
 
-def validate_destinations(caches: dict[str, tuple], destinations: set[str]) -> None:
-    """Check byte ranges, not storage identity (disjoint views are legal)."""
+def _validate_resident_views(caches, destinations, layout):
+    latent, indexer = layout.physical_planes
+    if not destinations.issubset(latent):
+        raise ValueError("resident prefetch destinations must be registered latent layers")
+    arena_origin = None
+    for fields, layers in ((latent, layout.model.latent_pages), (indexer, layout.model.indexer_pages)):
+        for name, page_sizes in layers:
+            views = caches.get(name, ())
+            if len(views) != len(page_sizes):
+                raise ValueError(f"missing resident prefetch view: {name}")
+            for view, field, page_bytes in zip(views, fields[name], page_sizes, strict=True):
+                if (
+                    not isinstance(view, torch.Tensor) or not view.is_contiguous() or view.ndim != 4
+                    or view.shape[:2] != (field.physical_blocks, layout.model.block_size)
+                    or view.nbytes != field.physical_blocks * page_bytes
+                ):
+                    raise ValueError(f"invalid resident prefetch view extent: {name}")
+                base = (view.device, view.data_ptr() - field.offset)
+                if arena_origin is None:
+                    arena_origin = base
+                elif base != arena_origin:
+                    raise ValueError(f"resident prefetch view disagrees with the bundle offset: {name}")
+    return indexer.keys()
+
+
+def validate_destinations(caches: dict[str, tuple], destinations: set[str], *, resident_layout=None) -> None:
+    """Check byte ranges, allowing mapped indexer pages owned by separate parents."""
+    # Only certified indexer views may alias latent views. The allocator assigns
+    # each parent to one owner, and dummy block tables reserve disjoint parents too.
+    mapped_indexers = (
+        _validate_resident_views(caches, destinations, resident_layout) if resident_layout is not None else ()
+    )
     ranges = []
     for name, planes in caches.items():
+        if name in mapped_indexers:
+            continue
         for index, plane in enumerate(planes):
             if not isinstance(plane, torch.Tensor) or not plane.numel():
                 continue
@@ -461,7 +493,7 @@ class SharedRetrievalOverlap:
         self.indexer_groups: dict[Any, dict[str, SharedPrefetchGroup]] = {}
         self.failed = False
 
-    def configure(self, impls, groups, kv_caches, *, dcp_group=None) -> None:
+    def configure(self, impls, groups, kv_caches, *, dcp_group=None, resident_layout=None) -> None:
         # Keep dcp_group accepted for existing callers. Synthetic collective
         # qualification lives in tests; startup prepares only the real edges.
         if self.stream is not None or self.incoming:
@@ -482,7 +514,7 @@ class SharedRetrievalOverlap:
                     continue
                 pairs[current] = (following, tuple(kv_caches[following][:2]))
         if pairs:
-            validate_destinations(kv_caches, {name for name, _ in pairs.values()})
+            validate_destinations(kv_caches, {name for name, _ in pairs.values()}, resident_layout=resident_layout)
         self.pairs = pairs
         for name, impl in impls:
             impl._retrieval_overlap = self
@@ -552,7 +584,12 @@ class SharedRetrievalOverlap:
                         edges = tuple(incoming[layer] for layer in consumers)
                         # Consumers can receive KV before their dummy forward zero-fill.
                         for layer, edge in zip(consumers, edges):
-                            state = by_name[layer]._staged_sfa_capture_state
+                            impl = by_name[layer]
+                            # The compact arena is cleared at allocation. Low latent pages
+                            # can be owned by the indexer during graph warmup.
+                            if getattr(impl, "model_resident_pool", False):
+                                continue
+                            state = impl._staged_sfa_capture_state
                             if state.initialized_cache_capacity < key.request_capacity:
                                 for plane in edge.destinations:
                                     plane[state.initialized_cache_capacity:key.request_capacity].zero_()

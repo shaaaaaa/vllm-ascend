@@ -1102,6 +1102,50 @@ def test_layout_accepts_disjoint_views_and_rejects_real_alias(runtime):
         module.validate_destinations(caches, {"consumer"})
 
 
+def test_prefetch_on_compact_resident_pool_preserves_indexer_pages(runtime, monkeypatch):
+    module, _ = runtime
+    vllm_root = Path(next(iter(PathFinder.find_spec("vllm").submodule_search_locations)))
+    pool = load_module(vllm_root / "v1/core/dsa_shared_pool.py", "prefetch_test_pool", monkeypatch)
+    groups, impls, caches = topology()
+    block_size = 8
+    model = pool.DSAResidentBundle(
+        block_size,
+        tuple((name, tuple(t[0].nbytes for t in kv)) for name, kv in caches.items()),
+        (("indexer", (32, 16)),),
+    )
+    layout = pool.DSAResidentBlockLayout(model, capacity_bundles=2)
+    arena = torch.full(((layout.capacity_bundles + 1) * model.bundle_bytes,), 17, dtype=torch.uint8)
+    for fields, sizes, dtypes in (
+        (layout.physical_planes[0], model.latent_pages, (torch.bfloat16, torch.bfloat16)),
+        (layout.physical_planes[1], model.indexer_pages, (torch.int8, torch.float16)),
+    ):
+        for name, page_sizes in sizes:
+            caches[name] = tuple(
+                arena.narrow(0, plane.offset, plane.physical_blocks * size).view(dtype)
+                .reshape(plane.physical_blocks, block_size, 1, -1)
+                for plane, size, dtype in zip(fields[name], page_sizes, dtypes, strict=True)
+            )
+    for name, impl in impls.items():
+        impl.model_resident_pool = True
+        impl._staged_sfa_capture_state.runtime = (None, caches[name])
+        impl._staged_sfa_capture_state.initialized_cache_capacity = 0
+
+    destinations = set(groups[0].members[1:])
+    with pytest.raises(ValueError, match="ranges overlap"):
+        module.validate_destinations(caches, destinations)
+    owner = module.SharedRetrievalOverlap(multi_layer=True)
+    owner.configure(tuple(impls.items()), groups, caches, resident_layout=layout)
+    owner.prepare(Key(), tuple(impls.items()), groups, 4)
+    assert set(owner.edges(Key())[0]) == destinations
+    assert torch.all(arena == 17)
+
+    for name, wrong in (("g0l3", caches["g0l2"]), ("indexer", tuple(t.clone() for t in caches["indexer"]))):
+        with pytest.raises(ValueError, match="resident prefetch view"):
+            module.validate_destinations({**caches, name: wrong}, destinations, resident_layout=layout)
+    with pytest.raises(ValueError, match="ranges overlap"):
+        module.validate_destinations({**caches, "other": caches["g0l3"]}, destinations, resident_layout=layout)
+
+
 @pytest.mark.parametrize("fault", ["missing", "destination", "event"])
 def test_setup_failure_cannot_be_reused(runtime, monkeypatch, fault):
     module, _ = runtime

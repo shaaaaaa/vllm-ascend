@@ -6254,6 +6254,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             self._sfa_full_graph.retrieval_overlap.configure(
                 self._collect_staged_sfa_impls(), self._shared_resident_groups, kv_caches,
                 dcp_group=get_dcp_group() if self.dsa_decoder_dcp else None,
+                resident_layout=resident,
             )
         # TODO: refactor the logic of attention
         # Initialize drafter attention group initialization
