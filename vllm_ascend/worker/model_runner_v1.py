@@ -7405,8 +7405,10 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                                  or dcp is not None)
                             and self._supports_resident_indexer_pages())
                 if resident:
+                    latent_width = envs_ascend.VLLM_ASCEND_DSA_LATENT_BLOCKS_PER_BUNDLE
                     for name in indexer_names:
                         object.__setattr__(kv_cache_spec[name], "dsa_model_resident_pool", True)
+                        object.__setattr__(kv_cache_spec[name], "dsa_latent_blocks_per_bundle", latent_width)
                         object.__setattr__(kv_cache_spec[name], "shared_pool_alignment_bytes",
                                            2 * 1024 * 1024 if transfer is not None else 0)
                 if self.layerwise_prefill_p_node and self.dsa_shared_pool:

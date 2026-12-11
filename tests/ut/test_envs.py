@@ -16,6 +16,8 @@ import inspect
 import os
 from unittest.mock import patch
 
+from vllm import envs as vllm_envs
+
 import vllm_ascend.envs as envs_ascend
 from tests.ut.base import TestBase
 
@@ -37,7 +39,8 @@ class TestEnvVariables(TestBase):
                     self.assertEqual(getattr(envs_ascend, var_name),
                                      var_handler())
 
-                    handler_source = inspect.getsource(var_handler)
+                    handler_source = inspect.getsource(
+                        vllm_envs.environment_variables.get(var_name, var_handler))
                     if 'bool(int(' in handler_source:
                         test_vals = ["0", "1"]
                     elif 'int(' in handler_source:

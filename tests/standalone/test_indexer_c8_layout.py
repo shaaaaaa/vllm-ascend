@@ -331,9 +331,15 @@ def test_prefill_rebind_owns_physical_metadata_for_each_bank(api):
     (False, True, 4),
 ])
 def test_runner_specs_charge_retained_alignment_and_select_dcp(api, monkeypatch, prefill, connector, dcp):
+    from dataclasses import replace
     from types import ModuleType
     from unittest.mock import Mock
 
+    monkeypatch.syspath_prepend(str(ROOT.parent / "vllm"))
+    from vllm_ascend import envs as envs_ascend
+
+    option = "VLLM_ASCEND_DSA_LATENT_BLOCKS_PER_BUNDLE"
+    monkeypatch.setenv(option, "4")
     path = ROOT / "vllm_ascend/worker/model_runner_v1.py"
     cls = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body
                if isinstance(n, ast.ClassDef) and n.name == "NPUModelRunner")
@@ -354,7 +360,7 @@ def test_runner_specs_charge_retained_alignment_and_select_dcp(api, monkeypatch,
               AttentionLayerBase=object, Attention=type("UnusedAttention", (), {}),
               MLAAttention=mla_type, MLAAttentionSpec=spec_type, AttentionSpec=spec_type,
               MambaBase=type("UnusedMamba", (), {}), MambaSpec=type("UnusedMambaSpec", (), {}),
-              logger=Mock())
+              envs_ascend=envs_ascend, logger=Mock())
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), ns)
     runner = ns["Runner"]()
     runner.layerwise_prefill_p_node = prefill
@@ -381,6 +387,13 @@ def test_runner_specs_charge_retained_alignment_and_select_dcp(api, monkeypatch,
     specs = runner.get_kv_cache_spec()
     latent = specs["model.layers.0.self_attn.attn"]
     index = specs["model.layers.0.self_attn.indexer.k_cache"]
+    # Workers and scheduler receive the registered value, even in a new environment.
+    monkeypatch.setenv(option, "2")
+    assert index.dsa_latent_blocks_per_bundle == (1 if prefill else 4)
+    assert spec_type.merge([index, replace(index)]).dsa_latent_blocks_per_bundle == index.dsa_latent_blocks_per_bundle
+    if not prefill:
+        with pytest.raises(AssertionError, match="layout"):
+            spec_type.merge([index, replace(index, dsa_latent_blocks_per_bundle=2)])
     assert latent.dsa_dcp_size == dcp
     assert index.dsa_dcp_size == (1 if dcp else None)
     if dcp:
@@ -405,6 +418,24 @@ def test_runner_specs_charge_retained_alignment_and_select_dcp(api, monkeypatch,
     retained_overhead = storage.nbytes() - config.kv_cache_tensors[0].size
     assert retained_overhead == 2 * 1024**2
     assert index.shared_pool_alignment_bytes == retained_overhead
+
+
+def test_resident_bundle_width_environment(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT.parent / "vllm"))
+    from vllm import envs
+
+    from vllm_ascend import envs as ascend_envs
+
+    name = "VLLM_ASCEND_DSA_LATENT_BLOCKS_PER_BUNDLE"
+    monkeypatch.delenv(name, raising=False)
+    assert name in envs.environment_variables
+    assert getattr(ascend_envs, name) == 1
+    monkeypatch.setenv(name, "3")
+    assert getattr(ascend_envs, name) == 3
+    for invalid in ("0", "-2", "1.5", "bad"):
+        monkeypatch.setenv(name, invalid)
+        with pytest.raises(ValueError, match=name):
+            getattr(ascend_envs, name)
 
 
 def test_compact_startup_markers_stay_on_latent_specs_and_survive_merge(api):

@@ -57,6 +57,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # Qualified two-group decoder layout. The indexer has one full replica.
     dsa_dcp_size: int | None = None
     dsa_model_resident_pool: bool = False
+    dsa_latent_blocks_per_bundle: int = 1
 
     def max_memory_usage_bytes(self, vllm_config: "VllmConfig") -> int:
         if self.dsa_dcp_size is None:
@@ -195,6 +196,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                         spec.cache_sparse_c8,
                         spec.indexer_c8_layer_names,
                         spec.dsa_model_resident_pool,
+                        spec.dsa_latent_blocks_per_bundle,
                         spec.indexer_paired_banks,
                         spec.shared_pool_alignment_bytes,
                         spec.dsa_compact_startup_scratch_tokens,
@@ -216,6 +218,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             cache_sparse_c8=specs[0].cache_sparse_c8,
             indexer_c8_layer_names=specs[0].indexer_c8_layer_names,
             dsa_model_resident_pool=specs[0].dsa_model_resident_pool,
+            dsa_latent_blocks_per_bundle=specs[0].dsa_latent_blocks_per_bundle,
             indexer_paired_banks=specs[0].indexer_paired_banks,
             shared_pool_alignment_bytes=specs[0].shared_pool_alignment_bytes,
             dsa_compact_startup_scratch_tokens=specs[0].dsa_compact_startup_scratch_tokens,

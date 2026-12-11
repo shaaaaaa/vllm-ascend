@@ -22,6 +22,7 @@ import os
 from collections.abc import Callable
 from typing import Any
 
+from vllm import envs as vllm_envs
 from vllm.v1.core.dsa_shared_pool import layerwise_prefill_bank_count
 
 
@@ -207,6 +208,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # and indexer layers with one raw tensor laid out as
     # [all k_nope pages][all k_pe pages].
     "VLLM_ASCEND_DSA_SHARED_POOL": lambda: bool(int(os.getenv("VLLM_ASCEND_DSA_SHARED_POOL", "1"))),
+    # Logical latent blocks per physical resident decoder bundle. Positive integer,
+    # default 1, not sensitive. Indexer capacity follows the model's actual pages.
+    "VLLM_ASCEND_DSA_LATENT_BLOCKS_PER_BUNDLE": lambda: vllm_envs.VLLM_ASCEND_DSA_LATENT_BLOCKS_PER_BUNDLE,
     # Debug/compat switch: disable DSA indexer LMCache/index-offload hooks.
     # When enabled, unbundled indexer 1-tuple caches stay resident and are not
     # registered with LMCache connectors that cannot permute 1-tuple KV entries.
