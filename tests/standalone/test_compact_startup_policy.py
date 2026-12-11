@@ -214,6 +214,7 @@ def decoder_dcp(policy, monkeypatch):
         VLLM_ASCEND_SFA_FULL_GRAPH=False,
         VLLM_ASCEND_SFA_SHARED_RETRIEVAL_OVERLAP=False, VLLM_ASCEND_SFA_INDEPENDENT_DP=False,
         VLLM_ASCEND_DSA_SHARED_POOL=True, VLLM_ASCEND_DSA_SHRINK_LATENT=2,
+        VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS=0,
         VLLM_ASCEND_DSA_RESIDENT_CACHE=True, VLLM_ASCEND_DSA_DISABLE_INDEX_LMCACHE=False,
         VLLM_ASCEND_ENABLE_DSA_LATENT_OFFLOAD=False, VLLM_ASCEND_DSA_USE_ADAPTER_CACHE=False,
     )
@@ -327,6 +328,16 @@ def test_decoder_dcp4_mtp_scratch_matches_prefetch_type(decoder_dcp, monkeypatch
     with pytest.raises(ValueError, match=rf"expected {scratch} scratch tokens.*got \({wrong_scratch}, 0\)"):
         ctx.worker._configure_dsa_decoder_dcp()
     assert not hasattr(ctx.vllm, "_dsa_decoder_dcp_policy")
+
+
+def test_dcp_resident_prompt_requires_matching_native_layout(decoder_dcp):
+    ctx = decoder_dcp
+    ctx.envs.VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS = 16384
+    with pytest.raises(ValueError, match="Rebuild vllm-ascend with DCP resident_prompt"):
+        ctx.worker._configure_dsa_decoder_dcp()
+    ctx.ops.dsa_resident_prompt_record_width = lambda: 6
+    ctx.worker._configure_dsa_decoder_dcp()
+    assert ctx.vllm._dsa_decoder_dcp_policy == (2048, 0)
 
 
 @pytest.mark.parametrize(("owner", "field", "value", "message"), [

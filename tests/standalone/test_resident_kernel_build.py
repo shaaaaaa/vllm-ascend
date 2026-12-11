@@ -52,7 +52,8 @@ set(CMAKE_CXX_STANDARD 17)
 include("${ASCENDC_CMAKE_DIR}/ascendc.cmake")
 include("${REPO_ROOT}/cmake/resident_exact.cmake")
 ascendc_library(resident_build_check SHARED "${RESIDENT_BASE_SOURCE}" "${RESIDENT_EXACT_SOURCE}"
-    "${RESIDENT_MEMBERSHIP_SOURCE}" "${RESIDENT_DCP_SOURCE}" "${RESIDENT_DCP_FREE_SLOTS_SOURCE}")
+    "${RESIDENT_MEMBERSHIP_SOURCE}" "${RESIDENT_DCP_SOURCE}" "${RESIDENT_DCP_FREE_SLOTS_SOURCE}"
+    "${RESIDENT_FIXED_PROMPT_SOURCE}")
 """,
         encoding="utf-8",
     )

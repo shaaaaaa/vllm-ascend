@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 def _plan(
     top, boundaries, rows, table, states, generations, state, workspace, *, block_size, dcp=None, on_misses_ready=None,
-    membership=False
+    membership=False, fixed_prompt=False,
 ):
     from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
         prepare_resident_sharded_union_,
@@ -22,7 +22,7 @@ def _plan(
 
     mtp = top.shape[0] // table.shape[0]
     prepare_resident_sharded_union_(top, boundaries, rows, states, generations, state, workspace,
-                                    mtp=mtp, dcp=dcp, query_membership=membership)
+                                    mtp=mtp, dcp=dcp, query_membership=membership, fixed_prompt=fixed_prompt)
     return top, *prepare_sorted_resident_cache_fused_(
         top,
         table,
@@ -34,6 +34,7 @@ def _plan(
         dcp=dcp,
         on_misses_ready=on_misses_ready,
         query_membership=membership,
+        fixed_prompt=fixed_prompt,
     )
 
 
@@ -41,7 +42,7 @@ def _shard_order(tokens, shards):
     return sorted(set(tokens), key=lambda token: (token % shards, token))
 
 
-@pytest.mark.parametrize("planner", ["sorted", "membership", "dcp"])
+@pytest.mark.parametrize("planner", ["sorted", "membership", "fixed", "dcp"])
 def test_resident_plan_meta_registration(planner):
     pytest.importorskip("torch_npu")
     from vllm_ascend import vllm_ascend_C  # noqa: F401
@@ -89,6 +90,69 @@ def test_ring_plan_exact_wide_token_ids():
             assert misses[0, :expected_count].cpu().tolist() == order
         forward = [order.index(token) for token in tokens]
         assert top[:, 0, : len(tokens)].cpu().tolist() == [forward, forward[::-1]]
+
+
+@pytest.mark.parametrize("world", [1, 4])
+def test_fixed_prompt_hits_survive_ring_wrap_and_request_reuse(world, monkeypatch):
+    pytest.importorskip("torch_npu")
+    from vllm_ascend.distributed.kv_transfer.sparse_offload import resident_sorted_cache as resident
+    from vllm_ascend.utils import enable_custom_op
+
+    assert enable_custom_op()
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "3")
+    monkeypatch.setenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", "6144")
+    device = torch.device("npu:0")
+    block, slots, frontier = 128, 6144, 32896
+    fixed_pages = torch.tensor([91, 77], dtype=torch.int32)
+    _, _, ranges = resident.fixed_prompt_layout(
+        frontier, frontier, 2 * block, block, world, 0, fixed_pages.numpy(), slots
+    )
+    # All four token IDs belong to rank zero, including the suffix on global page 256.
+    tokens = (1024, 2048, 16, 32784)
+    raw = torch.full((2, 1, 2048), -1, dtype=torch.int32)
+    raw[:, 0, :4] = torch.tensor(tokens)
+    source = raw.to(device)
+    top = source.clone()
+    rows = torch.zeros(2, dtype=torch.int32, device=device)
+    boundaries = torch.full_like(rows, frontier)
+    generation = torch.full((1,), 17, dtype=torch.int64, device=device)
+    table = torch.cat((torch.arange(1, 49, dtype=torch.int32), fixed_pages)).to(device).reshape(1, -1)
+    state = resident.allocate_sorted_resident_state(1, 1, 2, device=device, ring=True)
+    work = resident.allocate_sorted_resident_workspace(1, 2, device=device, ring=True)
+    dcp = None
+    if world > 1:
+        dcp = resident.ResidentDcpLayout(world, 0, torch.full_like(rows[:1], slots + 2 * block),
+                                         torch.zeros((2, 16), dtype=torch.int32, device=device))
+
+    def step():
+        _plan(top, boundaries, rows, table, rows[:1], generation, state, work, block_size=block,
+              dcp=dcp, fixed_prompt=world == 1, on_misses_ready=lambda *args, **kwargs: None)
+
+    step()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        step()
+    state.counts.zero_()
+    state.generations.fill_(-1)
+    state.generations[0, 0] = 17
+    state.generations[0, 7] = slots - 1
+    resident.publish_fixed_prompt((state,), 0, 17, ranges)
+    for count, prior in ((2, slots - 1), (0, 1)):
+        top.copy_(source)
+        graph.replay()
+        assert work.miss_counts[0, :4].cpu().tolist() == [count, prior, 1, block]
+        if count:
+            assert set(work.miss_tokens[0, :count].cpu().tolist()) == set(tokens[:2])
+        assert state.generations[0].cpu().tolist() == [17, 17, *ranges, 1]
+        for remapped in top[:, 0, :4].cpu().tolist():
+            assert set(remapped) == {slots - 1, 0, slots + 16, slots + block + 16}
+
+    generation.add_(1)
+    top.copy_(source)
+    graph.replay()
+    assert work.miss_counts[0, :2].cpu().tolist() == [4, 0]
+    assert set(work.miss_tokens[0, :4].cpu().tolist()) == set(tokens)
 
 
 @pytest.mark.parametrize("slots", [4096, 4113, 6144, 8192, 10003])
@@ -314,7 +378,7 @@ def test_ring_graph_kv_parity(world, rank):
                 wraps += prior + misses > cap
                 expected_ranges += 2 * (1 + (prior + misses > cap)) if misses else 0
                 cursor[lane] = (prior + misses) % cap
-                assert state.generations[lane, 1].item() == cursor[lane]
+                assert state.generations[lane, 7].item() == cursor[lane]
                 readable = {(cursor[lane] - width + j) % cap for j in range(width)}
                 for shard in range(shards):
                     expected = sorted(

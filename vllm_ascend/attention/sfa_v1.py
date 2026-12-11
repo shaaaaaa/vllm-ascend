@@ -2347,6 +2347,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             int, SortedResidentWorkspace
         ] = {}
         self.dsa_resident_shards_per_row: int | None = None
+        self._local_fixed_prompt = False
         self._resident_query_membership = False
         if self.dsa_resident_cache:
             self._resident_query_membership = configure_resident_kernels()
@@ -3707,6 +3708,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             state,
             workspace,
             mtp=mtp,
+            fixed_prompt=self._local_fixed_prompt,
             query_membership=self._resident_query_membership,
             dcp=dcp,
         )
@@ -3719,6 +3721,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 state,
                 workspace,
                 block_size=self.block_size,
+                fixed_prompt=self._local_fixed_prompt,
                 query_membership=self._resident_query_membership,
                 dcp=dcp,
                 **({"on_misses_ready": on_misses_ready} if on_misses_ready is not None else {}),

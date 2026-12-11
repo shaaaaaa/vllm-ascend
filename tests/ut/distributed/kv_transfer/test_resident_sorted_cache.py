@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 import torch
 
@@ -7,13 +8,17 @@ from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache im
     allocate_sorted_resident_workspace,
     prepare_resident_sharded_union_,
     prepare_sorted_resident_cache_fused_,
+    FixedPromptRanges,
+    prompt_tail_layout,
+    publish_fixed_prompt,
     resident_shard_count,
+    seed_prompt_tail,
     sorted_resident_workspace_prefix,
 )
 
 
 @pytest.mark.parametrize("publish", [False, True])
-@pytest.mark.parametrize("mode", ["position", "membership", "dcp"])
+@pytest.mark.parametrize("mode", ["position", "membership", "fixed", "dcp"])
 def test_ring_uses_original_union_and_publishes_its_miss_ids(monkeypatch, mode, publish):
     cpu = torch.device("cpu")
     state = allocate_sorted_resident_state(1, 1, 2, device=cpu, ring=True)
@@ -40,11 +45,11 @@ def test_ring_uses_original_union_and_publishes_its_miss_ids(monkeypatch, mode, 
         assert ring_header is work.miss_counts and counts.data_ptr() == ring_header.data_ptr()
         calls.append("dma")
 
-    union_name = {"position": "sharded", "membership": "membership", "dcp": "dcp"}[mode]
-    plan_name = {"position": "sorted", "membership": "membership", "dcp": "dcp"}[mode]
+    union_name = {"position": "sharded", "membership": "membership", "fixed": "fixed", "dcp": "dcp"}[mode]
+    plan_name = {"position": "sorted", "membership": "membership", "fixed": "fixed", "dcp": "dcp"}[mode]
     monkeypatch.setattr(torch.ops._C_ascend, f"npu_dsa_resident_{union_name}_union_", union, raising=False)
     monkeypatch.setattr(torch.ops._C_ascend, f"npu_dsa_resident_{plan_name}_plan_", plan, raising=False)
-    options = {"dcp": dcp, "query_membership": mode == "membership"}
+    options = {"dcp": dcp, "query_membership": mode in ("membership", "fixed"), "fixed_prompt": mode == "fixed"}
     prepare_resident_sharded_union_(top, rows, rows, rows[:1], rows[:1].long(), state, work, mtp=2, **options)
     prepare_sorted_resident_cache_fused_(
         top,
@@ -58,6 +63,48 @@ def test_ring_uses_original_union_and_publishes_its_miss_ids(monkeypatch, mode, 
         **options,
     )
     assert calls == (["union", 1, "dma", 2] if publish else ["union", 0])
+
+
+def test_ring_cursor_survives_fixed_prompt_publication():
+    state = allocate_sorted_resident_state(2, 2, 2, device=torch.device("cpu"), ring=True)
+    seed_prompt_tail((state,), 1, 5, (8001, 8002, 8003))
+    assert state.generations[1, 7].item() == 3
+    state.generations[1, 7] = 8191
+    desc = FixedPromptRanges(8000, 9000, 512, 128, 8192)
+    publish_fixed_prompt((state,), 1, 5, desc)
+    assert state.generations[1].tolist() == [5, 5, *desc, 8191]
+    seed_prompt_tail((state,), 1, 6, (100, 400))
+    assert state.generations[1].tolist() == [6, 5, *desc, 2]
+
+
+@pytest.mark.parametrize("world", [1, 4, 8])
+def test_prewarm_layout_uses_existing_pages_and_stripe_owner(world):
+    prompt_len, frontier, window, capacity, block = 10003, 9960, 385, 200, 128
+    pages = np.array([93, 7])
+    for rank in range(world):
+        positions, physical = prompt_tail_layout(prompt_len, frontier, window, capacity, block, world, rank, pages)
+        expected = [t for t in range(prompt_len - window, frontier) if t // block % world == rank][-capacity:]
+        assert list(positions) == expected
+        assert list(physical) == [pages[i // block] * block + i % block for i in range(len(expected))]
+    assert prompt_tail_layout(prompt_len, 8000, window, capacity, block, world, 0, pages) == ((), ())
+
+
+def test_prewarm_resident_metadata_records_global_positions_and_local_slots():
+    states = [allocate_sorted_resident_state(2, 2, 2, device=torch.device("cpu"), shard_count=n)
+              for n in (1, 4, 8)]
+    positions = (384, 385, 386, 400, 896)
+    for state in states:
+        state.counts[1, :, 0] = 97  # Row previously belonged to a different request.
+    seed_prompt_tail(states, 1, 21, positions)
+    for state in states:
+        actual = {}
+        for shard, count in enumerate(state.counts[1, :, 0].tolist()):
+            tokens = state.tokens[1, shard, :count].tolist()
+            assert tokens == sorted(t for t in positions if t % state.tokens.shape[1] == shard)
+            actual.update(zip(tokens, state.slots[1, shard, :count].tolist(), strict=True))
+        assert actual == dict(zip(positions, range(len(positions)), strict=True))
+        assert state.generations[1, 0].item() == 21
+        assert state.generations[0, 0].item() == -1
 
 
 @pytest.mark.parametrize(

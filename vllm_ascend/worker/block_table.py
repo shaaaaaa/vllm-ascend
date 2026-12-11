@@ -226,15 +226,19 @@ class BlockTable:
         self.block_table.cpu.fill_(0)
         self._block_table_dirty = False
 
-    def ring_scratch_signature(self, row: int, blocks: int, request_id: str) -> tuple[int, ...]:
+    def ring_scratch_signature(
+        self, row: int, blocks: int, request_id: str, resident_blocks: int | None = None,
+    ) -> tuple[int, ...]:
+        # Fixed pages participate in generation changes but need not be consecutive.
+        resident_blocks = blocks if resident_blocks is None else resident_blocks
         signature = self._ring_signatures.get(row)
-        if signature is None or len(signature) != blocks:
-            signature = tuple(map(int, self.block_table.np[row, :blocks]))
+        if signature is None or len(signature) != resident_blocks:
+            signature = tuple(map(int, self.block_table.np[row, :resident_blocks]))
             if (
-                self.num_blocks_per_row[row] < blocks
+                self.num_blocks_per_row[row] < resident_blocks
                 or not signature
                 or signature[0] <= 0
-                or signature != tuple(range(signature[0], signature[0] + blocks))
+                or signature[:blocks] != tuple(range(signature[0], signature[0] + blocks))
             ):
                 raise RuntimeError(f"Circular KV scratch is fragmented for request {request_id}")
             # append_row only writes after the complete, validated prefix.

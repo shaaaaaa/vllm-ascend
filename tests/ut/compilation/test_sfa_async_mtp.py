@@ -35,6 +35,12 @@ def test_ring_signature_tracks_row_replacement_and_survives_tail_append():
     table.append_row([71, 99], 0)
     table.commit_block_table(2)
     assert table.ring_scratch_signature(0, 3, "first") is original
+    fixed = table.ring_scratch_signature(0, 3, "first", 5)
+    assert fixed == (11, 12, 13, 71, 99)
+    table.append_row([75], 0)
+    assert table.ring_scratch_signature(0, 3, "first", 5) is fixed
+    table.add_row([11, 12, 13, 71, 98], 0)
+    assert table.ring_scratch_signature(0, 3, "first", 5) == (11, 12, 13, 71, 98)
     table.swap_row(0, 1)
     assert table.ring_scratch_signature(0, 3, "second") == (21, 22, 23)
     table.move_row(0, 1)

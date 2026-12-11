@@ -195,6 +195,20 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
     def supports_staged_sfa_sparse_load(self) -> bool:
         return self._staged_sfa_connector() is not None
 
+    @property
+    def prewarm_fixed_prompt(self):
+        """Expose the page-plan callback only when the selected child implements it."""
+        entry = self._staged_sfa_connector()
+        return getattr(entry[1], "prewarm_fixed_prompt", None) if entry is not None else None
+
+    def prewarm_prompt_tail(
+        self, req_id: str, positions: tuple[int, ...] | memoryview, target_slots: tuple[int, ...] | memoryview
+    ) -> bool:
+        """Use the same latent-source child that serves sparse attention misses."""
+        entry = self._staged_sfa_connector()
+        prewarm = getattr(entry[1], "prewarm_prompt_tail", None) if entry is not None else None
+        return prewarm(req_id, positions, target_slots) if prewarm is not None else False
+
     def _unwrap_staged_sfa_connector_metadata(self, metadata):
         entry = self._staged_sfa_connector()
         if entry is None:

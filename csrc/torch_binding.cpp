@@ -65,7 +65,12 @@ namespace resident_membership {
 extern decltype(::vllm_ascend::dsa_resident_sharded_union_impl) dsa_resident_sharded_union_impl;
 extern decltype(::vllm_ascend::dsa_resident_sorted_plan_impl) dsa_resident_sorted_plan_impl;
 }
+namespace resident_fixed_prompt {
+extern decltype(::vllm_ascend::dsa_resident_sharded_union_impl) dsa_resident_sharded_union_impl;
+extern decltype(::vllm_ascend::dsa_resident_sorted_plan_impl) dsa_resident_sorted_plan_impl;
+}
 namespace resident_dcp {
+extern int64_t resident_prompt_record_width();
 extern decltype(::vllm_ascend::dsa_resident_sharded_union_impl) dsa_resident_sharded_union_impl;
 extern decltype(::vllm_ascend::dsa_resident_sorted_plan_impl) dsa_resident_sorted_plan_impl;
 }
@@ -1485,7 +1490,7 @@ uint32_t resident_dcp_bits(int64_t size, int64_t rank)
     return size == 2 ? 1 : size == 4 ? 2 : 3;
 }
 
-template <bool QueryMembership, bool Dcp = false>
+template <bool QueryMembership, bool Dcp = false, bool LocalFixed = false>
 at::Tensor resident_sharded_union_common_(
     const at::Tensor &topk_indices,
     const at::Tensor &split_boundary,
@@ -1681,9 +1686,10 @@ at::Tensor resident_sharded_union_common_(
     void* shard_miss_position_ptr = shard_miss_positions.data_ptr();
     void* shard_evictable_slot_ptr = shard_evictable_slots.data_ptr();
     at_npu::native::OpCommand cmd;
-    cmd.Name(Dcp ? "npu_dsa_resident_dcp_union_" :
+    cmd.Name(LocalFixed ? "npu_dsa_resident_fixed_union_" : Dcp ? "npu_dsa_resident_dcp_union_" :
         (QueryMembership ? "npu_dsa_resident_membership_union_" : "npu_dsa_resident_sharded_union_"));
-    auto launch = Dcp ? &resident_dcp::dsa_resident_sharded_union_impl :
+    auto launch = LocalFixed ? &resident_fixed_prompt::dsa_resident_sharded_union_impl :
+        Dcp ? &resident_dcp::dsa_resident_sharded_union_impl :
         (QueryMembership ? &resident_membership::dsa_resident_sharded_union_impl : ResidentKernels().union_launch);
     cmd.SetCustomHandler([launch,
         stream, topk_ptr, boundary_ptr, row_request_ptr,
@@ -1722,7 +1728,7 @@ at::Tensor resident_sharded_union_common_(
 
 }  // namespace
 
-template <bool QueryMembership>
+template <bool QueryMembership, bool LocalFixed = false>
 at::Tensor npu_dsa_resident_sharded_union_(
     const at::Tensor &topk_indices,
     const at::Tensor &split_boundary,
@@ -1743,7 +1749,7 @@ at::Tensor npu_dsa_resident_sharded_union_(
     int64_t mtp,
     int64_t dummy_state_base)
 {
-    return resident_sharded_union_common_<QueryMembership>(
+    return resident_sharded_union_common_<QueryMembership, false, LocalFixed>(
         topk_indices, split_boundary, row_req_indices,
         shard_packed, shard_mapping, shard_counts,
         request_state_indices, request_state_generations,
@@ -1752,7 +1758,7 @@ at::Tensor npu_dsa_resident_sharded_union_(
         shard_evictable_slots, mtp, dummy_state_base);
 }
 
-template <bool QueryMembership = false, bool Dcp = false>
+template <bool QueryMembership = false, bool Dcp = false, bool LocalFixed = false>
 static at::Tensor resident_sorted_plan_common_(
     at::Tensor &topk_indices,
     const at::Tensor &shard_packed,
@@ -1996,12 +2002,13 @@ static at::Tensor resident_sorted_plan_common_(
     void* miss_count_ptr = miss_counts.data_ptr();
     void* target_ptr = target_slots.data_ptr();
     at_npu::native::OpCommand cmd;
-    cmd.Name(Dcp ? "npu_dsa_resident_dcp_plan_" : (QueryMembership
+    cmd.Name(LocalFixed ? "npu_dsa_resident_fixed_plan_" : Dcp ? "npu_dsa_resident_dcp_plan_" : (QueryMembership
         ? "npu_dsa_resident_membership_plan_"
         : (fused_remap
             ? "npu_dsa_resident_sorted_plan_"
             : "npu_dsa_resident_sorted_plan_no_remap_")));
-    auto impl = Dcp ? DcpResidentPlan() :
+    auto impl = LocalFixed ? &resident_fixed_prompt::dsa_resident_sorted_plan_impl :
+        Dcp ? DcpResidentPlan() :
         &resident_membership::dsa_resident_sorted_plan_impl;
     if constexpr (!QueryMembership) {
         const auto& kernels = ResidentKernels();
@@ -2051,7 +2058,7 @@ static at::Tensor resident_sorted_plan_common_(
     return miss_counts;
 }
 
-template <bool QueryMembership>
+template <bool QueryMembership, bool LocalFixed = false>
 at::Tensor npu_dsa_resident_sorted_plan_(
     at::Tensor &topk_indices,
     const at::Tensor &shard_packed,
@@ -2075,7 +2082,7 @@ at::Tensor npu_dsa_resident_sorted_plan_(
     int64_t dummy_state_base,
     int64_t phase, bool circular, int64_t ring_slots)
 {
-    return resident_sorted_plan_common_<QueryMembership>(
+    return resident_sorted_plan_common_<QueryMembership, false, LocalFixed>(
         topk_indices, shard_packed, shard_mapping, shard_counts,
         request_block_table, request_state_indices,
         request_state_generations, state_tokens, state_slots,
@@ -3876,6 +3883,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("configure_dsa_resident_exact_kernels(bool enabled) -> ()",
             &vllm_ascend::configure_dsa_resident_exact_kernels);
 #ifdef VLLM_ASCEND_HAS_DCP_FREE_SLOTS
+    ops.def("dsa_resident_prompt_record_width() -> int",
+            &vllm_ascend::resident_dcp::resident_prompt_record_width);
     ops.def("configure_dsa_resident_dcp_free_slots(bool enabled) -> ()",
             &vllm_ascend::configure_dsa_resident_dcp_free_slots);
 #endif
@@ -4052,6 +4061,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "npu_dsa_resident_membership_union_",
         torch::kPrivateUse1,
         &vllm_ascend::npu_dsa_resident_sharded_union_<true>);
+    ops.def(("npu_dsa_resident_fixed_union_(Tensor(i!) topk_indices, " +
+             resident_union_args + ") -> Tensor(c!)").c_str());
+    ops.impl(
+        "npu_dsa_resident_fixed_union_",
+        torch::kPrivateUse1,
+        &vllm_ascend::npu_dsa_resident_sharded_union_<true, true>);
     ops.def(("npu_dsa_resident_dcp_union_(Tensor(i!) topk_indices, " +
              resident_union_args + ", int dcp_size, int dcp_rank) -> Tensor(c!)").c_str());
     ops.impl("npu_dsa_resident_dcp_union_", torch::kPrivateUse1,
@@ -4079,6 +4094,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "npu_dsa_resident_membership_plan_",
         torch::kPrivateUse1,
         &vllm_ascend::npu_dsa_resident_sorted_plan_<true>);
+    ops.def(("npu_dsa_resident_fixed_plan_" + resident_plan_args + ", int phase=0, bool circular=False, int ring_slots=0) -> Tensor(h!)").c_str());
+    ops.impl(
+        "npu_dsa_resident_fixed_plan_",
+        torch::kPrivateUse1,
+        &vllm_ascend::npu_dsa_resident_sorted_plan_<true, true>);
     ops.def(("npu_dsa_resident_dcp_plan_" + resident_plan_args +
              ", bool fused_remap, Tensor live_origins, Tensor(k!) selected_counts,"
              " int dcp_size, int dcp_rank, int phase=0, bool circular=False, int ring_slots=0) -> Tensor(h!)").c_str());

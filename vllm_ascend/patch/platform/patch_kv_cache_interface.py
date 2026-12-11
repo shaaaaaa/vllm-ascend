@@ -58,6 +58,8 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     dsa_dcp_size: int | None = None
     dsa_model_resident_pool: bool = False
     dsa_latent_blocks_per_bundle: int = 1
+    # Global head-plus-tail prompt budget reserved outside dynamic scratch.
+    dsa_compact_startup_resident_prompt_tokens: int = 0
 
     def max_memory_usage_bytes(self, vllm_config: "VllmConfig") -> int:
         if self.dsa_dcp_size is None:
@@ -201,6 +203,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                         spec.shared_pool_alignment_bytes,
                         spec.dsa_compact_startup_scratch_tokens,
                         spec.dsa_compact_startup_dense_tokens,
+                        spec.dsa_compact_startup_resident_prompt_tokens,
                         spec.dsa_dcp_size,
                     )
                     for spec in specs
@@ -223,6 +226,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             shared_pool_alignment_bytes=specs[0].shared_pool_alignment_bytes,
             dsa_compact_startup_scratch_tokens=specs[0].dsa_compact_startup_scratch_tokens,
             dsa_compact_startup_dense_tokens=specs[0].dsa_compact_startup_dense_tokens,
+            dsa_compact_startup_resident_prompt_tokens=specs[0].dsa_compact_startup_resident_prompt_tokens,
             dsa_dcp_size=specs[0].dsa_dcp_size,
         )
 

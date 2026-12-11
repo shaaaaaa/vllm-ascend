@@ -11,7 +11,9 @@ graph capture. The hot path only invokes custom NPU operators.
 
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
+from typing import NamedTuple
 
+import numpy as np
 import torch
 
 RESIDENT_COUNT_CACHELINE_INTS = 16
@@ -97,6 +99,201 @@ class SortedResidentState:
     dummy_state_base: int
     ring: bool = False
     ring_slots: int = 0
+
+
+def _rank_positions(start: int, end: int, block: int, world: int, rank: int, capacity: int) -> np.ndarray:
+    """Enumerate only this rank's recoverable rows in a block-cyclic global interval."""
+    if start >= end:
+        return np.empty(0, dtype=np.int64)
+    cycles, tails = np.divmod(np.array([start, end], dtype=np.int64), block * world)
+    local_start, local_end = cycles * block + np.clip(tails - rank * block, 0, block)
+    local = np.arange(max(local_start, local_end - capacity), local_end)
+    blocks, offsets = np.divmod(local, block)
+    return (blocks * world + rank) * block + offsets
+
+
+def _packed_destinations(count: int, block_size: int, block_ids: np.ndarray) -> np.ndarray:
+    pages, offsets = np.divmod(np.arange(count), block_size)
+    return block_ids[pages].astype(np.int64, copy=False) * block_size + offsets
+
+
+def prompt_tail_layout(
+    prompt_len: int, frontier: int, window: int, capacity: int, block_size: int,
+    world_size: int, rank: int, block_ids: np.ndarray,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Map recoverable, rank-owned suffix rows to the supplied destination pages."""
+    positions = _rank_positions(
+        max(0, prompt_len - window), min(prompt_len, frontier), block_size, world_size, rank, capacity,
+    )
+    slots = _packed_destinations(len(positions), block_size, block_ids)
+    return tuple(positions.tolist()), tuple(slots.tolist())
+
+
+class FixedPromptRanges(NamedTuple):
+    """Global interval bounds and rank-local slot offsets in native descriptor order."""
+
+    tail_start: int
+    tail_end: int
+    tail_bias: int
+    head_end: int
+    head_bias: int
+
+
+def _rank_prefix_rows(end: int, block: int, world: int, rank: int) -> int:
+    """Number of this rank's rows before the exclusive global end."""
+    cycles, remainder = divmod(end, block * world)
+    return cycles * block + min(block, max(0, remainder - rank * block))
+
+
+def _global_position(local, block: int, world: int, rank: int):
+    page, offset = divmod(local, block)
+    return (page * world + rank) * block + offset
+
+
+@dataclass
+class FixedPromptPlan:
+    """Rank-local geometry; the caller consumes the current page-table view before forward."""
+
+    ranges: FixedPromptRanges
+    num_rows: int
+    tail_local_start: int
+    block_size: int
+    world_size: int
+    rank: int
+    block_ids: np.ndarray
+
+    def token_rows(self) -> tuple[memoryview, memoryview]:
+        """Materialize legacy per-token inputs only for a layerwise/older connector."""
+        head = self.ranges.head_end
+        tail = np.arange(self.tail_local_start, self.tail_local_start + self.num_rows - head, dtype=np.int64)
+        positions = _global_position(tail, self.block_size, self.world_size, self.rank)
+        if head:
+            positions = np.concatenate((np.arange(head, dtype=np.int64), positions))
+        slots = _packed_destinations(self.num_rows, self.block_size, self.block_ids)
+        return memoryview(positions), memoryview(slots)
+
+    def copy_runs(self, chunk_size: int, slot_capacity: int) -> np.ndarray:
+        """Build copy runs after the connector has confirmed source coverage."""
+        head = self.ranges.head_end
+        block = self.block_size
+        pages = self.block_ids[:(self.num_rows + block - 1) // block].tolist()
+        runs = []
+        row = 0
+        while row < self.num_rows:
+            dst_page, dst_offset = divmod(row, block)
+            slot = pages[dst_page] * block + dst_offset
+            if row < head:
+                pos, span = row, head - row
+            else:
+                local = self.tail_local_start + row - head
+                pos, span = local, self.num_rows - row
+                if self.world_size > 1:
+                    local_page, local_offset = divmod(local, block)
+                    pos = (local_page * self.world_size + self.rank) * block + local_offset
+                    span = min(span, block - local_offset)
+            chunk, offset = divmod(pos, chunk_size)
+            count = min(span, block - dst_offset, chunk_size - offset)
+            if slot < 0 or slot + count > slot_capacity:
+                raise ValueError("Prompt prewarm destination slot is outside the latent KV pool")
+            # Keep maximal runs when both physical pages and source rows are adjacent.
+            row += count
+            if runs:
+                last = runs[-1]
+                last_chunk, last_offset, last_slot, last_count = last
+                if chunk == last_chunk and offset == last_offset + last_count and slot == last_slot + last_count:
+                    last[3] += count
+                    continue
+            runs.append([chunk, offset, slot, count])
+        return np.asarray(runs, dtype=np.int64).reshape(-1, 4)
+
+
+def plan_fixed_prompt(
+    prompt_len: int, frontier: int, window: int, block_size: int, world_size: int, rank: int,
+    block_ids: np.ndarray, first_slot: int, *, max_rows: int | None = None,
+) -> FixedPromptPlan:
+    """Resolve head and suffix ownership without enumerating their tokens."""
+    available_end = min(prompt_len, frontier)
+    head_budget = min(window, block_size)
+    head_end = min(available_end, head_budget) if rank == 0 else 0
+    tail_budget = window - head_budget
+    tail_start = max(head_budget, prompt_len - tail_budget)
+    if max_rows is not None:
+        head_end = min(head_end, max_rows)
+        tail_budget = min(tail_budget, max_rows - head_end)
+    local_end = _rank_prefix_rows(available_end, block_size, world_size, rank)
+    local_start = max(_rank_prefix_rows(tail_start, block_size, world_size, rank), local_end - tail_budget)
+    tail_rows = max(0, local_end - local_start)
+    tail_first = tail_end = tail_bias = 0
+    if tail_rows:
+        tail_first = _global_position(local_start, block_size, world_size, rank)
+        tail_end = _global_position(local_end - 1, block_size, world_size, rank) + 1
+        tail_bias = first_slot + head_end - local_start
+    ranges = FixedPromptRanges(tail_first, tail_end, tail_bias, head_end, first_slot if head_end else 0)
+    return FixedPromptPlan(ranges, head_end + tail_rows, local_start, block_size, world_size, rank, block_ids)
+
+
+def fixed_prompt_layout(
+    prompt_len: int, frontier: int, window: int, block_size: int, world_size: int, rank: int,
+    block_ids: np.ndarray, first_slot: int, *, max_rows: int | None = None,
+) -> tuple[memoryview, memoryview, FixedPromptRanges]:
+    plan = plan_fixed_prompt(
+        prompt_len, frontier, window, block_size, world_size, rank, block_ids, first_slot, max_rows=max_rows,
+    )
+    positions, slots = plan.token_rows()
+    return positions, slots, plan.ranges
+
+
+def publish_fixed_prompt(
+    states: tuple[SortedResidentState, ...], state_row: int, generation: int,
+    ranges: FixedPromptRanges,
+) -> None:
+    """Publish copied head/tail intervals to the resident planner on this stream."""
+    # Lanes 1:7 are consumed by the resident planner. Lane 0 belongs to the
+    # independently evictable scratch map, which may still be cold.
+    first = states[0].generations[state_row, 1:7]
+    # Queue publication behind the KV copy without making the worker wait for
+    # that stream. PyTorch's pinned allocator tracks the asynchronous upload.
+    descriptor = torch.tensor(
+        (generation, *ranges), dtype=torch.int64, device="cpu", pin_memory=first.device.type != "cpu",
+    )
+    first.copy_(descriptor, non_blocking=True)
+    for state in states[1:]:
+        state.generations[state_row, 1:7].copy_(first, non_blocking=True)
+
+
+def seed_prompt_tail(
+    states: tuple[SortedResidentState, ...], state_row: int, generation: int, positions: tuple[int, ...],
+) -> None:
+    """Publish sorted membership for already copied KV, before the first planner launch."""
+    tokens = np.asarray(positions, dtype=np.int32)
+    layouts = {}
+    for state in states:
+        shard_count = state.tokens.shape[1]
+        if shard_count not in layouts:
+            # The native planner partitions global positions by token % shards.
+            # A slot stored here is relative to this request's scratch prefix.
+            shards = tokens % shard_count
+            counts = np.bincount(shards, minlength=shard_count).astype(np.int32)
+            shape = (shard_count, int(counts.max()))
+            packed_tokens = np.zeros(shape, dtype=np.int32)
+            packed_slots = np.zeros(shape, dtype=np.int16)
+            for shard, count in enumerate(counts):
+                slots = np.flatnonzero(shards == shard)
+                packed_tokens[shard, :count] = tokens[slots]
+                packed_slots[shard, :count] = slots
+            layouts[shard_count] = tuple(
+                torch.from_numpy(array).to(state.tokens.device, non_blocking=True)
+                for array in (packed_tokens, packed_slots, counts)
+            )
+        new_tokens, new_slots, counts = layouts[shard_count]
+        width = new_tokens.shape[1]
+        state.tokens[state_row, :, :width].copy_(new_tokens)
+        state.slots[state_row, :, :width].copy_(new_slots)
+        state.counts[state_row, :, 0].copy_(counts)
+        if state.ring:
+            # The seeded rows occupy slots [0, len(positions)); the next append starts after them.
+            state.generations[state_row, 7] = len(positions)
+        state.generations[state_row, 0] = generation
 
 
 @dataclass
@@ -327,6 +524,7 @@ def prepare_resident_sharded_union_(
     *,
     mtp: int,
     query_membership: bool = False,
+    fixed_prompt: bool = False,
     dcp: ResidentDcpLayout | None = None,
 ) -> None:
     """Create sorted shards and intersect them with resident state."""
@@ -338,6 +536,8 @@ def prepare_resident_sharded_union_(
                 dcp_size=dcp.world_size,
                 dcp_rank=dcp.rank,
             )
+        elif fixed_prompt:
+            op = torch.ops._C_ascend.npu_dsa_resident_fixed_union_
         elif query_membership:
             op = torch.ops._C_ascend.npu_dsa_resident_membership_union_
         else:
@@ -494,6 +694,7 @@ def prepare_sorted_resident_cache_fused_(
     *,
     block_size: int,
     query_membership: bool = False,
+    fixed_prompt: bool = False,
     dcp: ResidentDcpLayout | None = None,
     on_misses_ready=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -508,6 +709,8 @@ def prepare_sorted_resident_cache_fused_(
                 dcp_size=dcp.world_size,
                 dcp_rank=dcp.rank,
             )
+        elif fixed_prompt:
+            op = torch.ops._C_ascend.npu_dsa_resident_fixed_plan_
         elif query_membership:
             op = torch.ops._C_ascend.npu_dsa_resident_membership_plan_
         else:
