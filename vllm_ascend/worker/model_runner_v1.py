@@ -6116,11 +6116,12 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         self._validate_dsa_compact_startup_policy(kv_cache_config)
         self._validate_sfa_layerwise_connector_cudagraph_mode()
         previous_resident = getattr(getattr(self, "kv_cache_config", None), "dsa_resident_layout", None)
-        kv_cache_config = deepcopy(kv_cache_config)
+        resident = getattr(kv_cache_config, "dsa_resident_layout", None)
+        # The connector has this worker's immutable layout. Keep its page map shared.
+        kv_cache_config = deepcopy(kv_cache_config, {id(resident): resident} if resident is not None else None)
         self.kv_cache_config = kv_cache_config
         slots = getattr(kv_cache_config, "dsa_paired_bank_slots", 0)
         self.ascend_config.indexer_hbm_block_map = paired_bank_indexer_block_map(slots) if slots else None
-        resident = getattr(kv_cache_config, "dsa_resident_layout", None)
         context = self.compilation_config.static_forward_context
         if previous_resident is not None:
             for name, _ in previous_resident.model.latent_pages:
@@ -6129,10 +6130,9 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         if resident is not None:
             for name, _ in resident.model.latent_pages:
                 context[name].impl.model_resident_pool = True
-            # Tiny immutable address coefficients. All replays share this allocation.
+            # Each layer binds a view into the worker's permanent native page map.
             planes = resident.physical_planes[1]
-            coefficients = [field.addresses for fields in planes.values() for field in fields]
-            device_maps = torch.tensor(coefficients, dtype=torch.int64, device=self.device)
+            device_maps = resident.indexer_lookup.on_device(self.device)
             start = 0
             for name, fields in planes.items():
                 attention = name.removesuffix(".indexer.k_cache") + ".attn"

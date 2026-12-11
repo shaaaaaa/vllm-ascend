@@ -28,10 +28,7 @@ def test_indexer_reads_borrowed_pages_on_replay(quantized):
     native_key[key_page] = dense_key
     native_scale[scale_page] = dense_scale
     native_key, native_scale = native_key.npu(), native_scale.npu()
-    equations = [[(1, 5), (3, 5)]]
-    if quantized:
-        equations.append([(2, 7), (5, 7)])
-    coeff = torch.tensor(equations, dtype=torch.int64, device="npu")
+    page_map = torch.stack([key_page, scale_page] if quantized else [key_page]).to(device="npu", dtype=torch.int32)
     table = torch.full((2, 21), -1, dtype=torch.int32, device="npu")[:, :18]
     table.copy_(torch.arange(2, 38, dtype=torch.int32).view(2, 18))
     ends = torch.tensor([1, 2], dtype=torch.int32, device="npu")
@@ -70,7 +67,7 @@ def test_indexer_reads_borrowed_pages_on_replay(quantized):
             slots,
             owners,
             table,
-            coeff,
+            page_map,
         )
         return select(native_key, native_scale, pages), pages
 

@@ -54,17 +54,18 @@ def assert_same_tree(expected: Any, actual: Any, label: str) -> None:
 class CacheBinding:
     caches: tuple[torch.Tensor, ...]
     block_table: torch.Tensor
-    page_coefficients: torch.Tensor | None = None
+    page_map: torch.Tensor | None = None
 
     def physical_pages(self, logical: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        if self.page_coefficients is None:
+        if self.page_map is None:
             pages = (logical,) * len(self.caches)
         else:
-            fields = self.page_coefficients.detach().cpu()
-            if fields.ndim != 3 or fields.shape[0] != len(self.caches) or fields.shape[2] != 2:
-                raise ParityError("Invalid resident indexer page coefficients")
-            parent, child = logical // fields.shape[1], logical % fields.shape[1]
-            pages = tuple(field[child, 0] + parent * field[child, 1] for field in fields)
+            fields = self.page_map
+            if fields.ndim != 2 or fields.shape[0] != len(self.caches):
+                raise ParityError("Invalid resident indexer page map")
+            if bool(((logical < 0) | (logical >= fields.shape[1])).any()):
+                raise ParityError("Logical indexer page exceeds the resident pool")
+            pages = tuple(fields.index_select(1, logical.to(fields.device)).cpu().long().unbind())
         for cache, ids in zip(self.caches, pages, strict=True):
             if cache.ndim != 4 or bool(((ids < 0) | (ids >= cache.shape[0])).any()):
                 raise ParityError("Prefill block table addresses invalid KV storage")

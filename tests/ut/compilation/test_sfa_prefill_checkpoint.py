@@ -408,7 +408,7 @@ def test_checkpoint_maps_key_and_scale_independently(checkpoint):
         torch.arange(20 * 2).to(torch.float16).view(20, 2, 1, 1),
     )
     logical = torch.tensor([[2, 3, 4, -1]])
-    fields = torch.tensor([[[0, 4], [1, 4]], [[0, 8], [3, 8]]])
+    fields = torch.tensor([[0, 1, 4, 5, 8], [0, 3, 8, 11, 16]], dtype=torch.int32)
     source = {"indexer": checkpoint.CacheBinding(caches, logical, fields)}
     snapshot = checkpoint.capture_caches(source)
     values = snapshot["indexer"]["values"]

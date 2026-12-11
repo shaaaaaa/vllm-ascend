@@ -6,12 +6,12 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def _page(logical, equations, WIDTH: tl.constexpr, PLANE: tl.constexpr):
-    block = tl.maximum(logical, 0).to(tl.int32)
-    row = ((PLANE * WIDTH) + block % WIDTH) * 2
-    base = tl.load(equations + row)
-    stride = tl.load(equations + row + 1)
-    return base + (block // WIDTH) * stride
+def _page(logical, page_map, PAGE_COUNT: tl.constexpr, PLANE: tl.constexpr):
+    return tl.load(
+        page_map + PLANE * PAGE_COUNT + logical.to(tl.int32),
+        mask=(logical >= 0) & (logical < PAGE_COUNT),
+        other=-1,
+    )
 
 
 @triton.jit
@@ -24,13 +24,13 @@ def _store_indexer_kv(
     requests,
     logical_table,
     physical_table,
-    equations,
+    page_map,
     num_slots,
     table_size,
     TABLE_COLS: tl.constexpr,
     TABLE_STRIDE: tl.constexpr,
     TABLE_BLOCKS: tl.constexpr,
-    WIDTH: tl.constexpr,
+    PAGE_COUNT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     KEY_DIM: tl.constexpr,
     HAS_SCALE: tl.constexpr,
@@ -43,10 +43,10 @@ def _store_indexer_kv(
         i = program * 128 + tl.arange(0, 128)
         safe = tl.where(i < table_size, i, 0)
         logical = tl.load(logical_table + safe // TABLE_COLS * TABLE_STRIDE + safe % TABLE_COLS)
-        key_block = _page(logical, equations, WIDTH, 0)
+        key_block = _page(logical, page_map, PAGE_COUNT, 0)
         tl.store(physical_table + i, tl.where(logical < 0, logical, key_block), i < table_size)
         if HAS_SCALE:
-            scale_block = _page(logical, equations, WIDTH, 1)
+            scale_block = _page(logical, page_map, PAGE_COUNT, 1)
             tl.store(physical_table + table_size + i, tl.where(logical < 0, logical, scale_block), i < table_size)
     else:
         rows = (program - TABLE_BLOCKS) * 8 + tl.arange(0, 8)
@@ -58,20 +58,22 @@ def _store_indexer_kv(
         safe_slot = tl.where(live, slot, 0)
         block = safe_slot // BLOCK_SIZE
         token = safe_slot % BLOCK_SIZE
-        target = _page(block, equations, WIDTH, 0) * BLOCK_SIZE + token
+        key_page = _page(block, page_map, PAGE_COUNT, 0).to(tl.int64)
+        live = live & (key_page >= 0)
+        target = key_page * BLOCK_SIZE + token
         d = tl.arange(0, KEY_DIM)
         updates = tl.load(keys + safe[:, None] * KEY_STRIDE + d[None, :])
         tl.store(key_cache + target[:, None] * KEY_DIM + d[None, :], updates, live[:, None])
         if HAS_SCALE:
-            target_scale = _page(block, equations, WIDTH, 1) * BLOCK_SIZE + token
+            target_scale = _page(block, page_map, PAGE_COUNT, 1).to(tl.int64) * BLOCK_SIZE + token
             values = tl.load(scales + safe * SCALE_STRIDE)
             tl.store(scale_cache + target_scale, values, live)
 
 
-def write_resident_indexer(keys, scales, cache, scale_cache, slots, requests, table, equations):
+def write_resident_indexer(keys, scales, cache, scale_cache, slots, requests, table, page_map):
     rows = slots.numel()
     batch, cols = table.shape
-    planes, width, _ = equations.shape
+    planes, page_count = page_map.shape
     if keys.numel() != rows * 128 or cache.shape[2:] != (1, 128):
         raise ValueError("Resident indexer scatter requires one 128-element key per input row")
     if (planes == 2) != (scales is not None and scale_cache is not None):
@@ -91,13 +93,13 @@ def write_resident_indexer(keys, scales, cache, scale_cache, slots, requests, ta
         requests if requests is not None else slots,
         table,
         physical,
-        equations,
+        page_map,
         rows,
         table.numel(),
         TABLE_COLS=max(cols, 1),
         TABLE_STRIDE=table.stride(0),
         TABLE_BLOCKS=table_blocks,
-        WIDTH=width,
+        PAGE_COUNT=page_count,
         BLOCK_SIZE=cache.shape[1],
         KEY_DIM=128,
         HAS_SCALE=planes == 2,
