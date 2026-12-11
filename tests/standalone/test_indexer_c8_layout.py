@@ -142,7 +142,9 @@ def test_runner_allocates_mixed_indexers_and_shared_consumers(api, monkeypatch, 
     path = ROOT / "vllm_ascend/worker/model_runner_v1.py"
     cls = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body
                if isinstance(n, ast.ClassDef) and n.name == "NPUModelRunner")
-    names = {"_allocate_kv_cache_tensors", "_reshape_kv_cache_tensors", "_align_memory"}
+    names = {
+        "_allocate_kv_cache_tensors", "_reshape_kv_cache_tensors", "_align_memory", "_validate_shared_resident_layout",
+    }
     methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
     tree = ast.parse("from __future__ import annotations")
     tree.body.append(ast.ClassDef(name="Runner", bases=[], keywords=[], body=methods, decorator_list=[]))
@@ -208,6 +210,15 @@ def test_runner_allocates_mixed_indexers_and_shared_consumers(api, monkeypatch, 
     assert len(bf16) == 1 and bf16[0].dtype == torch.bfloat16
     assert len(c8) == 2 and [t.dtype for t in c8] == [torch.int8, torch.float16]
     if resident is not None:
+        runner.attn_groups = [[group0]]
+        runner._shared_resident_groups = [NS(members=latent_names[1:], block_size=128)]
+        assert c8[0].shape[0] != c8[1].shape[0]
+        runner._validate_shared_resident_layout(views)
+        for plane in range(2):
+            truncated = list(c8)
+            truncated[plane] = truncated[plane][:-1]
+            with pytest.raises(ValueError, match="paired key/scale"):
+                runner._validate_shared_resident_layout({**views, index_names[1]: tuple(truncated)})
         arena = next(iter(views.values()))[0].untyped_storage()
         assert arena.nbytes() == tensors[0].size + (2 * 1024**2 if aligned else 0)
         for owner, names in enumerate((latent_names, index_names)):

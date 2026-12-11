@@ -418,6 +418,7 @@ def runner_api(implementations, kinds):
         ns,
     )
     runner = cls()
+    runner.kv_cache_config = NS(dsa_resident_layout=None)
     runner.vllm_config = NS(
         model_config=NS(hf_text_config=NS(indexer_types=kinds)),
         compilation_config=NS(cudagraph_mode=1),

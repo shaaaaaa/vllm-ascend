@@ -7760,6 +7760,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
 
     def _validate_shared_resident_layout(self, kv_caches) -> None:
         """Qualify the actual layer-local destination tensors before capture."""
+        resident = getattr(self.kv_cache_config, "dsa_resident_layout", None)
         for group in self._shared_resident_groups:
             owners = [ag for ag in self.attn_groups[0] if group.members[0] in ag.layer_names]
             if len(owners) != 1 or not set(group.members).issubset(owners[0].layer_names):
@@ -7772,12 +7773,18 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 indexer = kv_caches.get(indexer_name, ())
                 if (len(indexer) != 2 or indexer[0].dtype != torch.int8
                         or indexer[1].dtype != torch.float16
-                        or indexer[0].ndim != 4
                         or indexer[0].shape[1:] != (group.block_size, 1, 128)
-                        or indexer[1].shape != (*indexer[0].shape[:3], 1)
+                        or indexer[1].shape[1:] != (group.block_size, 1, 1)
                         or indexer[0].device != indexer[1].device
                         or not all(t.is_contiguous() for t in indexer)):
-                    raise ValueError("shared resident C8 producer requires paired key/scale storage")
+                    raise ValueError(f"{indexer_name}: shared resident C8 producer requires paired key/scale storage")
+                pages = (indexer[0].shape[0], indexer[1].shape[0])
+                # The compact pool maps the same logical block to two independent native pages.
+                expected_pages = (pages[0], pages[0]) if resident is None else tuple(
+                    plane.physical_blocks for plane in resident.physical_planes[1][indexer_name]
+                )
+                if pages != expected_pages:
+                    raise ValueError(f"{indexer_name}: paired key/scale page counts {pages}, expected {expected_pages}")
             reference = kv_caches[group.members[0]][:2]
             for name in group.members:
                 caches = kv_caches[name][:2]
