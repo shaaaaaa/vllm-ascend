@@ -324,6 +324,49 @@ def test_only_reserved_pages_change_fixed_tail_generation():
     assert runner._prepare_resident_request_state(**args)[3].item() > initial
 
 
+def test_local_ring_generation_survives_native_graph_transitions(monkeypatch):
+    connector = Mock(spec=["prewarm_fixed_prompt"])
+    connector.prewarm_fixed_prompt.return_value = True
+    runner = methods(
+        "vllm_ascend/worker/model_runner_v1.py", {"_prepare_resident_request_state", "_prewarm_prompt_kv"},
+        dict(vars(resident), cdiv=lambda n, d: (n + d - 1) // d,
+             get_kv_transfer_group=lambda: connector, log_cold_perf_event=Mock()),
+    )()
+    table = methods("vllm_ascend/worker/block_table.py", {"ring_scratch_signature"}, {})()
+    table._ring_signatures = {}
+    table.block_size, table.num_blocks_per_row = 128, [5]
+    table.block_table = NS(np=np.array([[10, 11, 12, 49, 68]], dtype=np.int32))
+    runner.input_batch = NS(block_table=[table], req_ids=["r"], num_reqs=1,
+                            num_prompt_tokens=[65537], num_computed_tokens_cpu=[65536])
+    runner._resident_state_registry = registry.ResidentRequestStateRegistry(1)
+    runner._resident_state_indices = NS(np=np.zeros(1, np.int32), gpu=torch.zeros(1), copy_to_gpu=Mock())
+    runner._resident_state_generations = NS(np=np.zeros(1, np.int64), gpu=torch.zeros(1), copy_to_gpu=Mock())
+    runner._sfa_ring_scratch, runner.dsa_decoder_dcp = True, False
+    runner.dcp_size, runner.dcp_rank = 1, 0
+    runner._resident_scratch_capacity = 384
+    runner._fixed_prompt_start_block, runner._fixed_prompt_blocks = 3, 2
+    runner._prompt_prewarm_tokens = 256
+    runner._prompt_prewarm_states = (resident.allocate_sorted_resident_state(1, 1, 1, device=torch.device("cpu")),)
+    runner._prompt_prewarm_attempted = {}
+    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.prompt_tail_prewarm",
+                        NS(non_dcp_prompt_tail_frontiers=lambda *args: {"r": 65536}))
+
+    def generation(frontier):
+        result = runner._prepare_resident_request_state(
+            num_reqs=1, num_reqs_padded=1, is_dummy=False, remap_frontiers=frontier,
+        )[3].item()
+        runner._prewarm_prompt_kv(None, None, None)
+        return result
+
+    snapshots = [generation(frontier) for frontier in (None, (65536,), None, (65536,))]
+    connector.prewarm_fixed_prompt.assert_called_once()
+    assert snapshots == [snapshots[0]] * 4
+    table.block_table.np[0, 4] = 69
+    table._ring_signatures.clear()  # BlockTable.add_row invalidates a replaced row.
+    assert generation(None) > snapshots[0]
+    assert connector.prewarm_fixed_prompt.call_count == 2
+
+
 @pytest.fixture
 def api():
     ns = dict(vars(resident), np=np, HAS_TRITON=False, envs=NS(VLLM_ASCEND_MTP_DRAFT_DEBUG=False))

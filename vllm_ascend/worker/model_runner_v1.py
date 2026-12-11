@@ -1237,9 +1237,10 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     continue
                 eligible_rows.append(row)
                 eligible_request_ids.append(request_ids[row])
-                if getattr(self, "_sfa_ring_scratch", False) and remap_frontier:
+                if getattr(self, "_sfa_ring_scratch", False):
                     signatures.append(block_table.ring_scratch_signature(
-                        row, scratch_blocks, request_ids[row], signature_blocks
+                        row, scratch_blocks, request_ids[row], signature_blocks,
+                        require_contiguous=remap_frontier is not None,
                     ))
                 else:
                     signatures.append(block_table.block_table.np[row, :signature_blocks].tobytes())

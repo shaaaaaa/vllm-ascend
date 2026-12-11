@@ -52,6 +52,7 @@ def test_ring_signature_tracks_row_replacement_and_survives_tail_append():
     assert table.ring_scratch_signature(0, 3, "restarted") == original
     table.block_table.np[0, 2] = 15
     table.commit_block_table(2, force=True)
+    assert table.ring_scratch_signature(0, 3, "restarted", require_contiguous=False) == (11, 12, 15)
     with pytest.raises(RuntimeError, match="fragmented"):
         table.ring_scratch_signature(0, 3, "restarted")
     table.clear()

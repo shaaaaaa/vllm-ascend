@@ -90,6 +90,8 @@ def handoff():
     )
     impl = SimpleNamespace(
         dsa_cp_decoder=False,
+        resident_indexer_map=None,
+        model_resident_pool=False,
         _staged_sfa_capture_state=state,
         _staged_sfa_bridge_buffers=bridge,
         _cross_layer_kv_cache=Mock(return_value=(state.runtime[1], None, False)),

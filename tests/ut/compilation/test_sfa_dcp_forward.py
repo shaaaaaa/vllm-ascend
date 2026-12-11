@@ -332,15 +332,17 @@ def test_native_dcp_mixed_rows_reuse_one_shared_plan_and_copy_each_layer(monkeyp
     triton_ops = ModuleType("vllm_ascend.ops.triton.sfa_dcp")
     triton_ops.prepare_sfa_dcp_topk, triton_ops.execute_sfa_dcp = prepare, attend
     monkeypatch.setitem(sys.modules, triton_ops.__name__, triton_ops)
+    miss_observer = Mock()
     namespace = {
         "pack_decode_lanes": geometry.pack_decode_lanes,
         "wait_for_kv_layer_from_connector": wait,
         "get_dcp_group": lambda: object(),
+        "get_forward_context": lambda: SimpleNamespace(sfa_native_misses=miss_observer),
     }
     plan = extract(SFA, "_plan_native_dcp_topk", namespace)
     forward = extract(SFA, "_execute_native_dcp_attention", namespace)
     impl = SimpleNamespace(
-        shared_resident_plan=object(), skip_topk=False, block_size=128,
+        shared_resident_plan=object(), skip_topk=False, _dummy_shared_kv=False, block_size=128,
         decode_threshold=2, scale=0.25, _prepare_sorted_resident_sparse_cache=planner,
     )
     impl._plan_native_dcp_topk = lambda *args: plan(impl, *args)
@@ -350,6 +352,7 @@ def test_native_dcp_mixed_rows_reuse_one_shared_plan_and_copy_each_layer(monkeyp
     forward(impl, "consumer", query, None, (), raw, metadata, dcp)
     assert raw.equal(snapshot)
     assert trace == ["prepare", "plan", "load:producer", "attention", "load:consumer", "attention"]
+    assert [call.args[0] for call in miss_observer.observe_native.call_args_list] == ["producer", "consumer"]
 
 
 @pytest.mark.parametrize("schedule", ["ordinary", "adjacent", "gated_adjacent", "from_indexer", "gated_from_indexer"])

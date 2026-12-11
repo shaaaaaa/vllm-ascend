@@ -83,7 +83,7 @@ class BlockTable:
         self.block_table = self._make_buffer(max_num_reqs * duplicate_size, logical_table_size, dtype=torch.int32)
         self._block_table_dirty = True
         self.num_blocks_per_row = np.zeros(max_num_reqs, dtype=np.int32)
-        self._ring_signatures: dict[int, tuple[int, ...]] = {}
+        self._ring_signatures: dict[int, tuple[int, tuple[int, ...], bool]] = {}
         self.slot_mapping = self._make_buffer(
             self.max_num_batched_tokens + 2 * self.pcp_world_size * self.max_num_reqs, dtype=torch.int32
         )
@@ -228,21 +228,25 @@ class BlockTable:
 
     def ring_scratch_signature(
         self, row: int, blocks: int, request_id: str, resident_blocks: int | None = None,
+        *, require_contiguous: bool = True,
     ) -> tuple[int, ...]:
-        # Fixed pages participate in generation changes but need not be consecutive.
+        """Identify the same resident pages across native and graph execution."""
         resident_blocks = blocks if resident_blocks is None else resident_blocks
-        signature = self._ring_signatures.get(row)
-        if signature is None or len(signature) != resident_blocks:
+        cached = self._ring_signatures.get(row)
+        if cached is None or cached[0] != blocks or len(cached[1]) != resident_blocks:
             signature = tuple(map(int, self.block_table.np[row, :resident_blocks]))
-            if (
-                self.num_blocks_per_row[row] < resident_blocks
-                or not signature
-                or signature[0] <= 0
-                or signature[:blocks] != tuple(range(signature[0], signature[0] + blocks))
-            ):
-                raise RuntimeError(f"Circular KV scratch is fragmented for request {request_id}")
-            # append_row only writes after the complete, validated prefix.
-            self._ring_signatures[row] = signature
+            complete = self.num_blocks_per_row[row] >= resident_blocks
+            contiguous = (
+                complete and bool(signature) and signature[0] > 0
+                and signature[:blocks] == tuple(range(signature[0], signature[0] + blocks))
+            )
+            cached = blocks, signature, contiguous
+            # Appending pages cannot change an already materialized prefix.
+            if complete:
+                self._ring_signatures[row] = cached
+        _, signature, contiguous = cached
+        if require_contiguous and not contiguous:
+            raise RuntimeError(f"Circular KV scratch is fragmented for request {request_id}")
         return signature
 
     def _convert_physical_to_logical_blocks(self, physical_blocks: np.ndarray) -> np.ndarray:
