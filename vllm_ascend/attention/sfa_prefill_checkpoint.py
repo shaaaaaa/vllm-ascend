@@ -55,17 +55,29 @@ class CacheBinding:
     caches: tuple[torch.Tensor, ...]
     block_table: torch.Tensor
     page_map: torch.Tensor | None = None
+    logical_page_count: int = 0
 
     def physical_pages(self, logical: torch.Tensor) -> tuple[torch.Tensor, ...]:
         if self.page_map is None:
             pages = (logical,) * len(self.caches)
         else:
             fields = self.page_map
-            if fields.ndim != 2 or fields.shape[0] != len(self.caches):
+            if fields.ndim not in (2, 3) or fields.shape[0] != len(self.caches):
                 raise ParityError("Invalid resident indexer page map")
-            if bool(((logical < 0) | (logical >= fields.shape[1])).any()):
+            page_count = self.logical_page_count if fields.ndim == 3 else fields.shape[1]
+            if bool(((logical < 0) | (logical >= page_count)).any()):
                 raise ParityError("Logical indexer page exceeds the resident pool")
-            pages = tuple(fields.index_select(1, logical.to(fields.device)).cpu().long().unbind())
+            if fields.ndim == 3:
+                width = fields.shape[1]
+                if not width or fields.shape[2] != 2 or page_count % width:
+                    raise ParityError("Invalid resident indexer bundle template")
+                logical_cpu = logical.cpu()
+                parent, child = logical_cpu // width, logical_cpu % width
+                entry = fields.cpu().index_select(1, child)
+                native = entry[:, :, 0] + parent * entry[:, :, 1]
+            else:
+                native = fields.index_select(1, logical.to(fields.device)).cpu()
+            pages = tuple(native.long().unbind())
         for cache, ids in zip(self.caches, pages, strict=True):
             if cache.ndim != 4 or bool(((ids < 0) | (ids >= cache.shape[0])).any()):
                 raise ParityError("Prefill block table addresses invalid KV storage")

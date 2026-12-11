@@ -9,8 +9,9 @@ pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="requires a
 
 
 @pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("compact", [True, False])
 @torch.inference_mode()
-def test_indexer_reads_borrowed_pages_on_replay(quantized):
+def test_indexer_reads_borrowed_pages_on_replay(quantized, compact):
     from vllm_ascend.ops.triton.spec_decode.resident_indexer import write_resident_indexer
     from vllm_ascend.utils import enable_custom_op
 
@@ -19,16 +20,20 @@ def test_indexer_reads_borrowed_pages_on_replay(quantized):
     gen = torch.Generator().manual_seed(19)
     key_dtype = torch.int8 if quantized else torch.bfloat16
     logical = torch.arange(38)
-    key_page = logical // 2 * 5 + 1 + 2 * (logical % 2)
-    scale_page = logical // 2 * 7 + 2 + 3 * (logical % 2)
+    # The two child pages come from donor slices with different parent strides.
+    template = torch.tensor([[(1, 5), (3, 10)], [(2, 7), (5, 14)]], dtype=torch.int64)
+    key_page, scale_page = template[:, logical % 2, 0] + logical // 2 * template[:, logical % 2, 1]
     dense_key = torch.randint(-8, 9, (38, 128, 1, 128), generator=gen).to(key_dtype)
     dense_scale = (0.5 + torch.rand(38, 128, 1, 1, generator=gen)).half()
-    native_key = torch.zeros(95, 128, 1, 128, dtype=key_dtype)
-    native_scale = torch.zeros(133, 128, 1, 1, dtype=torch.float16)
+    native_key = torch.zeros(int(key_page.max()) + 1, 128, 1, 128, dtype=key_dtype)
+    native_scale = torch.zeros(int(scale_page.max()) + 1, 128, 1, 1, dtype=torch.float16)
     native_key[key_page] = dense_key
     native_scale[scale_page] = dense_scale
     native_key, native_scale = native_key.npu(), native_scale.npu()
-    page_map = torch.stack([key_page, scale_page] if quantized else [key_page]).to(device="npu", dtype=torch.int32)
+    if compact:
+        page_map = template[:1 + quantized].npu()
+    else:
+        page_map = torch.stack([key_page, scale_page] if quantized else [key_page]).to(device="npu", dtype=torch.int32)
     table = torch.full((2, 21), -1, dtype=torch.int32, device="npu")[:, :18]
     table.copy_(torch.arange(2, 38, dtype=torch.int32).view(2, 18))
     ends = torch.tensor([1, 2], dtype=torch.int32, device="npu")
@@ -68,6 +73,7 @@ def test_indexer_reads_borrowed_pages_on_replay(quantized):
             owners,
             table,
             page_map,
+            logical.numel(),
         )
         return select(native_key, native_scale, pages), pages
 

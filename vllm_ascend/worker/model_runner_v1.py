@@ -6127,17 +6127,20 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             for name, _ in previous_resident.model.latent_pages:
                 context[name].impl.model_resident_pool = False
                 context[name].impl.resident_indexer_map = None
+                context[name].impl.resident_indexer_page_count = 0
         if resident is not None:
             for name, _ in resident.model.latent_pages:
                 context[name].impl.model_resident_pool = True
-            # Each layer binds a view into the worker's permanent native page map.
+            # All layers share one bundle template. The logical bound includes parent zero.
             planes = resident.physical_planes[1]
             device_maps = resident.indexer_lookup.on_device(self.device)
+            logical_pages = (resident.capacity_bundles + 1) * resident.indexer_blocks_per_bundle
             start = 0
             for name, fields in planes.items():
                 attention = name.removesuffix(".indexer.k_cache") + ".attn"
                 impl = context[attention].impl
                 impl.resident_indexer_map = device_maps[start:start + len(fields)]
+                impl.resident_indexer_page_count = logical_pages
                 start += len(fields)
         self._mamba_copy_bufs = None
         self.may_add_encoder_only_layers_to_kv_cache_config()

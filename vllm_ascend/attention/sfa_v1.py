@@ -2280,6 +2280,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.layer_name = kwargs.get("layer_name")
         self.model_resident_pool = False
         self.resident_indexer_map = None
+        self.resident_indexer_page_count = 0
         if self._layerwise_prefill_p_node:
             self._layerwise_prefill_mtp = bool(
                 speculative_config is not None and speculative_config.method in ("mtp", "deepseek_mtp")
@@ -4087,6 +4088,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 row_req_indices,
                 indexer_block_table,
                 resident_indexer_map,
+                self.resident_indexer_page_count,
             )
         elif self.has_indexer:
             if self.use_sparse_c8_indexer:
@@ -5468,6 +5470,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     None,
                     attn_metadata.indexer_block_table,
                     self.resident_indexer_map,
+                    self.resident_indexer_page_count,
                 )
             else:
                 key_slots = index_slots

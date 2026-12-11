@@ -297,6 +297,7 @@ def test_actual_sfa_cache_binding_preserves_groups_and_excludes_capture_dummy_st
     impl.has_indexer = has_indexer
     impl.use_sparse_c8_indexer = c8
     impl.resident_indexer_map = None
+    impl.resident_indexer_page_count = 0
     impl.dsa_offload_unbundle = True
     impl._sorted_resident_state = SimpleNamespace(
         dummy_state_base=1,
@@ -402,14 +403,20 @@ def test_c8_prefill_checkpoint_roundtrip_preserves_key_and_scale_bits(checkpoint
     assert not destination["indexer"].caches[1][0].any()
 
 
-def test_checkpoint_maps_key_and_scale_independently(checkpoint):
+@pytest.mark.parametrize("compact", [False, True])
+def test_checkpoint_maps_key_and_scale_independently(checkpoint, compact):
     caches = (
         torch.arange(12 * 2 * 128).to(torch.int8).view(12, 2, 1, 128),
         torch.arange(20 * 2).to(torch.float16).view(20, 2, 1, 1),
     )
     logical = torch.tensor([[2, 3, 4, -1]])
-    fields = torch.tensor([[0, 1, 4, 5, 8], [0, 3, 8, 11, 16]], dtype=torch.int32)
-    source = {"indexer": checkpoint.CacheBinding(caches, logical, fields)}
+    if compact:
+        fields = torch.tensor([[[0, 4], [1, 4]], [[0, 8], [3, 8]]])
+    else:
+        fields = torch.tensor([[0, 1, 4, 5, 8, 9], [0, 3, 8, 11, 16, 19]], dtype=torch.int32)
+    source = {"indexer": checkpoint.CacheBinding(caches, logical, fields, 6)}
+    with pytest.raises(checkpoint.ParityError, match="exceeds the resident pool"):
+        source["indexer"].physical_pages(torch.tensor([6]))
     snapshot = checkpoint.capture_caches(source)
     values = snapshot["indexer"]["values"]
     assert torch.equal(values[0], caches[0][[4, 5, 8]])
