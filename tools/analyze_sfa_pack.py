@@ -11,6 +11,8 @@ Full MindStudio traces and cut_decode_trace.py windows are both accepted.
 Viewer times are relative to the first timestamp, regardless of event order.
 """
 
+from __future__ import annotations
+
 import argparse
 import gzip
 import io
@@ -93,6 +95,15 @@ def read_packs(paths, bounds):
                 )
 
 
+def worker_pid(path, pid):
+    worker = re.search(r"_rank\d+_(\d+)_\d+_ascend_pt$", path.name)
+    if worker:
+        if pid is not None and pid != int(worker[1]):
+            raise ValueError("The worker directory and trace/requested PID differ")
+        return int(worker[1])
+    return pid
+
+
 def pack_files(path, pid):
     if path.is_file():
         match = PACK_NAME.fullmatch(path.name)
@@ -102,11 +113,7 @@ def pack_files(path, pid):
     if not path.is_dir():
         raise ValueError(f"Pack path does not exist: {path}")
     if path.name.endswith("_ascend_pt"):
-        worker = re.search(r"_rank\d+_(\d+)_\d+_ascend_pt$", path.name)
-        if worker:
-            if pid is not None and pid != int(worker[1]):
-                raise ValueError("The worker directory and trace/requested PID differ")
-            pid = int(worker[1])
+        pid = worker_pid(path, pid)
         path = path.parent
     paths = sorted(path.glob(f"sfa-pack-tp*-{pid if pid is not None else '*'}-*.bin"))
     ranks = {m.groups() for f in paths if (m := PACK_NAME.fullmatch(f.name))}
@@ -132,7 +139,7 @@ def viewer_ns(value):
 
 @dataclass
 class Task:
-    __slots__ = ("start", "end", "name", "kind", "lane", "ident", "conn", "partial", "event_id")
+    __slots__ = ("start", "end", "name", "kind", "lane", "ident", "conn", "partial", "event_id", "nbytes")
     start: int
     end: int
     name: str
@@ -142,6 +149,16 @@ class Task:
     conn: str
     partial: bool
     event_id: object
+    nbytes: int | None
+
+
+def dma_bytes(args):
+    """Only accept explicit byte counts. A task count or a duration is not a size."""
+    for key in ("Size(Bytes)", "size(Byte)", "Size(Byte)", "Bytes", "bytes", "Copy Size", "copy_size"):
+        value = args.get(key)
+        if value is not None and str(value).isdigit() and int(value) > 0:
+            return int(value)
+    return None
 
 
 class JsonReader:
@@ -294,7 +311,10 @@ def scan_events(events, bounds, offset, *, clock_only=False):
         event_id = args.get("Event Id")
         if event_id in (-1, "-1", 4294967295, "4294967295"):
             event_id = None
-        track.append(Task(a, b, sys.intern(name), sys.intern(kind or api), lane, ident, conn, partial, event_id))
+        nbytes = dma_bytes(args) if kind in DMA else None
+        track.append(
+            Task(a, b, sys.intern(name), sys.intern(kind or api), lane, ident, conn, partial, event_id, nbytes)
+        )
     if len(pids) > 1:
         raise ValueError("Expected a single-rank trace")
     return (minimum, maximum), next(iter(pids), None), hw, hosts
