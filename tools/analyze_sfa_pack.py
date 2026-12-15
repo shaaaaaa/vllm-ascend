@@ -30,6 +30,7 @@ from zipfile import BadZipFile, ZipFile
 
 HEADER, THREAD = Struct("<16q"), Struct("<5q")
 PACK_NAME = re.compile(r"sfa-pack-tp(\d+)-(\d+)-\d+\.bin$")
+ANSI_COLOR = re.compile(r"\x1b\[[\d;]*m")
 DMA = {"PCIE_DMA_SQE", "SDMA_SQE", "MEMCPY_ASYNC", "MEMCPY_SQE", "MEMCPY_BATCH_ASYNC"}
 MS = 1_000_000  # times below are integer nanoseconds
 
@@ -139,7 +140,7 @@ def viewer_ns(value):
 
 @dataclass
 class Task:
-    __slots__ = ("start", "end", "name", "kind", "lane", "ident", "conn", "partial", "event_id", "nbytes")
+    __slots__ = ("start", "end", "name", "kind", "lane", "ident", "conn", "partial", "event_id", "nbytes", "model")
     start: int
     end: int
     name: str
@@ -150,6 +151,7 @@ class Task:
     partial: bool
     event_id: object
     nbytes: int | None
+    model: object
 
 
 def dma_bytes(args):
@@ -313,7 +315,19 @@ def scan_events(events, bounds, offset, *, clock_only=False):
             event_id = None
         nbytes = dma_bytes(args) if kind in DMA else None
         track.append(
-            Task(a, b, sys.intern(name), sys.intern(kind or api), lane, ident, conn, partial, event_id, nbytes)
+            Task(
+                a,
+                b,
+                sys.intern(name),
+                sys.intern(kind or api),
+                lane,
+                ident,
+                conn,
+                partial,
+                event_id,
+                nbytes,
+                args.get("Model Id"),
+            )
         )
     if len(pids) > 1:
         raise ValueError("Expected a single-rank trace")

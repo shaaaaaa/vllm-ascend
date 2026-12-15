@@ -196,3 +196,45 @@ def test_mixed_or_cut_graph_has_no_spurious_layer_numbers(tmp_path):
     with pytest.raises(subprocess.CalledProcessError) as error:
         run(worker)
     assert "No complete 78-layer" in error.value.stderr
+
+
+def test_reused_connection_missing_sfa_does_not_drop_other_replays(tmp_path):
+    worker, _ = capture(tmp_path)
+    path = worker / "ASCEND_PROFILER_OUTPUT" / "trace_view.json"
+    changed = []
+    for e in json.loads(path.read_text())["traceEvents"]:
+        if e.get("tid") == 95:
+            args = e["args"]
+            layer = (e["ts"] - START) % 300_000 // STEP
+            if args["connection_id"] == 1 and layer == 10 and e["name"].startswith("SparseFlash"):
+                continue
+            args.update({"connection_id": 1, "Model Id": 46, "Task Id": layer * 100 + 5})
+        changed.append(e)
+    path.write_text(json.dumps(changed), encoding="utf8")
+    report = run(worker)
+    assert "replays=2 partial=1" in report
+    assert "[FIFO] complete=114" in report
+    assert row(report, "10:idx")[1] == "1"
+    assert row(report, "14:idx")[1] == "2"
+    assert row(report, "77:C")[1] == "2"
+    assert "[paired] 37 same-miss groups" in report
+    assert "DMA/sfa_copy=10.91x" in report
+
+
+def test_rotated_log_still_bounds_complete_dma_bytes(tmp_path):
+    worker, _ = capture(tmp_path)
+    (tmp_path / "tp4_dp4_logs" / "D_dp0_port7920.log").write_text("other capture")
+    report = run(worker, "--active-totals", "2", str(2 * 78 * ROWS), str(29 * 4096 * 78), "15")
+    assert "[FIFO bounds] nonempty_forwards=2 empty_or_unmatched=0" in report
+    assert "GB/s=8.35" in report
+    assert row(report, "3:A")[11] == "-"
+
+
+def test_colored_log_duplicate_lines(tmp_path):
+    worker, _ = capture(tmp_path)
+    path = tmp_path / "tp4_dp4_logs" / "D_dp0_port7920.log"
+    log = path.read_text().replace("pid=321", "pid=\x1b[1;31m321\x1b[0m")
+    path.write_text(log + "\n" + log)
+    report = run(worker, "--requests", "15")
+    assert "[selection] 1 replays" in report
+    assert "[log] worker forwards=2" in report

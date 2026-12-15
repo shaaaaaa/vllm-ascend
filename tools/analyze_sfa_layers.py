@@ -33,7 +33,7 @@ MS = pack.MS
 @dataclass
 class Layer:
     index: int
-    sfa: pack.Task
+    sfa: pack.Task | None
     norm: int | None
     wall: int | None = None
     wait: int | None = None
@@ -64,6 +64,14 @@ class Replay:
     requests: int | None = None
     misses: int | None = None
 
+    @property
+    def start(self):
+        return next(r.sfa.start for r in self.layers if r.sfa is not None)
+
+    @property
+    def end(self):
+        return next(r.sfa.end for r in reversed(self.layers) if r.sfa is not None)
+
 
 def layer_events(index, before, sfa):
     # The last AddRmsNorm before the QKV prolog belongs to this layer, the
@@ -84,47 +92,83 @@ def layer_events(index, before, sfa):
     return row
 
 
+def graph_runs(tasks):
+    """Split on captured SFA task IDs. A connection ID can span many replays."""
+    anchors = [i for i, t in enumerate(tasks) if "sparseflashattention" in t.name.lower()]
+    templates = defaultdict(set)
+    for i in anchors:
+        t = tasks[i]
+        if str(t.ident).isdigit():
+            templates[t.model].add(int(t.ident))
+    indices = {
+        model: {task: j for j, task in enumerate(sorted(ids))} for model, ids in templates.items() if len(ids) == LAYERS
+    }
+    # A recorded graph may end early or lose some instructions. Keep the
+    # model layer IDs of surviving kernels rather than renumbering the suffix.
+    runs = []
+    current = []
+    prior = None
+    for pos in anchors:
+        t = tasks[pos]
+        idx = indices.get(t.model, {}).get(int(t.ident)) if str(t.ident).isdigit() else None
+        if current and (
+            prior.model != t.model
+            or (idx is not None and idx <= current[-1][0])
+            or (idx is None and (prior.conn != t.conn or len(current) == LAYERS))
+        ):
+            runs.append(current)
+            current = []
+        current.append((idx if idx is not None else len(current), pos))
+        prior = t
+    if current:
+        runs.append(current)
+    left = 0
+    for k, run in enumerate(runs):
+        right = runs[k + 1][0][1] if k + 1 < len(runs) else len(tasks)
+        # Ignore standalone MTP and unidentifiable fragments.
+        if len(run) == LAYERS or (len(run) > 1 and tasks[run[0][1]].model in indices):
+            yield left, run, right
+        left = run[-1][1] + 1
+
+
 def replays(hw):
-    """Recover model layer numbers from SFA order on each replay's main stream."""
     result = []
     for track in hw.values():
         if not any("sparseflashattention" in t.name.lower() for t in track):
             continue
-        submissions = defaultdict(list)
-        for t in pack.merge_polls(track):
-            submissions[t.conn].append(t)
-        for tasks in submissions.values():
-            anchors = [i for i, t in enumerate(tasks) if "sparseflashattention" in t.name.lower()]
-            if not anchors or len(anchors) % LAYERS:
+        tasks = pack.merge_polls(track)
+        for prev, anchors, right in graph_runs(tasks):
+            rows = [Layer(i, None, None) for i in range(LAYERS)]
+            last = -1
+            for i, end in anchors:
+                if not tasks[end].partial:
+                    if i == last + 1:
+                        row = layer_events(i, tasks[prev:end], tasks[end])
+                        if row is not None:
+                            rows[i] = row
+                    else:
+                        rows[i].sfa = tasks[end]
+                prev, last = end + 1, i
+            if not any(r.span is not None or r.wait is not None for r in rows):
                 continue
-            prev = 0
-            for pos in range(0, len(anchors), LAYERS):
-                rows = []
-                for i, end in enumerate(anchors[pos : pos + LAYERS]):
-                    rows.append(layer_events(i, tasks[prev:end], tasks[end]))
-                    prev = end + 1
-                if any(r is None or r.sfa.partial for r in rows):
-                    continue
-                if not any(r.span is not None or r.wait is not None for r in rows):
-                    continue
-                for r, nxt in zip(rows, rows[1:]):
-                    if r.norm is not None and nxt.norm is not None:
-                        r.wall = nxt.norm - r.norm
-                # The final norm closes the last block and starts the output head.
-                tail = next((t for t in tasks[prev:] if t.name.lower().startswith("muls_")), None)
-                if tail and rows[-1].norm is not None:
-                    final = next(
-                        (
-                            t
-                            for t in tasks[prev:]
-                            if t.start >= tail.end and t.name.lower().startswith(("addrmsnorm", "rmsnorm"))
-                        ),
-                        None,
-                    )
-                    if final:
-                        rows[-1].wall = final.start - rows[-1].norm
-                result.append(Replay(rows))
-    return sorted(result, key=lambda r: r.layers[0].sfa.start)
+            for r, nxt in zip(rows, rows[1:]):
+                if r.norm is not None and nxt.norm is not None:
+                    r.wall = nxt.norm - r.norm
+            # The final norm closes the last block and starts the output head.
+            tail = next((t for t in tasks[prev:right] if t.name.lower().startswith("muls_")), None)
+            if tail and rows[-1].norm is not None:
+                final = next(
+                    (
+                        t
+                        for t in tasks[prev:right]
+                        if t.start >= tail.end and t.name.lower().startswith(("addrmsnorm", "rmsnorm"))
+                    ),
+                    None,
+                )
+                if final:
+                    rows[-1].wall = final.start - rows[-1].norm
+            result.append(Replay(rows))
+    return sorted(result, key=lambda rep: rep.start)
 
 
 def device_batches(hw, hosts):
@@ -164,6 +208,8 @@ def bind_dma(rounds, batches):
         for i in GROUPS:
             # The previous C has already consumed its KV. This group's C must
             # consume its own KV before its SFA. No next producer in this window.
+            if any(rows[j].sfa is None for j in (i - 1, i + 1, i + 2, i + 3)):
+                continue
             a = bisect_left(starts, rows[i - 1].sfa.end)
             b = bisect_left(starts, rows[i + 3].sfa.start)
             triple = batches[a:b]
@@ -188,7 +234,7 @@ def bind_dma(rounds, batches):
 def bind_packs(rounds, files, bounds):
     # Match by epoch within the device replay and by model layer. Profiler clock
     # conversion can move an ACL call outside its native microsecond brackets.
-    starts = [rep.layers[0].sfa.start for rep in rounds]
+    starts = [rep.start for rep in rounds]
     groups = defaultdict(list)
     for p in pack.read_packs(files, bounds):
         groups[p.group].append(p)
@@ -204,7 +250,7 @@ def bind_packs(rounds, files, bounds):
         if k < 0:
             continue
         layers = rounds[k].layers
-        if group[-1].api0 >= layers[-1].sfa.start:
+        if group[-1].api0 >= rounds[k].end:
             continue
         for p in group:
             r = layers[p.layer]
@@ -222,21 +268,26 @@ def read_totals(log, pid):
     results = {}
     with log.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
-            if f"pid={pid})" not in line or "[SFA_MISS]" not in line:
+            if "[SFA_MISS]" not in line:
+                continue
+            line = pack.ANSI_COLOR.sub("", line)
+            if f"pid={pid})" not in line:
                 continue
             fields = dict(word.split("=", 1) for word in line.partition("[SFA_MISS]")[2].split() if "=" in word)
             if fields.get("dcp_size") != "1":
                 continue
             f, count, total = (int(fields[key]) for key in ("forward", "miss_topk", "total_topk"))
             requests, extra = divmod(total, LAYERS * TOPK_PER_REQUEST)
+            if results.get(f) == (requests, count):
+                continue
             if extra or not requests or f in results or count > total:
+                print(f"[log] inconsistent or repeated forward {f}, skips positional matching")
                 return {}
             results[f] = (requests, count)
     return results
 
 
-def bind_counts(rounds, log, pid, miss_files, bounds):
-    totals = read_totals(log, pid)
+def bind_counts(rounds, totals, miss_files, bounds):
     details = []
     for path in miss_files:
         with path.open(encoding="utf-8") as stream:
@@ -246,9 +297,7 @@ def bind_counts(rounds, log, pid, miss_files, bounds):
                     details.append(d)
     if details:
         details.sort(key=lambda d: d["submit_ns"])
-        if len(details) != len(rounds) or any(
-            d["submit_ns"] > rep.layers[0].sfa.start + SKEW_NS for rep, d in zip(rounds, details)
-        ):
+        if len(details) != len(rounds) or any(d["submit_ns"] > rep.start + SKEW_NS for rep, d in zip(rounds, details)):
             print(f"[miss] {len(details)} JSONL records vs {len(rounds)} replays, alignment skipped")
         else:
             for rep, d in zip(rounds, details):
@@ -262,7 +311,7 @@ def bind_counts(rounds, log, pid, miss_files, bounds):
             if rep.forward is not None and (rep.forward, rep.requests, rep.misses) != (f, n, count):
                 raise ValueError(f"Log and per-layer JSONL disagree at forward {f}")
             rep.forward, rep.requests, rep.misses = f, n, count
-    elif log:
+    elif totals:
         print(f"[log] {len(totals)} forwards vs {len(rounds)} device replays, per-forward log alignment skipped")
 
 
@@ -328,6 +377,77 @@ def limits(rounds):
         )
 
 
+def report_fifo(batches, totals, active_totals):
+    """Use every complete KV burst, independent of device graph reconstruction."""
+    spans = busy = 0
+    for tasks, _ in batches:
+        intervals = pack.union((t.start, t.end) for t in tasks)
+        if intervals:
+            spans += intervals[-1][1] - intervals[0][0]
+            busy += pack.duration(intervals)
+    if not spans:
+        return
+    print(
+        f"[FIFO] complete={len(batches)} sum_move_ms={pack.ms(spans)} busy_ms={pack.ms(busy)} "
+        f"gap_ms={pack.ms(spans - busy)} (entire capture)"
+    )
+    if all(t.nbytes for tasks, _ in batches for t in tasks):
+        size = sum(t.nbytes for tasks, _ in batches for t in tasks)
+        print(f"[FIFO] measured={size} bytes, GB/s={size / spans:.3f} busyGB/s={size / busy:.3f}")
+        return
+    active = [(n, m) for n, m in totals.values() if m]
+    if active and sorted(totals) == list(range(1, len(totals) + 1)):
+        observed = (
+            len(active),
+            sum(m for _, m in active),
+            sum(n for n, _ in active) * LAYERS * TOPK_PER_REQUEST,
+            max(n for n, _ in active),
+        )
+        if active_totals and tuple(active_totals) != observed:
+            print("[FIFO] server log differs from supplied totals, skipping bounds")
+            return
+        active_totals = observed
+    if not active_totals:
+        return
+    forwards, misses, topk, peak = active_totals
+    missing = forwards * len(GROUPS) * 3 - len(batches)
+    if missing < 0 or not 0 < misses <= topk or not forwards <= topk / (LAYERS * TOPK_PER_REQUEST) <= peak * forwards:
+        print("[FIFO] inconsistent capture totals, skipping bounds")
+        return
+    # L0 and L1 have private plans. Each subsequent 4-layer plan
+    # contributes three DMA layers. Allow the maximum payload for every
+    # unmatched layer, including empty groups that issue no DMA at all.
+    minimum = max(0, 3 * ceil((misses - 2 * topk / LAYERS) / 4) - missing * peak * TOPK_PER_REQUEST) * ROW_BYTES
+    maximum = min(3 * (misses // 4), len(batches) * peak * TOPK_PER_REQUEST) * ROW_BYTES
+    if maximum < minimum:
+        return
+    print(
+        f"[FIFO bounds] nonempty_forwards={forwards} empty_or_unmatched={missing} "
+        f"GB={minimum / 1e9:.3f}..{maximum / 1e9:.3f} GB/s={minimum / spans:.3f}..{maximum / spans:.3f} "
+        f"busyGB/s={minimum / busy:.3f}..{maximum / busy:.3f}"
+    )
+
+
+def report_pairs(rounds):
+    """Compare A/B/C against their own indexer on the same forward, with identical miss IDs."""
+    groups = [rep.layers[i : i + 4] for rep in rounds for i in GROUPS]
+    paired = [g for g in groups if all(r.span for r in g)]
+    if not paired:
+        return
+    idx = sum(g[0].span for g in paired)
+    dma = sum(sum(r.span for r in g[1:]) for g in paired)
+    print(
+        f"[paired] {len(paired)} same-miss groups, per-layer sfa_copy={pack.ms(idx / len(paired))} ms "
+        f"DMA={pack.ms(dma / (3 * len(paired)))} ms DMA/sfa_copy={dma / (3 * idx):.2f}x"
+    )
+    waited = [g for g in paired if all(r.wait is not None for r in g[1:])]
+    if waited:
+        print(
+            f"[paired wait] n={len(waited)} ABC main wait={avg(sum(r.wait for r in g[1:]) for g in waited)} "
+            f"ms/group, 3x same-group indexer kernel={avg(3 * g[0].span for g in waited)} ms/group (reference)"
+        )
+
+
 def report(rounds, origin):
     print(
         f"[selection] {len(rounds)} replays; layer=norm to next norm, move=idx sfa_copy kernel or A/B/C "
@@ -349,12 +469,14 @@ def report(rounds, origin):
         stats(role, [r for r in dma if r.role == role])
     if any(r.span and not r.size for r in dma):
         limits(rounds)
+    report_pairs(rounds)
     loads = {r.requests for r in rounds if r.requests}
     if len(loads) > 1:
         peak = [rep for rep in rounds if rep.requests == max(loads)]
         background = [r for rep in peak for r in rep.layers if r.role != "idx"]
         print(f"[peak] {max(loads)} requests, {len(peak)} replays")
         stats("DMA", background)
+        report_pairs(peak)
         if any(r.span and not r.size for r in background):
             limits(peak)
     groups = [rep.layers[i + 1 : i + 4] for rep in rounds for i in GROUPS]
@@ -396,12 +518,13 @@ def analyze(args):
     if worker:
         pid = pack.worker_pid(worker, pid)
     rounds = replays(hw)
-    if not rounds:
-        raise ValueError("No complete 78-layer GLM-5.3 type-3 replays. Pass the full worker trace.")
     batches = device_batches(hw, hosts)
     linked = bind_dma(rounds, batches)
-    print(f"[trace] pid={pid} replays={len(rounds)} layer-matched DMA batches={linked}/{len(batches)}")
-    del hw, hosts, batches
+    partial = sum(any(r.sfa is None for r in rep.layers) for rep in rounds)
+    print(
+        f"[trace] pid={pid} replays={len(rounds)} partial={partial} layer-matched DMA batches={linked}/{len(batches)}"
+    )
+    del hw, hosts
     if args.pack:
         files = pack.pack_files(args.pack, pid)
     else:
@@ -414,7 +537,12 @@ def analyze(args):
         logs = sorted((directory.parent.parent / "tp4_dp4_logs").glob(f"D_{dp}_port*.log"))
         if len(logs) == 1:
             args.log = logs[0]
-    bind_counts(rounds, args.log, pid, miss_files, bounds)
+    totals = read_totals(args.log, pid)
+    print(f"[log] worker forwards={len(totals)}")
+    report_fifo(batches, totals, args.active_totals)
+    if not rounds:
+        raise ValueError("No complete 78-layer GLM-5.3 type-3 replays. Pass the full worker trace.")
+    bind_counts(rounds, totals, miss_files, bounds)
     for rep in rounds:
         share_payload(rep)
     sources = Counter(r.source or "unknown" for rep in rounds for r in rep.layers if r.span and r.role != "idx")
@@ -443,6 +571,13 @@ def main():
     parser.add_argument("--pack", type=Path, help="Worker SFP1 file or directory")
     parser.add_argument("--miss", type=Path, help="Worker per-layer miss JSONL or directory")
     parser.add_argument("--log", type=Path, help="D server log with SFA_MISS lines")
+    parser.add_argument(
+        "--active-totals",
+        nargs=4,
+        type=int,
+        metavar=("N", "MISSES", "TOPK", "MAX_REQUESTS"),
+        help="Capture bandwidth bounds if logs rotated. Use totals for all nonzero-miss forwards of this rank.",
+    )
     parser.add_argument("--requests", type=int, help="Only replays with this many live requests")
     parser.add_argument("--forward", type=int, help="Only this SFA_MISS forward")
     try:
