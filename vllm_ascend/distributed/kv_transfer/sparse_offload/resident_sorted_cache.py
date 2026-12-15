@@ -209,19 +209,17 @@ class FixedPromptPlan:
 
 def plan_fixed_prompt(
     prompt_len: int, frontier: int, window: int, block_size: int, world_size: int, rank: int,
-    block_ids: np.ndarray, first_slot: int, *, max_rows: int | None = None,
+    block_ids: np.ndarray, first_slot: int,
 ) -> FixedPromptPlan:
-    """Resolve head and suffix ownership without enumerating their tokens."""
+    """Spend the full fixed budget on ready prompt KV, independent of scratch."""
     available_end = min(prompt_len, frontier)
     head_budget = min(window, block_size)
     head_end = min(available_end, head_budget) if rank == 0 else 0
-    tail_budget = window - head_budget
-    tail_start = max(head_budget, prompt_len - tail_budget)
-    if max_rows is not None:
-        head_end = min(head_end, max_rows)
-        tail_budget = min(tail_budget, max_rows - head_end)
+    # The last prompt token can be live (recomputed). Fill its place from
+    # the preceding history, before splitting the same interval across ranks.
+    tail_start = max(head_budget, available_end - (window - head_budget))
     local_end = _rank_prefix_rows(available_end, block_size, world_size, rank)
-    local_start = max(_rank_prefix_rows(tail_start, block_size, world_size, rank), local_end - tail_budget)
+    local_start = _rank_prefix_rows(tail_start, block_size, world_size, rank)
     tail_rows = max(0, local_end - local_start)
     tail_first = tail_end = tail_bias = 0
     if tail_rows:
@@ -234,10 +232,10 @@ def plan_fixed_prompt(
 
 def fixed_prompt_layout(
     prompt_len: int, frontier: int, window: int, block_size: int, world_size: int, rank: int,
-    block_ids: np.ndarray, first_slot: int, *, max_rows: int | None = None,
+    block_ids: np.ndarray, first_slot: int,
 ) -> tuple[memoryview, memoryview, FixedPromptRanges]:
     plan = plan_fixed_prompt(
-        prompt_len, frontier, window, block_size, world_size, rank, block_ids, first_slot, max_rows=max_rows,
+        prompt_len, frontier, window, block_size, world_size, rank, block_ids, first_slot,
     )
     positions, slots = plan.token_rows()
     return positions, slots, plan.ranges

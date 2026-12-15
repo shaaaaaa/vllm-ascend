@@ -155,11 +155,13 @@ error during worker startup.
 export VLLM_ASCEND_DSA_RESIDENT_PROMPT_TOKENS=16384
 ```
 
-For a prompt of length `P`, budget `W` and page size `B`, the fixed region
-holds up to `H = min(P, B, W)` tokens from the start of the prompt. The
-remaining budget covers positions `[max(H, P - (W - H)), P)`. At the first
-eligible compact decode, each rank copies its recoverable Group-0 rows to
-dedicated HBM pages. With DCP disabled (size 1), each TP rank keeps the
+The fixed region has its own token budget `W`, separate from scratch.
+Let `E` be the number of recoverable prompt tokens at the first eligible
+compact decode, excluding any live suffix being recomputed. The first
+`H = min(E, B, W)` tokens occupy the head, where `B` is the page size.
+The remaining budget covers positions `[max(H, E - (W - H)), E)`.
+Each rank copies its Group-0 rows to dedicated HBM pages.
+With DCP disabled (size 1), each TP rank keeps the
 whole window locally. With DCP enabled the ranks divide the window by page ownership. With 128-token pages and a long prompt, the example
 retains up to 128 head tokens and 16,256 tail tokens across the replica.
 The two ranges stay anchored to the original prompt as new tokens arrive.
@@ -172,8 +174,11 @@ per-rank reservation.
 
 With DCP size 1, live token positions keep their original page-table indices.
 A fully recoverable short prefix that fits the protected scratch-plus-fixed
-pages can use the existing full-resident cold load. For sparse loads the fixed
-copy uses only destination slots below the live boundary. Local fixed lookup uses the query-membership union and plan
+pages stays in place after a full-resident cold load. The scheduler first
+allows a release when committed history exceeds these pages and the configured
+residency threshold. For a 120,000-token prompt with 8,192 scratch slots,
+the example above fills 16,384 fixed slots starting at logical slot 8,192.
+Local fixed lookup uses the query-membership union and plan
 kernels, including when query membership is disabled for ordinary scratch. A positive fixed
 budget takes precedence over the legacy scratch-tail prewarm setting.
 

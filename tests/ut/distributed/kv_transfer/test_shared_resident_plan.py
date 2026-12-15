@@ -155,11 +155,11 @@ def test_fixed_prompt_published_once_after_connector_copy(copied, monkeypatch):
     connector.prewarm_fixed_prompt.assert_called_once()
     req_id, plan = connector.prewarm_fixed_prompt.call_args.args
     assert req_id == "compact"
-    np.testing.assert_array_equal(plan.copy_runs(128, 1 << 16), [[1, 120, 1024, 7]])
+    np.testing.assert_array_equal(plan.copy_runs(128, 1 << 16), [[1, 119, 1024, 8]])
     assert state.counts.count_nonzero().item() == 0
     assert state.generations[:, 0].eq(-1).all()
-    # First rank-local source position is 120, fixed slot starts at 4096.
-    expected = [23, 248, 255, 4096 - 120, 0, 0] if copied else [-1] * 6
+    # First rank-local source position is 119, fixed slot starts at 4096.
+    expected = [23, 247, 255, 4096 - 119, 0, 0] if copied else [-1] * 6
     assert state.generations[1, 1:7].tolist() == expected
     assert other.generations[1, 1:7].tolist() == expected
     assert other.generations[0, 1:7].eq(-1).all()
@@ -172,16 +172,17 @@ def test_fixed_prompt_published_once_after_connector_copy(copied, monkeypatch):
     runner._prewarm_prompt_kv(scheduled, None, None)
     req_id, plan = connector.prewarm_fixed_prompt.call_args.args
     assert req_id == "compact"
-    np.testing.assert_array_equal(plan.copy_runs(128, 1 << 16), [[1, 120, 9856, 7]])
-    assert state.generations[1, 1:7].tolist() == [24, 248, 255, 4096 - 120, 0, 0]
+    np.testing.assert_array_equal(plan.copy_runs(128, 1 << 16), [[1, 119, 9856, 8]])
+    assert state.generations[1, 1:7].tolist() == [24, 247, 255, 4096 - 119, 0, 0]
     torch.testing.assert_close(other.generations[:, 1:], state.generations[:, 1:])
 
 
 @pytest.mark.parametrize("length,frontier,expected", [
-    (900, 800, (*range(128), *range(712, 800))),  # Original prompt suffix on a partial hit.
-    (500, 480, (*range(128), *range(384, 480))),  # Use the last 96 recoverable suffix rows.
-    (900, 300, tuple(range(44))),                 # Live begins inside the head reservation.
-    (900, 256, ()),                               # No safe destination after scratch yet.
+    (900, 800, (*range(128), *range(612, 800))),
+    (900, 572, (*range(128), *range(384, 572))),  # Exactly enough space after scratch.
+    (900, 571, ()),                               # No partial publication over live KV.
+    (500, 480, ()),                               # A short local restore stays in place.
+    (900, 256, ()),
 ])
 def test_local_prewarm_preserves_unshifted_live_slots(monkeypatch, length, frontier, expected):
     state = resident.allocate_sorted_resident_state(1, 1, 1, device=torch.device("cpu"))
@@ -206,6 +207,7 @@ def test_local_prewarm_preserves_unshifted_live_slots(monkeypatch, length, front
     if not expected:
         connector.prewarm_prompt_tail.assert_not_called()
         assert state.generations[0, 1].item() == -1
+        assert not runner._prompt_prewarm_attempted
         return
     logical = np.arange(256, 256 + len(expected))
     assert logical.max() < frontier
@@ -225,18 +227,15 @@ def test_fixed_copy_runs_match_maximal_per_token_runs(world, chunk):
     # Adjacent, reversed and scattered physical pages in the same request.
     pages = np.array([5, 6, 3, 2, 9, 10, 14, 12], dtype=np.int32)
     for rank in range(world):
-        for length, frontier, window, limit in [
-            (500, 500, 0, None), (70, 31, 112, None), (201, 198, 109, None),
-            (250, 140, 112, None), (1009, 1005, 125, 83),
+        for length, frontier, window in [
+            (500, 500, 0), (70, 31, 112), (201, 198, 109),
+            (250, 140, 112), (1009, 1005, 125),
         ]:
-            plan = resident.plan_fixed_prompt(length, frontier, window, block, world, rank, pages, 4096, max_rows=limit)
+            plan = resident.plan_fixed_prompt(length, frontier, window, block, world, rank, pages, 4096)
             head_budget = min(window, block)
             head = list(range(min(head_budget, frontier, length))) if rank == 0 else []
-            tail = [p for p in range(max(head_budget, length - (window - head_budget)), min(frontier, length))
+            tail = [p for p in range(max(head_budget, min(frontier, length) - (window - head_budget)), min(frontier, length))
                     if p // block % world == rank]
-            if limit is not None:
-                head = head[:limit]
-                tail = tail[max(0, len(tail) - (limit - len(head))):]
             expected = []
             previous_pos = previous_slot = -1
             for row, pos in enumerate(head + tail):
@@ -284,13 +283,13 @@ def test_fixed_prompt_addresses_match_scatter_across_stripes(world):
         assert logical.max() < (scratch_pages + fixed_pages) * block
         np.testing.assert_array_equal(destinations, pages[logical // block] * block + logical % block)
         union.update(positions)
-    assert union == set(range(block)) | set(range(length - (window - block), length - 1))
+    assert union == set(range(block)) | set(range(length - 1 - (window - block), length - 1))
 
 
 @pytest.mark.parametrize("window,length,frontier,expected", [
     (0, 800, 799, ()), (73, 800, 799, tuple(range(73))),
     (128, 80, 79, tuple(range(79))), (400, 200, 199, tuple(range(199))),
-    (192, 600, 75, tuple(range(75))), (192, 600, 550, (*range(128), *range(536, 550))),
+    (192, 600, 75, tuple(range(75))), (192, 600, 550, (*range(128), *range(486, 550))),
 ])
 def test_fixed_prompt_intersects_ready_frontier_without_overlapping_head(window, length, frontier, expected):
     selected = []
@@ -302,6 +301,23 @@ def test_fixed_prompt_intersects_ready_frontier_without_overlapping_head(window,
         assert ranges.head_end == (min(128, window, frontier, length) if rank == 0 else 0)
         selected.extend(positions)
     assert tuple(sorted(selected)) == expected
+
+
+@pytest.mark.parametrize("scratch", [4096, 6144, 8192])
+@pytest.mark.parametrize("world", [1, 4])
+@pytest.mark.parametrize("budget", [16384, 32768])
+def test_120k_prewarm_excludes_scratch_and_live(scratch, world, budget):
+    block, length, frontier = 128, 120000, 119999
+    pages = np.arange(budget // block + 1, dtype=np.int32) + scratch // block
+    copied = []
+    for rank in range(world):
+        plan = resident.plan_fixed_prompt(length, frontier, budget, block, world, rank, pages, scratch)
+        positions, slots = plan.token_rows()
+        assert slots[0] == scratch and slots[-1] == scratch + plan.num_rows - 1
+        assert sum(run[3] for run in plan.copy_runs(1024, scratch + budget)) == plan.num_rows
+        copied.extend(positions)
+    assert sorted(copied) == [*range(block), *range(frontier - (budget - block), frontier)]
+    assert len(copied) == budget
 
 
 def test_only_reserved_pages_change_fixed_tail_generation():

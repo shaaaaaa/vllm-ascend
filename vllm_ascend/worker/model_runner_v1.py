@@ -1040,15 +1040,14 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
             if self._fixed_prompt_blocks:
                 first = self._fixed_prompt_start_block
                 first_slot = first * table.block_size
-                max_rows = None
-                if not self.dsa_decoder_dcp:
-                    # Local live rows use their original table indices.
-                    max_rows = frontier - first_slot
-                    if max_rows <= 0:
-                        continue
+                # Short local restores are already resident. If a save window
+                # clips the frontier, wait for the whole destination to be safe
+                # instead of permanently publishing a shortened window.
+                if not self.dsa_decoder_dcp and frontier < first_slot + min(prompt_len, self._prompt_prewarm_tokens):
+                    continue
                 plan = plan_fixed_prompt(
                     prompt_len, frontier, self._prompt_prewarm_tokens, table.block_size, self.dcp_size, self.dcp_rank,
-                    table.block_table.np[row, first:first + self._fixed_prompt_blocks], first_slot, max_rows=max_rows,
+                    table.block_table.np[row, first:first + self._fixed_prompt_blocks], first_slot,
                 )
                 self._prompt_prewarm_attempted[req_id] = binding
                 if not plan.num_rows:
