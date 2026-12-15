@@ -53,17 +53,19 @@ def _store_indexer_kv(
     SCALE_STRIDE: tl.constexpr,
 ):
     program = tl.program_id(0)
+    # Triton merges same-name locals across this runtime branch. Table vectors
+    # have 128 lanes, while the KV write path below has 8.
     if program < TABLE_BLOCKS:
         i = program * 128 + tl.arange(0, 128)
-        safe = tl.where(i < table_size, i, 0)
-        logical = tl.load(logical_table + safe // TABLE_COLS * TABLE_STRIDE + safe % TABLE_COLS)
-        valid, parent, child = _coordinates(logical, PAGE_COUNT, BUNDLE_WIDTH)
+        table_idx = tl.where(i < table_size, i, 0)
+        logical = tl.load(logical_table + table_idx // TABLE_COLS * TABLE_STRIDE + table_idx % TABLE_COLS)
+        table_valid, table_parent, table_child = _coordinates(logical, PAGE_COUNT, BUNDLE_WIDTH)
         padding = tl.minimum(logical, -1)
-        key_block = _page(parent, child, page_map, PAGE_COUNT, BUNDLE_WIDTH, 0)
-        tl.store(physical_table + i, tl.where(valid, key_block, padding), i < table_size)
+        key_block = _page(table_parent, table_child, page_map, PAGE_COUNT, BUNDLE_WIDTH, 0)
+        tl.store(physical_table + i, tl.where(table_valid, key_block, padding), i < table_size)
         if HAS_SCALE:
-            scale_block = _page(parent, child, page_map, PAGE_COUNT, BUNDLE_WIDTH, 1)
-            tl.store(physical_table + table_size + i, tl.where(valid, scale_block, padding), i < table_size)
+            scale_block = _page(table_parent, table_child, page_map, PAGE_COUNT, BUNDLE_WIDTH, 1)
+            tl.store(physical_table + table_size + i, tl.where(table_valid, scale_block, padding), i < table_size)
     else:
         rows = (program - TABLE_BLOCKS) * 8 + tl.arange(0, 8)
         safe = tl.where(rows < num_slots, rows, 0)
