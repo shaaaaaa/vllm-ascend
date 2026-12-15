@@ -12,7 +12,8 @@ import torch
 
 @pytest.mark.parametrize("c8", [False, True])
 @pytest.mark.parametrize("idle", [False, True])
-def test_staged_scatter_keeps_key_scale_pair_and_padding(c8, idle):
+@pytest.mark.parametrize("resident", [False, True])
+def test_staged_scatter_keeps_key_scale_pair_and_padding(c8, idle, resident, monkeypatch):
     source = Path(__file__).parents[2] / "vllm_ascend/attention/sfa_v1.py"
     cls = next(
         n
@@ -54,6 +55,10 @@ def test_staged_scatter_keeps_key_scale_pair_and_padding(c8, idle):
     new_keys = torch.arange(4, dtype=keys.dtype)[:, None].expand(4, 128).clone()
     new_scales = torch.arange(4, dtype=torch.float16)[:, None] + 1 if c8 else None
     impl.indexer_select_pre_process = lambda **kw: (new_keys, new_scales)
+    lengths = torch.tensor([0 if idle else 5, 0], dtype=torch.int32)
+    logical = torch.zeros((2, 8), dtype=torch.int32)
+    native = Mock(return_value=torch.empty((2 * (1 + c8), 8), dtype=torch.int32))
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_dsa_store_indexer_kv_", native, raising=False)
 
     class ReachedIndexer(Exception):
         pass
@@ -65,6 +70,8 @@ def test_staged_scatter_keeps_key_scale_pair_and_padding(c8, idle):
         assert cache[2] is keys
         if c8:
             assert cache[3] is scales
+        assert kwargs["actual_seq_lengths_key"] is lengths
+        assert kwargs["indexer_block_table_override"] is (native.return_value if resident else logical)
         raise ReachedIndexer
 
     impl.indexer_select_post_process = indexer
@@ -72,13 +79,26 @@ def test_staged_scatter_keeps_key_scale_pair_and_padding(c8, idle):
     args = {name: None for name in fn.__func__.__code__.co_varnames[1 : fn.__func__.__code__.co_argcount]}
     args.update(
         hidden_states=torch.ones(4, 1),
+        actual_seq_lengths_key=lengths,
+        indexer_block_table=logical,
         indexer_cache=keys,
         indexer_scale_cache=scales,
         indexer_slot_mapping=torch.tensor([2, 4, -1, 999]),
         row_req_indices=torch.tensor([-1, -1, -1, -1] if idle else [0, 0, -1, -1]),
     )
+    if resident:
+        impl.resident_indexer_page_count = 25
+        args["resident_indexer_map"] = torch.zeros((1 + c8, 25, 2), dtype=torch.int64)
     with pytest.raises(ReachedIndexer):
         fn(**args)
+    if resident:
+        native.assert_called_once_with(
+            new_keys, new_scales, keys, scales, args["indexer_slot_mapping"], args["row_req_indices"],
+            logical, lengths, args["resident_indexer_map"], 25,
+        )
+        assert not calls
+        return
+    native.assert_not_called()
     expected_keys = torch.full_like(keys, 7)
     if not idle:
         expected_keys.view(8, 128)[2] = new_keys[0]

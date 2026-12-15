@@ -32,6 +32,7 @@
 #include "acl/acl_rt.h"
 #include "ops.h"
 #include "kernels/prepare_sparse_indices_limits.h"
+#include "kernels/resident_indexer.h"
 #include "utils.h"
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
@@ -1482,6 +1483,103 @@ uint32_t resident_vector_core_count(const at::Tensor &tensor)
                 "NPU reported no available vector cores");
     return static_cast<uint32_t>(cached_aiv_count);
 }
+
+#ifdef VLLM_ASCEND_HAS_RESIDENT_INDEXER
+// Keep the downstream table ABI (including the C8 scale plane), but only
+// materialize the prefix addressed by each request's device-side key length.
+at::Tensor store_indexer_meta(
+    const at::Tensor &, const c10::optional<at::Tensor> &scales,
+    at::Tensor &, const c10::optional<at::Tensor> &, const at::Tensor &,
+    const c10::optional<at::Tensor> &, const at::Tensor &table,
+    const at::Tensor &, const at::Tensor &, int64_t)
+{
+    return at::empty_symint({table.sym_size(0) * (scales ? 2 : 1), table.sym_size(1)}, table.options());
+}
+
+at::Tensor store_indexer_kv(
+    const at::Tensor &keys, const c10::optional<at::Tensor> &scales,
+    at::Tensor &cache, const c10::optional<at::Tensor> &scale_cache,
+    const at::Tensor &slots, const c10::optional<at::Tensor> &owners,
+    const at::Tensor &table, const at::Tensor &lengths, const at::Tensor &lookup,
+    int64_t logical_pages)
+{
+    const auto device = cache.device();
+    const bool c8 = scales.has_value();
+    const int64_t planes = c8 ? 2 : 1;
+    const int64_t rows = slots.numel();
+    TORCH_CHECK(cache.is_privateuseone() && keys.device() == device && slots.device() == device &&
+                table.device() == device && lengths.device() == device && lookup.device() == device &&
+                (!owners || owners->device() == device) && c8 == scale_cache.has_value() &&
+                (!c8 || (scales->device() == device && scale_cache->device() == device)),
+                "resident indexer tensors must share one NPU and matching scale inputs");
+    TORCH_CHECK(table.dim() == 2 && table.scalar_type() == at::kInt && table.stride(1) == 1 &&
+                table.stride(0) >= table.size(1) && lengths.scalar_type() == at::kInt &&
+                lengths.is_contiguous() && lengths.numel() == table.size(0),
+                "resident indexer needs an int32 page table and one int32 key length per request");
+    TORCH_CHECK((slots.scalar_type() == at::kLong || slots.scalar_type() == at::kInt) &&
+                slots.is_contiguous() && (!owners || (owners->scalar_type() == at::kInt &&
+                owners->is_contiguous() && owners->numel() == rows)), "invalid resident indexer slots or owners");
+    TORCH_CHECK(cache.dim() == 4 && cache.size(1) > 0 && cache.size(2) == 1 && cache.size(3) == 128 &&
+                cache.is_contiguous() && keys.dim() >= 2 && keys.size(0) == rows && keys.numel() == rows * 128 &&
+                keys.size(-1) == 128 && keys.stride(-1) == 1 && keys.scalar_type() == cache.scalar_type() &&
+                (c8 ? keys.scalar_type() == at::kChar : (keys.scalar_type() == at::kBFloat16 ||
+                                                         keys.scalar_type() == at::kHalf)),
+                "resident indexer requires a 128-element BF16, FP16 or C8 key per slot");
+    if (c8) {
+        TORCH_CHECK(scales->dim() >= 1 && scales->size(0) == rows && scales->numel() == rows &&
+                    scales->scalar_type() == at::kHalf && scale_cache->scalar_type() == at::kHalf &&
+                    scale_cache->is_contiguous() && scale_cache->dim() >= 2 &&
+                    scale_cache->size(1) == cache.size(1) &&
+                    scale_cache->numel() == scale_cache->size(0) * cache.size(1),
+                    "resident C8 indexer requires one FP16 scale per token");
+    }
+    const bool compact = lookup.dim() == 3;
+    TORCH_CHECK(lookup.is_contiguous() && (compact || lookup.dim() == 2) &&
+                lookup.size(0) == planes && lookup.size(1) > 0,
+                "invalid resident indexer page map");
+    const int64_t width = compact ? lookup.size(1) : 0;
+    if (compact) {
+        TORCH_CHECK(lookup.scalar_type() == at::kLong && lookup.size(2) == 2 &&
+                    logical_pages > 0 && logical_pages % width == 0, "invalid indexer bundle template");
+    } else {
+        TORCH_CHECK(lookup.scalar_type() == at::kInt, "dense indexer pages must be int32");
+        logical_pages = lookup.size(1);
+    }
+    const int64_t batch = table.size(0), cols = table.size(1);
+    const int64_t key_stride = keys.stride(0) * keys.element_size();
+    const int64_t scale_stride = c8 ? scales->stride(0) * scales->element_size() : 0;
+    TORCH_CHECK(logical_pages <= INT32_MAX / cache.size(1) && rows <= INT32_MAX &&
+                table.stride(0) <= INT32_MAX && batch * table.stride(0) <= INT32_MAX &&
+                key_stride <= INT32_MAX && scale_stride <= INT32_MAX && lookup.numel() <= INT32_MAX,
+                "resident indexer addressing exceeds int32");
+    const c10_npu::OptionalNPUGuard guard(device);
+    auto physical = at::empty({batch * planes, cols}, table.options());
+    if (!batch || !cols) {
+        TORCH_CHECK(!rows, "indexer slots require a nonempty block table");
+        return physical;
+    }
+    const uint32_t cores = resident_vector_core_count(cache);
+    const uint32_t writers = std::min<uint32_t>((rows + 3) / 4, std::max(1U, cores / 4));
+    const ResidentIndexerConfig cfg{
+        static_cast<uint32_t>(batch), static_cast<uint32_t>(cols), static_cast<uint32_t>(table.stride(0)),
+        static_cast<uint32_t>(rows), static_cast<uint32_t>(key_stride), static_cast<uint32_t>(scale_stride),
+        static_cast<uint32_t>(cache.size(1)), static_cast<uint32_t>(logical_pages), static_cast<uint32_t>(width),
+        std::max(1U, cores - writers), writers, slots.scalar_type() == at::kLong, c8};
+    auto stream = c10_npu::getCurrentNPUStream().stream();
+    auto k = keys.data_ptr(), s = c8 ? scales->data_ptr() : nullptr;
+    auto kc = cache.data_ptr(), sc = c8 ? scale_cache->data_ptr() : nullptr;
+    auto slot = slots.data_ptr(), owner = owners ? owners->data_ptr() : nullptr;
+    auto t = table.data_ptr(), lens = lengths.data_ptr(), map = lookup.data_ptr(), out = physical.data_ptr();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("npu_dsa_store_indexer_kv_");
+    cmd.SetCustomHandler([=]() -> int {
+        dsa_store_indexer_kv_impl(stream, k, s, kc, sc, slot, owner, t, lens, map, out, cfg);
+        return 0;
+    });
+    cmd.Run();
+    return physical;
+}
+#endif
 
 uint32_t resident_dcp_bits(int64_t size, int64_t rank)
 {
@@ -3880,6 +3978,13 @@ std::vector<at::Tensor> moe_grouped_matmul(
 
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+#ifdef VLLM_ASCEND_HAS_RESIDENT_INDEXER
+    ops.def("npu_dsa_store_indexer_kv_(Tensor keys, Tensor? scales, Tensor(a!) cache, "
+            "Tensor(b!)? scale_cache, Tensor slots, Tensor? owners, Tensor table, Tensor lengths, "
+            "Tensor lookup, int logical_pages) -> Tensor");
+    ops.impl("npu_dsa_store_indexer_kv_", torch::kPrivateUse1, &vllm_ascend::store_indexer_kv);
+    ops.impl("npu_dsa_store_indexer_kv_", torch::kMeta, &vllm_ascend::store_indexer_meta);
+#endif
     ops.def("configure_dsa_resident_exact_kernels(bool enabled) -> ()",
             &vllm_ascend::configure_dsa_resident_exact_kernels);
 #ifdef VLLM_ASCEND_HAS_DCP_FREE_SLOTS

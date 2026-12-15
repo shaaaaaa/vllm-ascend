@@ -4027,9 +4027,9 @@ class AscendSFAImpl(MLAAttentionImpl):
                 query_ready(ql_nope, q_pe)
 
         if resident_indexer_map is not None:
-            from vllm_ascend.ops.triton.spec_decode.resident_indexer import write_resident_indexer
-
-            indexer_block_table = write_resident_indexer(
+            # Use exactly the per-request lengths consumed by lightning_indexer.
+            # The graph reads them on device on every replay.
+            indexer_block_table = torch.ops._C_ascend.npu_dsa_store_indexer_kv_(
                 k_li,
                 k_li_scale,
                 indexer_cache,
@@ -4037,6 +4037,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 indexer_slot_mapping,
                 row_req_indices,
                 indexer_block_table,
+                cp_key_lens if self.dsa_cp_decoder else actual_seq_lengths_key,
                 resident_indexer_map,
                 self.resident_indexer_page_count,
             )
@@ -5396,9 +5397,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             keys = k_li[:actual_tokens].view(-1, k_li.shape[-1])
             key_cache = kv_cache[2].view(-1, keys.shape[-1])
             if self.resident_indexer_map is not None:
-                from vllm_ascend.ops.triton.spec_decode.resident_indexer import write_resident_indexer
-
-                resident_table = write_resident_indexer(
+                resident_table = torch.ops._C_ascend.npu_dsa_store_indexer_kv_(
                     keys,
                     k_li_scale[:actual_tokens] if self.use_sparse_c8_indexer else None,
                     kv_cache[2],
@@ -5406,6 +5405,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     index_slots,
                     None,
                     attn_metadata.indexer_block_table,
+                    actual_seq_lengths_key,
                     self.resident_indexer_map,
                     self.resident_indexer_page_count,
                 )
