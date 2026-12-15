@@ -6,9 +6,11 @@ Send requests through the existing P/D proxy with --base-url and pass each
 possible decoder's direct API address with --d-url. The proxy starts profiling
 on all listed decoders after every P request in the batch is ready, then submits
 the batch to D. Profiling stops after the full response. This includes D-side
-KV loading and every generation step. The default request has exactly 50,000
-input tokens and generates 2 output tokens. With speculative decoding, a
-single decode step can emit multiple tokens.
+KV loading and every generation step. By default use 16 prompts from
+/workspace/sqh/dataset/custom_32_context_120k.jsonl with the same shuffle
+and user chat template as vllm bench serve --dataset-name custom. Generate
+1,000 output tokens per request, ignoring EOS. No prompt padding or truncation.
+Use --prefix-tokens explicitly for the older synthetic workload.
 
 Run inside the D container and pass --profile-dir to export newly created
 captures into MindStudio trace_view.json files. Without a locally accessible
@@ -19,15 +21,15 @@ The updated P/D proxy returns actual per-request routes for this client. Each
 selected decoder's address and configured server-side profile directory are
 printed and saved in result.json, including any recompute route changes.
 
-For 16 concurrent sessions on one D instance, pass --concurrency 16 and
---target-d-url. The original proxy chooses P and performs the existing KV
+For 16 concurrent sessions on one D instance, pass --target-d-url. The
+original proxy chooses P and performs the existing KV
 handoff, then releases the batch to D after all P requests are ready. The proxy
 must use one API process for this optional in-memory batch barrier. --warmup
-runs the same batch once before profiling. Sessions have distinct fixed prompts.
+runs the same batch once before profiling. Tokenization precedes both requests.
 
 Example command
   python tools/profile_decode_client.py --base-url http://proxy:9000 \
-      --target-d-url http://decoder:7920 --concurrency 16 --warmup \
+      --target-d-url http://decoder:7920 --concurrency 16 \
       --profile-dir /path/to/D_profiles
 
 The HTTP client and trace exporter use the neighboring profile_prefill_client
@@ -39,7 +41,7 @@ import hashlib
 import json
 import math
 import os
-import re
+import random
 import sys
 import time
 import uuid
@@ -50,6 +52,8 @@ from urllib.parse import urlsplit
 from profile_prefill_client import Client, analyse_runs, profile_runs, repeat_tokens, write_json
 
 PREFIX = "[DECODE_PROFILE]"
+DEFAULT_DATASET = Path("/workspace/sqh/dataset/custom_32_context_120k.jsonl")
+CUSTOM_SEED = 0  # vllm.benchmarks.datasets.BenchmarkDataset.DEFAULT_SEED
 
 
 def preflight(decoders, tokenizer, model, required_tokens):
@@ -79,6 +83,7 @@ def preflight(decoders, tokenizer, model, required_tokens):
         if selected is None:
             raise ValueError(f"Model {model!r} is absent from {client.base_url}")
         maximum = selected.get("max_model_len")
+        instance["max_model_len"] = maximum
         if maximum is not None and maximum < required_tokens:
             raise ValueError(f"{client.base_url} max_model_len={maximum}, required at least {required_tokens}")
         if "/server_info" in paths:
@@ -118,18 +123,59 @@ def make_prompt(client, model, count):
     return repeat_tokens(result["tokens"], count)
 
 
-def measured_request(client, model, prompt, output_tokens, root, headers=None):
+def dataset_prompts(client, model, path, count):
+    """Sample custom JSONL without replacement and tokenize before profiling."""
+    rows = []
+    with path.open(encoding="utf-8-sig") as stream:
+        for number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"{path}:{number} invalid JSON: {error}") from error
+            prompt = item.get("prompt") if isinstance(item, dict) else None
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError(f"{path}:{number} requires a nonempty string 'prompt'")
+            rows.append((number, prompt))
+    if len(rows) < count:
+        raise ValueError(f"{path} has {len(rows)} prompts, need {count} distinct rows")
+    random.Random(CUSTOM_SEED).shuffle(rows)
+    selected = rows[:count]
+    prompts = []
+    for number, text in selected:
+        # CustomDataset applies the user template, then /v1/completions
+        # tokenizes the resulting string with special tokens enabled.
+        result = client.request(
+            "/tokenize",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": text}],
+                "add_generation_prompt": True,
+                "add_special_tokens": True,
+            },
+        )
+        ids = result.get("tokens")
+        if not isinstance(ids, list) or not ids or any(type(i) is not int or i < 0 for i in ids):
+            raise ValueError(f"Invalid /tokenize response for {path}:{number}")
+        prompts.append(ids)
+    return prompts, [number for number, _ in selected]
+
+
+def measured_request(client, model, prompt, output_tokens, root, headers=None, *, custom=False):
     payload = {
         "model": model,
         "prompt": prompt,
         "add_special_tokens": False,
         "max_tokens": output_tokens,
-        "min_tokens": output_tokens,
         "ignore_eos": True,
-        "temperature": 0,
-        "seed": 1024,
         "stream": False,
     }
+    if custom:
+        # bench serve leaves sampling parameters to the served model.
+        payload["repetition_penalty"] = 1.0
+    else:
+        payload.update(min_tokens=output_tokens, temperature=0, seed=1024)
     write_json(root / "request.json", payload)
     started = time.perf_counter()
     response = client.request("/v1/completions", payload, headers={"X-VLLM-Profile-Routes": "1", **(headers or {})})
@@ -231,7 +277,7 @@ def make_prompts(client, model, count, concurrency):
     return prompts
 
 
-def run_requests(client, model, prompts, output_tokens, root, target, gate_timeout, profile_urls=None):
+def run_requests(client, model, prompts, output_tokens, root, target, gate_timeout, profile_urls=None, *, custom=False):
     concurrency = len(prompts)
     batch_id = uuid.uuid4().hex
     directories = []
@@ -255,7 +301,9 @@ def run_requests(client, model, prompts, output_tokens, root, target, gate_timeo
             )
         if profile_urls:
             headers["X-VLLM-Profile-Start"] = json.dumps(profile_urls)
-        result = measured_request(client, model, prompts[index], output_tokens, directories[index], headers)
+        result = measured_request(
+            client, model, prompts[index], output_tokens, directories[index], headers, custom=custom
+        )
         result["session"] = index
         if target and (
             not result["routes"]
@@ -284,13 +332,22 @@ def run_requests(client, model, prompts, output_tokens, root, target, gate_timeo
     return sorted(results, key=lambda item: item["session"])
 
 
-def profile_request(decoders, client, model, prompts, output_tokens, root, report, target=None, gate_timeout=600):
+def profile_request(
+    decoders, client, model, prompts, output_tokens, root, report, target=None, gate_timeout=600, *, custom=False
+):
     request_error = None
     try:
         print(f"{PREFIX} proxy will start D profiling after every P request is ready", flush=True)
         measurements = run_requests(
-            client, model, prompts, output_tokens, root, target, gate_timeout,
+            client,
+            model,
+            prompts,
+            output_tokens,
+            root,
+            target,
+            gate_timeout,
             profile_urls=[decoder.base_url for decoder in decoders],
+            custom=custom,
         )
         starts = [
             route["profile_start"]
@@ -329,9 +386,9 @@ def runs_for_export(runs, rank):
         return runs
     selected = set()
     for run in runs:
-        match = re.search(r"(?:^|_)rank(\d+)(?:_|$)", run.name)
-        if match:
-            if int(match[1]) == rank:
+        worker = next((s[4:] for s in run.name.split("_") if s.startswith("rank") and s[4:].isdecimal()), None)
+        if worker is not None:
+            if int(worker) == rank:
                 selected.add(run)
         elif (run / f"profiler_info_{rank}.json").is_file():
             # Generic torch_npu worker names can omit the distributed rank.
@@ -342,8 +399,17 @@ def runs_for_export(runs, rank):
 
 
 def capture(args):
-    if min(args.prefix_tokens, args.output_tokens, args.concurrency, args.timeout, args.batch_timeout) <= 0:
+    custom = args.prefix_tokens is None
+    if args.concurrency is None:
+        args.concurrency = 16 if custom else 1
+    if args.output_tokens is None:
+        args.output_tokens = 1000 if custom else 2
+    if (not custom and args.prefix_tokens <= 0) or min(
+        args.output_tokens, args.concurrency, args.timeout, args.batch_timeout
+    ) <= 0:
         raise ValueError("Token counts, concurrency and timeouts must be positive")
+    if custom:
+        args.dataset_path = (args.dataset_path or DEFAULT_DATASET).resolve(strict=True)
     if not math.isfinite(args.timeout) or not math.isfinite(args.batch_timeout):
         raise ValueError("Timeouts must be finite")
     key = os.environ.get("OPENAI_API_KEY")
@@ -377,7 +443,7 @@ def capture(args):
     }
     try:
         check_proxy(client, target, args.concurrency)
-        model, instances = preflight(decoders, tokenizer, args.model, args.prefix_tokens + args.output_tokens)
+        model, instances = preflight(decoders, tokenizer, args.model, (args.prefix_tokens or 0) + args.output_tokens)
         report["model"] = model
         report["decoder_instances"] = instances
         for instance in instances:
@@ -391,7 +457,24 @@ def capture(args):
                 f"{PREFIX} decoder={instance['url']}, server_profile_dir={instance['profile_dir'] or 'unavailable'}",
                 flush=True,
             )
-        prompts = make_prompts(tokenizer, model, args.prefix_tokens, args.concurrency)
+        if custom:
+            print(f"{PREFIX} tokenizing {args.concurrency} prompts from {args.dataset_path}", flush=True)
+            prompts, lines = dataset_prompts(tokenizer, model, args.dataset_path, args.concurrency)
+            lengths = list(map(len, prompts))
+            report.update(dataset_path=str(args.dataset_path), dataset_lines=lines, prompt_lengths=lengths)
+            for instance in instances:
+                maximum = instance["max_model_len"]
+                if maximum is not None and max(lengths) + args.output_tokens > maximum:
+                    longest = lines[lengths.index(max(lengths))]
+                    raise ValueError(
+                        f"{args.dataset_path}:{longest} needs {max(lengths)} input + {args.output_tokens} output "
+                        f"tokens, exceeding {instance['url']} max_model_len={maximum}"
+                    )
+            input_range = f"{min(lengths):,}..{max(lengths):,}"
+            print(f"{PREFIX} dataset lines={lines}, input tokens={lengths}", flush=True)
+        else:
+            prompts = make_prompts(tokenizer, model, args.prefix_tokens, args.concurrency)
+            input_range = f"{args.prefix_tokens:,}"
         prompt_hashes = [hashlib.sha256(json.dumps(prompt).encode()).hexdigest() for prompt in prompts]
         report["prompt_sha256"] = prompt_hashes[0] if args.concurrency == 1 else prompt_hashes
         if args.warmup:
@@ -406,12 +489,13 @@ def capture(args):
                 warmup_dir,
                 target,
                 args.batch_timeout,
+                custom=custom,
             )
         before = profile_runs(args.profile_dir) if args.profile_dir else set()
         report["status"] = "capturing"
         write_json(root / "result.json", report)
         print(
-            f"{PREFIX} concurrency={args.concurrency}, input={args.prefix_tokens:,}, "
+            f"{PREFIX} concurrency={args.concurrency}, input={input_range}, "
             f"output={args.output_tokens:,}, target={target or 'proxy load balancing'}",
             flush=True,
         )
@@ -425,6 +509,7 @@ def capture(args):
             report,
             target,
             args.batch_timeout,
+            custom=custom,
         )
         report["measurements"] = measurements
         if args.concurrency == 1:
@@ -457,7 +542,7 @@ def parser():
         "--target-d-url", help="Pin all requests to this configured D instance; also profiles it by default"
     )
     cli.add_argument(
-        "--concurrency", type=int, default=1, help="Sessions released together after all P requests are ready"
+        "--concurrency", type=int, help="Sessions released together after prefill (default 16, synthetic 1)"
     )
     cli.add_argument("--warmup", action="store_true", help="Run the same batch once before profiling")
     cli.add_argument(
@@ -465,8 +550,14 @@ def parser():
     )
     cli.add_argument("--tokenizer-url", help="vLLM tokenization URL; defaults to the first --d-url")
     cli.add_argument("--model", help="Served model ID; auto-selected when exactly one is listed")
-    cli.add_argument("--prefix-tokens", type=int, default=50000, help="Exact input token count")
-    cli.add_argument("--output-tokens", type=int, default=2, help="Output tokens per request (default: %(default)s)")
+    source = cli.add_mutually_exclusive_group()
+    source.add_argument(
+        "--dataset-path", type=Path, help=f"Custom JSONL with prompt strings (default {DEFAULT_DATASET})"
+    )
+    source.add_argument("--prefix-tokens", type=int, help="Use repeated synthetic text of this exact token length")
+    cli.add_argument(
+        "--output-tokens", "--output-len", type=int, help="Output tokens per request (default 1000, synthetic 2)"
+    )
     cli.add_argument("--timeout", type=float, default=7200, help="HTTP timeout in seconds")
     cli.add_argument("--output", type=Path, help="New client result directory")
     cli.add_argument("--profile-dir", type=Path, help="Locally visible D profiler root; exports only new captures")

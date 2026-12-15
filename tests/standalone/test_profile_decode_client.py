@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import random
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +29,7 @@ def client_tool(monkeypatch):
 def service():
     state = SimpleNamespace(
         calls=[],
+        tokenized=[],
         completions=[],
         events=[],
         profiling=False,
@@ -101,6 +103,11 @@ def service():
             state.calls.append(self.path)
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path == "/tokenize":
+                if "messages" in body:
+                    state.tokenized.append(body)
+                    index = int(body["messages"][0]["content"].split()[-1])
+                    self.reply({"tokens": [index] * (120000 + index)})
+                    return
                 tokens = [11, 12, 13, 14, 15, 16, 17]
                 if body["prompt"].startswith("Decode profiling session "):
                     index = int(body["prompt"].split()[-1].strip("."))
@@ -157,7 +164,8 @@ def service():
                             {**route, **({"profile_start": state.started_batches[key]} if start_header else {})}
                             for route in (
                                 [{"decoder_url": state.url + "/v1", "request_id": "request", "decoder_dp_rank": 0}]
-                                if state.dynamic_route or not state.routes else state.routes
+                                if state.dynamic_route or not state.routes
+                                else state.routes
                             )
                         ],
                     }
@@ -181,10 +189,63 @@ def service():
 
 
 def invoke(tool, service, output, *extra):
+    if "--prefix-tokens" not in extra and "--dataset-path" not in extra:
+        extra = ("--prefix-tokens", "50000", *extra)
     tool.main(["--base-url", service.url + "/v1", "--d-url", service.url, "--output", str(output), *extra])
 
 
-def test_default_exact_tokens_and_complete_profile(client_tool, service, tmp_path):
+def test_default_custom_120k_profile(client_tool, service, tmp_path, monkeypatch):
+    dataset = tmp_path / "custom_32_context_120k.jsonl"
+    dataset.write_text(
+        "".join(json.dumps({"prompt": f"record {i}", "output_tokens": 2}) + "\n" for i in range(32)),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(client_tool, "DEFAULT_DATASET", dataset)
+    output = tmp_path / "result"
+    service.maximum = 131072
+    service.concurrency_gate = threading.Barrier(16)
+    client_tool.main(["--base-url", service.url, "--target-d-url", service.url, "--output", str(output)])
+    order = list(range(32))
+    random.Random(0).shuffle(order)
+    selected = order[:16]
+    result = json.loads((output / "result.json").read_text())
+    assert result["dataset_lines"] == [i + 1 for i in selected]
+    assert result["prompt_lengths"] == [120000 + i for i in selected]
+    assert len(service.tokenized) == len(service.completions) == 16
+    for body, i in zip(service.tokenized, selected):
+        assert body["messages"] == [{"role": "user", "content": f"record {i}"}]
+        assert body["add_generation_prompt"] and body["add_special_tokens"]
+    assert sorted(body["prompt"][0] for body in service.completions) == sorted(selected)
+    for body in service.completions:
+        i = body["prompt"][0]
+        assert body["prompt"] == [i] * (120000 + i)
+        assert body["max_tokens"] == 1000 and body["repetition_penalty"] == 1.0
+        assert "temperature" not in body and "seed" not in body
+        assert body["ignore_eos"] and not body["add_special_tokens"]
+    assert service.calls.count("/start_profile") == service.calls.count("/stop_profile") == 1
+    assert service.calls.index("/start_profile") > service.calls.index("/v1/completions")
+    assert service.calls[: service.calls.index("/v1/completions")].count("/tokenize") == 16
+
+
+@pytest.mark.parametrize(
+    "data,error",
+    [
+        ("{}", "nonempty string"),
+        ("not JSON", "invalid JSON"),
+        ('{"prompt":"a"}', "need 16"),
+        ('{"prompt":"a 1"}\n' * 16, "max_model_len"),
+    ],
+)
+def test_dataset_errors_before_prefill(client_tool, service, tmp_path, data, error):
+    dataset = tmp_path / "test.jsonl"
+    dataset.write_text(data, encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        invoke(client_tool, service, tmp_path / "capture", "--dataset-path", str(dataset))
+    assert "/v1/completions" not in service.calls
+    assert "/start_profile" not in service.calls
+
+
+def test_synthetic_exact_tokens_and_complete_profile(client_tool, service, tmp_path):
     output = tmp_path / "capture"
     invoke(client_tool, service, output)
     (payload,) = service.completions
@@ -337,7 +398,8 @@ def test_proxy_receives_four_start_targets_and_client_stops_after_decode(client_
             events.append((self.base_url, path))
 
     decoders = [Decoder(f"D{index}") for index in range(4)]
-    def run(*args, profile_urls):
+
+    def run(*args, profile_urls, custom):
         assert profile_urls == [decoder.base_url for decoder in decoders]
         events.append(("proxy", "decode completed"))
         return [{"routes": [{"profile_start": {"ready_at_ns": 123}}]}]
@@ -429,8 +491,7 @@ def test_warmup_completes_before_capture(client_tool, service, tmp_path):
     )
     assert len(service.started_batches) == 1
     assert all(
-        not any(key.lower() == "x-vllm-profile-start" for key in headers)
-        for headers in service.request_headers[:4]
+        not any(key.lower() == "x-vllm-profile-start" for key in headers) for headers in service.request_headers[:4]
     )
     assert all(any(key.lower() == "x-vllm-profile-start" for key in headers) for headers in service.request_headers[4:])
     assert len(service.completions) == 8
@@ -453,7 +514,7 @@ def test_concurrent_failure_drains_other_requests_before_stop(client_tool, monke
                 assert done.is_set()
             events.append(path)
 
-    def complete(client, model, prompt, output_tokens, root, headers):
+    def complete(client, model, prompt, output_tokens, root, headers, *, custom):
         if prompt == [0]:
             raise RuntimeError("session failed")
         time.sleep(0.02)
