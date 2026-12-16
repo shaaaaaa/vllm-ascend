@@ -5,6 +5,8 @@ import ctypes as C
 import gc
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -139,3 +141,53 @@ def test_arguments_and_packet_bytes(bench):
     for args in ((0, 16, 1024), (1025, 1, 1024), (4097, 1, 8192), (1, 0, 8192), (20, 1, 63)):
         with pytest.raises(ValueError):
             bench.make_plan("gather", *args, 0)
+
+
+def packed_job(bench, rows=3423):
+    packed = bench.Packed.__new__(bench.Packed)
+    packed.args = SimpleNamespace(rows=rows)
+    packed.job = Mock()
+    packed.job.last_sample.return_value = [1, 2, 57, 5, rows, bench.packet_size(rows), 16]
+    return packed
+
+
+def test_type2_waits_for_dma_timestamps_outside_measurement(bench, capsys):
+    packed = packed_job(bench)
+    order = []
+
+    def read_wire():
+        assert order == ["submit", "consumer_done", "device_done"]
+        return [250.0]
+
+    packed.job.h2d_time_us.side_effect = read_wire
+    rt = bench.Runtime.__new__(bench.Runtime)
+    rt.start, rt.end = 1, 2
+    rt.RecordEvent = Mock()
+    rt.SynchronizeStream = lambda stream: order.append("consumer_done")
+    rt.EventElapsedTime = lambda elapsed, start, end: setattr(elapsed._obj, "value", 0.5)
+    sample = rt.time(lambda: order.append("submit"), 42)
+    part = packed.breakdown(synchronize_device=lambda: order.append("device_done"))
+    assert sample[0] == 500 and part[4] == 250
+    bench.report_packed([part], packed.args.rows)
+    out = capsys.readouterr().out
+    assert "H2D_event_us=250.00 wire_GB/s=15.828 valid_H2D_events=1/1" in out
+
+
+def test_type2_handles_unavailable_wire_times_without_fabricating_bandwidth(bench, capsys):
+    packed = packed_job(bench)
+    invalid = RuntimeError("SFA host DMA read H2D device events rc=107006")
+    packed.job.h2d_time_us.side_effect = [invalid, [0], [250], [290], RuntimeError("DMA rc=123")]
+    sync = Mock()
+    parts = [packed.breakdown(synchronize_device=sync) for _ in range(4)]
+    assert sync.call_count == 4
+    bench.report_packed(parts[:2], packed.args.rows)
+    out = capsys.readouterr().out
+    assert "pack_us=57.00 H2D_submit_us=5.00" in out
+    assert "H2D_event_us=N/A wire_GB/s=N/A valid_H2D_events=0/2" in out
+    bench.report_packed(parts, packed.args.rows)
+    assert "H2D_event_us=270.00 wire_GB/s=14.656 valid_H2D_events=2/4" in capsys.readouterr().out
+    with pytest.raises(RuntimeError, match="DMA rc=123"):
+        packed.breakdown(synchronize_device=sync)
+    packed.args.rows += 1
+    with pytest.raises(RuntimeError, match="wrong type2 packet"):
+        packed.breakdown(synchronize_device=sync)

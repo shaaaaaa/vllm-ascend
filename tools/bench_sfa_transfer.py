@@ -264,11 +264,37 @@ class Packed:
         self.job.begin(ids.data_ptr(), 4, counts.data_ptr(), [])
         self.job.scatter(0, self.args.cores, self.stage, slots, *dest)
 
-    def breakdown(self):
+    def breakdown(self, *, synchronize_device):
         wake, select, pack, submit, rows, wire, workers = self.job.last_sample()
         if rows != self.args.rows or wire != packet_size(self.args.rows):
             raise RuntimeError(f"wrong type2 packet: rows={rows}, bytes={wire}")
-        return wake, select, pack, submit, self.job.h2d_time_us()[0], workers
+        # Runtime.time has already stopped the consumer timer. The worker's
+        # ACL events belong to a different stream, even after scatter saw ready.
+        synchronize_device()
+        try:
+            (wire_us,) = self.job.h2d_time_us()
+        except RuntimeError as exc:
+            if str(exc) != "SFA host DMA read H2D device events rc=107006":
+                raise
+            # ACL_ERROR_RT_EVENT_TIMESTAMP_INVALID affects only this optional
+            # breakdown. Keep the independent whole-job sample and profiler.
+            wire_us = None
+        return wake, select, pack, submit, wire_us, workers
+
+
+def report_packed(parts, rows):
+    wake, select, pack, submit, times, workers = zip(*parts)
+    valid = [us for us in times if us is not None and np.isfinite(us) and us > 0]
+    size = packet_size(rows)
+    timing = "H2D_event_us=N/A wire_GB/s=N/A"
+    if valid:
+        us = median(valid)
+        timing = f"H2D_event_us={us:.2f} wire_GB/s={size / us / 1000:.3f}"
+    print(
+        f"  [type2] workers={median(workers):g} wire_bytes={size} wake_us={median(wake):.2f}"
+        f" select_us={median(select):.2f} pack_us={median(pack):.2f} H2D_submit_us={median(submit):.2f}"
+        f" {timing} valid_H2D_events={len(valid)}/{len(parts)}"
+    )
 
 
 def validate(raw, plan, dest, torch):
@@ -430,7 +456,7 @@ def run_layout(torch, torch_npu, rt, args, folder, raw, host, mapped, mirror, de
         for name in names[shift:] + names[:shift]:
             samples[name].append(once(name))
             if name == "type2":
-                parts.append(packed.breakdown())
+                parts.append(packed.breakdown(synchronize_device=torch.npu.synchronize))
     print(f"  DMA ranges={min(ranges)}..{max(ranges)}   last/probe={ranges[-1]}")
     print("  method        span_p50_us     p95_us  useful_GB/s  submit_us   wall_us   check")
     for name, values in samples.items():
@@ -441,12 +467,7 @@ def run_layout(torch, torch_npu, rt, args, folder, raw, host, mapped, mirror, de
             f" {median(submits):10.2f} {median(walls):9.2f}    PASS"
         )
     if parts:
-        wake, select, pack, submit, wire, workers = map(median, zip(*parts))
-        size = packet_size(args.rows)
-        print(
-            f"  [type2] workers={workers:g} wire_bytes={size} wake_us={wake:.2f} select_us={select:.2f}"
-            f" pack_us={pack:.2f} H2D_submit_us={submit:.2f} H2D_event_us={wire:.2f} wire_GB/s={size / wire / 1000:.3f}"
-        )
+        report_packed(parts, args.rows)
     if not args.no_profile:
         try:
             probe(torch, torch_npu, rt, calls, streams, Path(folder) / f"{layout}.json", args.rows)
