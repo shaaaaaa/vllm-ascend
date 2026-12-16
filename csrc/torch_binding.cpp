@@ -1995,6 +1995,7 @@ static at::Tensor resident_sorted_plan_common_(
     const int64_t generation_stride = state_generations.size(1);
     // A ring request only reads column zero. Preserve the original row stride for prefix views.
     const int64_t block_table_width = circular ? request_block_table.stride(0) : request_block_table.size(1);
+    constexpr int64_t kRingFirstWindow = 1024;
     TORCH_CHECK(
         rows_per_request >= 1 && rows_per_request <= 2 &&
             row_width == 2048 &&
@@ -2012,7 +2013,7 @@ static at::Tensor resident_sorted_plan_common_(
             state_tokens.size(1) == shard_count &&
             (circular ? (ring_slots == 0 || (ring_slots >= capacity && ring_slots <= 32768))
                         && state_stride > 0 && state_stride <= 32768
-                        && state_stride >= (ring_slots ? ring_slots - capacity : capacity)
+                        && state_stride >= (ring_slots ? ring_slots : 2 * capacity) - kRingFirstWindow
                       : state_stride == capacity) &&
             state_counts.size(0) == state_row_count &&
             state_counts.size(1) == shard_count &&

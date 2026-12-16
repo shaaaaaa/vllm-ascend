@@ -152,6 +152,7 @@ from vllm_ascend.compilation.sfa_miss_trace import CapturedMissCounts, SFAMissWr
 from vllm_ascend.core import selected_kv as skv
 from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
     RESIDENT_COUNT_CACHELINE_INTS,
+    RING_FIRST_WINDOW,
     ResidentDcpLayout,
     SharedResidentPlan,
     SortedResidentState,
@@ -6348,9 +6349,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                     else:
                         if self._sfa_ring_scratch:
                             # Seed only the slots that remain searchable after reserving the next write window.
-                            self._prompt_prewarm_capacity = (
-                                self._resident_scratch_capacity - self.decode_threshold * self.dsa_index_topk
-                            )
+                            self._prompt_prewarm_capacity = self._resident_scratch_capacity - RING_FIRST_WINDOW
                         else:
                             self._prompt_prewarm_capacity = min(state.tokens.shape[-1] for state in states.values())
                         logger.info(

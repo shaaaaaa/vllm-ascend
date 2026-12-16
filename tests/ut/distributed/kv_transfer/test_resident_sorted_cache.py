@@ -65,6 +65,21 @@ def test_ring_uses_original_union_and_publishes_its_miss_ids(monkeypatch, mode, 
     assert calls == (["union", 1, "dma", 2] if publish else ["union", 0])
 
 
+@pytest.mark.parametrize("rows,slots", [(1, 2048), (2, 4096), (2, 5120), (2, 6145), (2, 8192), (2, 32768)])
+def test_ring_searchable_history_keeps_only_first_window_free(monkeypatch, rows, slots):
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "3")
+    monkeypatch.setenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", str(slots))
+    cpu = torch.device("cpu")
+    ring = allocate_sorted_resident_state(1, 1, rows, device=cpu, ring=True)
+    linear = allocate_sorted_resident_state(1, 1, rows, device=cpu)
+    work = allocate_sorted_resident_workspace(1, rows, device=cpu, ring=True)
+    assert ring.ring_slots == slots
+    assert ring.tokens.shape[-1] == (slots - 1024 + 31) // 32 * 32
+    assert ring.slots.shape == ring.tokens.shape
+    assert linear.tokens.shape[-1] == work.miss_tokens.shape[-1] == rows * 2048
+    assert (work.miss_counts[0, 5].item() or 2 * rows * 2048) == slots
+
+
 def test_ring_cursor_survives_fixed_prompt_publication():
     state = allocate_sorted_resident_state(2, 2, 2, device=torch.device("cpu"), ring=True)
     seed_prompt_tail((state,), 1, 5, (8001, 8002, 8003))

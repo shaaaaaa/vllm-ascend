@@ -42,6 +42,29 @@ def _shard_order(tokens, shards):
     return sorted(set(tokens), key=lambda token: (token % shards, token))
 
 
+def _ring_oracle(tags, cursor, tokens, shards):
+    """Independently redo lookup for each tier, keeping exactly one mapping per ID."""
+    capacity = len(tags)
+    tokens = set(tokens)
+    for window in (1024, 2048, 4096):
+        readable = {
+            token: slot
+            for slot, token in enumerate(tags)
+            if token >= 0 and (slot - cursor) % capacity >= window
+        }
+        misses = _shard_order(tokens.difference(readable), shards)
+        if len(misses) <= window:
+            break
+    # Retire the entire probed prefix, including the gap after a 2048 -> 4096 jump.
+    for offset in range(window):
+        tags[(cursor + offset) % capacity] = -1
+    for offset, token in enumerate(misses):
+        slot = (cursor + offset) % capacity
+        tags[slot] = token
+        readable[token] = slot
+    return readable, misses
+
+
 @pytest.mark.parametrize("planner", ["sorted", "membership", "fixed", "dcp"])
 def test_resident_plan_meta_registration(planner):
     pytest.importorskip("torch_npu")
@@ -155,7 +178,7 @@ def test_fixed_prompt_hits_survive_ring_wrap_and_request_reuse(world, monkeypatc
     assert set(work.miss_tokens[0, :4].cpu().tolist()) == set(tokens)
 
 
-@pytest.mark.parametrize("slots", [4096, 4113, 6144, 8192, 10003])
+@pytest.mark.parametrize("slots", [4096, 4113, 5120, 6144, 8192, 10003])
 def test_variable_ring_scratch_capacity(slots, monkeypatch):
     pytest.importorskip("torch_npu")
     from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
@@ -171,7 +194,7 @@ def test_variable_ring_scratch_capacity(slots, monkeypatch):
     width, cutoff = 4096, 32768
     state = allocate_sorted_resident_state(1, 1, 2, device=device, ring=True)
     work = allocate_sorted_resident_workspace(1, 2, device=device, ring=True)
-    assert state.tokens.shape[-1] == max(32, (slots - width + 31) // 32 * 32)
+    assert state.tokens.shape[-1] == (slots - 1024 + 31) // 32 * 32
     rows = torch.zeros(2, dtype=torch.int32, device=device)
     bounds = torch.full_like(rows, cutoff)
     table = torch.arange(1, 1 + (slots + 127) // 128, dtype=torch.int32, device=device)[None, :]
@@ -182,15 +205,11 @@ def test_variable_ring_scratch_capacity(slots, monkeypatch):
         raw = torch.tensor(selected, dtype=torch.int32, device=device).reshape(2, 1, 2048)
         top, ids, counts, targets = _plan(raw, bounds, rows, table, rows[:1], rows[:1].long(), state, work,
                                     block_size=128, membership=True)
-        old = {t: s for s, t in enumerate(ids_by_slot) if t >= 0 and (s-p) % slots >= width}
-        expected = _shard_order((t for t in selected if t < cutoff and t not in old), work.shard_packed.shape[1])
+        old, expected = _ring_oracle(ids_by_slot, p, (t for t in selected if t < cutoff), work.shard_packed.shape[1])
         n = int(counts.cpu()[0])
         assert n == len(expected)
         assert ids[0, :n].cpu().tolist() == expected
         assert targets[0, :n].cpu().tolist() == [128 + (p+j) % slots for j in range(n)]
-        for j, token in enumerate(expected):
-            ids_by_slot[(p+j) % slots] = token
-            old[token] = (p+j) % slots
         remapped = []
         for q in (selected[:2048], selected[2048:]):
             history = sorted((t for t in q if t < cutoff), key=lambda t: (t % work.shard_packed.shape[1], t))
@@ -200,17 +219,102 @@ def test_variable_ring_scratch_capacity(slots, monkeypatch):
         p = (p+n) % slots
 
 
-def test_ring_merge_skips_expired_slots_across_shards():
+def test_ring_three_tiers_in_one_replay(monkeypatch):
+    """Mixed lanes include a second-tier overflow and an all-hit shard promoted at tier three."""
+    pytest.importorskip("torch_npu")
+    from vllm_ascend.distributed.kv_transfer.sparse_offload import resident_sorted_cache as resident
+    from vllm_ascend.utils import enable_custom_op
+
+    assert enable_custom_op()
+    slots, width, block = 5120, 4096, 128
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "3")
+    monkeypatch.setenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", str(slots))
+    # Hit positions relative to cursor. 4095 must be reloaded even if its
+    # old slot would survive a 2050-row write followed by a 1024-row reservation.
+    cases = [
+        (0, [1024, 2048], 0),
+        (1024, [1024, 2048], 1024),
+        (1025, [1024, 2047, 2048, 4095], 1027),
+        (2047, [1024, 2048], 2048),
+        (2048, [1024, 4095, 4096], 2050),
+        (2049, [2048, 4095, 4096], 2051),
+        (4096, [], 4096),
+    ]
+    device = torch.device("npu:0")
+    lanes = len(cases)
+    state = resident.allocate_sorted_resident_state(lanes, lanes, 2, device=device, ring=True)
+    work = resident.allocate_sorted_resident_workspace(lanes, 2, device=device, ring=True)
+    shards = work.shard_packed.shape[1]
+    states = torch.arange(lanes, dtype=torch.int32, device=device)
+    generations = torch.ones_like(states, dtype=torch.int64)
+    rows = states.repeat_interleave(2)
+    bounds = torch.full_like(rows, 1 << 20)
+    table = (1 + states * (slots // block)).reshape(lanes, 1)
+    source = torch.arange(width, dtype=torch.int32, device=device).repeat(lanes, 1).view(-1, 1, 2048)
+    top = torch.empty_like(source)
+
+    def step():
+        top.copy_(source)
+        _plan(
+            top, bounds, rows, table, states, generations, state, work, block_size=block,
+            membership=True, on_misses_ready=lambda *args, **kwargs: None,
+        )
+
+    step()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        step()
+    generations.add_(1)
+    graph.replay()  # Flush old request generations and seed 4096 distinct rows per lane.
+    seed = _shard_order(range(width), shards)
+    inputs = torch.full((lanes, width), -1, dtype=torch.int32)
+    references = []
+    for lane, (cold, offsets, expected) in enumerate(cases):
+        tags = seed + [-1] * (slots - width)
+        selected = [8192 + i * shards for i in range(cold)] + [tags[(width + d) % slots] for d in offsets]
+        inputs[lane, : len(selected)] = torch.tensor(selected, dtype=torch.int32)
+        mapping, misses = _ring_oracle(tags, width, selected, shards)
+        assert len(misses) == expected
+        references.append((tags, mapping, misses))
+    source.copy_(inputs.view_as(source))
+    graph.replay()
+    header, ids, targets = work.miss_counts.cpu(), work.miss_tokens.cpu(), work.target_slots.cpu()
+    remapped = top.cpu().view(lanes, 2, -1)
+    state_ids, state_slots, counts = state.tokens.cpu(), state.slots.cpu(), state.counts.cpu()
+    for lane, (tags, mapping, misses) in enumerate(references):
+        n = len(misses)
+        assert header[lane, :2].tolist() == [n, width]
+        assert ids[lane, :n].tolist() == misses
+        assert targets[lane, :n].tolist() == [block + lane * slots + (width + j) % slots for j in range(n)]
+        for q, query in enumerate(inputs[lane].view(2, -1)):
+            ordered = _shard_order((t for t in query.tolist() if t >= 0), shards)
+            assert remapped[lane, q, : len(ordered)].tolist() == [mapping[t] for t in ordered]
+        cursor = (width + n) % slots
+        expected = sorted((t, s) for s, t in enumerate(tags) if t >= 0 and (s - cursor) % slots >= 1024)
+        actual = []
+        for shard, count in enumerate(counts[lane, :, 0].tolist()):
+            actual.extend(
+                zip(state_ids[lane, shard, :count].tolist(), state_slots[lane, shard, :count].tolist(), strict=True)
+            )
+        assert sorted(actual) == expected
+
+
+def test_ring_merge_skips_expired_slots_across_shards(monkeypatch):
     pytest.importorskip("torch_npu")
     from vllm_ascend.distributed.kv_transfer.sparse_offload.resident_sorted_cache import (
         allocate_sorted_resident_state,
         allocate_sorted_resident_workspace,
     )
+    from vllm_ascend.utils import enable_custom_op
 
+    assert enable_custom_op()
     device = torch.device("npu:0")
     k, mtp, shards = 2048, 2, 2
     width = k * mtp
-    capacity = 2 * width
+    capacity = width + 1024
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "3")
+    monkeypatch.setenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", str(capacity))
     cursor = capacity - 67
     state = allocate_sorted_resident_state(1, 1, mtp, device=device, shard_count=shards, ring=True)
     work = allocate_sorted_resident_workspace(1, mtp, device=device, shard_count=shards, ring=True)
@@ -218,10 +322,11 @@ def test_ring_merge_skips_expired_slots_across_shards():
     boundaries = torch.full_like(rows, 2 * capacity)
     table = torch.ones((1, 1), dtype=torch.int32, device=device)
     generation = torch.tensor([7], dtype=torch.int64, device=device)
-    state.generations[0, :2] = torch.tensor([7, cursor], dtype=torch.int64, device=device)
+    state.generations[0, 0] = 7
+    state.generations[0, 7] = cursor
 
     # Physical neighbors alternate shards and are far apart in token-ID order.
-    resident = {(i * 2053) % width: (cursor + width + i) % capacity for i in range(width)}
+    resident = {(i * 2053) % width: (cursor + 1024 + i) % capacity for i in range(width)}
     for shard in range(shards):
         ids = sorted(t for t in resident if t % shards == shard)
         state.tokens[0, shard, : len(ids)] = torch.tensor(ids, device=device, dtype=torch.int32)
@@ -247,7 +352,7 @@ def test_ring_merge_skips_expired_slots_across_shards():
         assert top[0, 0, : len(selected)].cpu().tolist() == [resident[t] for t in selected]
         assert int(top[1, 0, 0].cpu()) == resident[selected[0]]
         cursor = (cursor + len(new)) % capacity
-        begin = (cursor + width) % capacity
+        begin = (cursor + 1024) % capacity
         resident = {t: s for t, s in resident.items() if (s - begin) % capacity < width}
         for shard in range(shards):
             ids = sorted(t for t in resident if t % shards == shard)
@@ -257,7 +362,7 @@ def test_ring_merge_skips_expired_slots_across_shards():
 
 
 @pytest.mark.parametrize("world,rank", [(1, 0), (4, 2)])
-def test_ring_graph_kv_parity(world, rank):
+def test_ring_graph_kv_parity(world, rank, monkeypatch):
     pytest.importorskip("torch_npu")
     from lmcache_ascend.v1.npu_connector.host_dma import HostDmaPool
 
@@ -275,6 +380,8 @@ def test_ring_graph_kv_parity(world, rank):
 
     lanes, mtp, k, block, history = 2, 2, 2048, 128, 8192
     width, cap = mtp * k, 2 * mtp * k
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "3")
+    monkeypatch.setenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", str(cap))
     w = Workload(
         Path(os.getenv("LMCACHE_ASCEND_SOURCE_DIR", str(ROOT.parent / "LMCache-Ascend"))),
         requests=lanes,
@@ -348,18 +455,14 @@ def test_ring_graph_kv_parity(world, rank):
             expected_ranges = 0
             for lane in range(lanes):
                 prior = cursor[lane]
-                eligible_slots = ((prior + width + j) % cap for j in range(width))
-                good = {tags[lane][s]: s for s in eligible_slots if tags[lane][s] >= 0}
                 per_query = [
                     [t for t in input_rows[lane * mtp + q].tolist() if t // block % world == rank] for q in range(mtp)
                 ]
-                new = _shard_order((t for query in per_query for t in query if t not in good), shards)
+                good, new = _ring_oracle(tags[lane], prior, (t for query in per_query for t in query), shards)
                 misses = len(new)
                 assert device_misses[lane, :misses].tolist() == new
                 appended = [(prior + i) % cap for i in range(misses)]
                 assert device_targets[lane, :misses].tolist() == [block + lane * cap + s for s in appended]
-                for token, slot in zip(new, appended, strict=True):
-                    good[token], tags[lane][slot] = slot, token
                 for q, query in enumerate(per_query):
                     query = _shard_order(query, shards) if world > 1 else query
                     source = torch.tensor(query, dtype=torch.long)
@@ -379,7 +482,7 @@ def test_ring_graph_kv_parity(world, rank):
                 expected_ranges += 2 * (1 + (prior + misses > cap)) if misses else 0
                 cursor[lane] = (prior + misses) % cap
                 assert state.generations[lane, 7].item() == cursor[lane]
-                readable = {(cursor[lane] - width + j) % cap for j in range(width)}
+                readable = {(cursor[lane] + j) % cap for j in range(1024, cap)}
                 for shard in range(shards):
                     expected = sorted(
                         (tags[lane][slot], slot)

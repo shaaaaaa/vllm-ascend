@@ -62,12 +62,24 @@ constexpr uint32_t kShardEvictableCount = 2;
 constexpr uint32_t kShardOldCount = 3;
 constexpr uint32_t kShardSelectedEvictCount = 4;
 // missCounts[0..3] is the host DMA header: count, old cursor, base block, block size.
-// The update reads the fifth field to skip pruning while the readable half still has space.
+// The update reads the fifth field to skip pruning while the readable suffix has space.
 constexpr uint32_t kRingCursor = 1;
 constexpr uint32_t kRingBaseBlock = 2;
 constexpr uint32_t kRingBlockSize = 3;
 constexpr uint32_t kRingExpiredCount = 4;
 // Header word 5 carries the logical ring capacity to the existing host DMA reader.
+constexpr uint32_t kRingFirstWindow = 1024;
+constexpr uint32_t kRingSecondWindow = 2048;
+
+// The third tier jumps from 2048 to 4096. E.g. after 2300 writes a promoted
+// token at old offset 3900 may still exist physically. Retire the entire
+// probed prefix, even the part past the next 1024-slot write window.
+__aicore__ inline uint32_t RingOldSpan(uint32_t slots, uint32_t added, uint32_t capacity)
+{
+    uint32_t end = added + kRingFirstWindow;
+    if (added > kRingSecondWindow && end < capacity) end = capacity;
+    return end < slots ? slots - end : 0;
+}
 
 // All advances are at most one ring length. This also handles non-powers of two.
 __aicore__ inline uint32_t RingWrap(uint32_t value, uint32_t slots)
@@ -2059,6 +2071,95 @@ public:
     }
 
 private:
+    // The first tier uses the union's original miss arrays. On overflow,
+    // compact positions in sorted order from the already computed prior slots.
+    // A -1 is an original miss. A hit in [cursor, cursor + window) must reload.
+    // Borrow the output buffers before any output has been produced.
+    __aicore__ inline uint32_t RingWindowPositions(uint32_t offset, uint32_t count,
+        uint32_t cursor, uint32_t window)
+    {
+        const uint32_t width = (count + 63U) & ~63U;
+        auto slots = targetSlotBuf_.Get<float>();
+        auto limit = slots[capacity_];
+        auto indices = missTokenBuf_.Get<int16_t>();
+        auto mask = indices[capacity_].ReinterpretCast<uint8_t>();
+        auto other = mask[capacity_ / 8];
+        auto a = mask.ReinterpretCast<uint16_t>();
+        auto b = other.ReinterpretCast<uint16_t>();
+        const uint32_t end = RingWrap(cursor + window, ringSlots_);
+        AscendC::Cast(slots, packedPriorSlotBuf_.Get<int16_t>()[offset], AscendC::RoundMode::CAST_NONE, count);
+        AscendC::Duplicate(limit, static_cast<float>(static_cast<int32_t>(cursor)), width);
+        AscendC::CreateVecIndex(indices, static_cast<int16_t>(0), width);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Compare(mask, slots, limit, AscendC::CMPMODE::GE, width);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Duplicate(limit, static_cast<float>(static_cast<int32_t>(end)), width);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Compare(other, slots, limit, AscendC::CMPMODE::LT, width);
+        AscendC::PipeBarrier<PIPE_V>();
+        if (cursor < end) {
+            AscendC::And(a, a, b, width / 16);
+            AscendC::Duplicate(limit, 0.0F, width);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Compare(other, slots, limit, AscendC::CMPMODE::LT, width);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+        // With wrap-around the second comparison already includes -1.
+        AscendC::Or(a, a, b, width / 16);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::GatherMaskParams params{};
+        params.repeatTimes = 1;
+        params.src0BlockStride = 1;
+        params.src0RepeatStride = 8;
+        params.src1RepeatStride = 8;
+        uint64_t selected = 0;
+        AscendC::GatherMask(freeSlotBuf_.Get<int16_t>()[offset], indices, a, true, count, params, selected);
+        Sync<AscendC::HardEvent::V_S>();
+        return static_cast<uint32_t>(selected);
+    }
+
+    __aicore__ inline bool ExpandRingMisses(uint64_t base, uint32_t cursor, uint32_t oldCount,
+        const uint32_t* counts, const uint32_t* offsets, uint32_t* misses, uint32_t& total)
+    {
+        uint32_t window = total <= kRingSecondWindow ? kRingSecondWindow : capacity_;
+        // Valid history is a dense suffix ending at cursor. A cold or
+        // partially populated ring can often grow without touching any hits.
+        if (oldCount <= ringSlots_ - window) return false;
+        uint32_t candidates = 0;
+        for (uint32_t s = 0; s < shardCount_; ++s) {
+            candidates += counts[s];
+            // The first-tier path skips prior slots on all-hit shards.
+            if (counts[s] && !misses[s]) {
+                CopyGlobalToLocalExact(packedPriorSlotBuf_.Get<int16_t>()[offsets[s]],
+                    priorSlots_[base + static_cast<uint64_t>(s) * capacity_], counts[s]);
+            }
+        }
+        if (candidates == total) return false;
+        Sync<AscendC::HardEvent::MTE2_V>();
+        uint32_t expanded = 0;
+        for (;;) {
+            expanded = 0;
+            for (uint32_t s = 0; s < shardCount_; ++s) {
+                if (!counts[s]) continue;
+                misses[s] = RingWindowPositions(offsets[s], counts[s], cursor, window);
+                expanded += misses[s];
+            }
+            if (expanded <= window || window == capacity_) break;
+            window = capacity_;
+        }
+        if (expanded == total) return false;
+        total = expanded;
+        // Positions now refer to the original sorted union, including the
+        // newly promoted hits. Reuse its tokens without another sort or lookup.
+        for (uint32_t s = 0; s < shardCount_; ++s) {
+            if (misses[s]) {
+                CopyGlobalToLocalExact(packedTokenBuf_.Get<int32_t>()[offsets[s]],
+                    shardPacked_[base + static_cast<uint64_t>(s) * capacity_], counts[s]);
+            }
+        }
+        return true;
+    }
+
     template<bool Circular>
     __aicore__ inline void ProcessCompact(uint32_t request)
     {
@@ -2202,6 +2303,7 @@ private:
             : totalEvictableCount;
 #endif
         uint32_t cursor = 0;
+        bool expanded = false;
         if constexpr (Circular) {
             remainingEvictions = 0;
             const int32_t state = ReadGlobalScalarFresh(requestStates_, request);
@@ -2211,6 +2313,10 @@ private:
                 if (ReadGlobalScalarFresh(stateControls_, ctl) == generation) {
                     cursor = static_cast<uint32_t>(stateControls_.GetValue(ctl + kStateRingCursor));
                 }
+            }
+            if (totalMissCount > kRingFirstWindow) {
+                expanded = ExpandRingMisses(requestShardBase, cursor, totalOldCount,
+                    currentCounts, priorOffsets, missCounts, totalMissCount);
             }
         }
         uint32_t nextShardSlot = cursor;
@@ -2241,6 +2347,7 @@ private:
                 countOffset + kShardSelectedEvictCount,
                 static_cast<int32_t>(selectedCount));
             if constexpr (Circular) {
+                if (expanded) shardCounts_.SetValue(countOffset + kShardMissCount, static_cast<int32_t>(missCounts[shard]));
                 shardCounts_.SetValue(countOffset + kShardRingFirstSlot, static_cast<int32_t>(nextShardSlot));
                 nextShardSlot = RingWrap(nextShardSlot + missCounts[shard], ringSlots_);
             }
@@ -2308,13 +2415,13 @@ private:
                             - totalSelectedEvictCount);
 #endif
                     }
-                    const uint32_t position = static_cast<uint32_t>(
-                        missPositions.GetValue(
-                            missOffsets[shard] + localMiss));
+                    const uint32_t position = static_cast<uint32_t>(expanded
+                        ? evictableSlots.GetValue(priorOffsets[shard] + localMiss)
+                        : missPositions.GetValue(missOffsets[shard] + localMiss));
                     packedPriorSlots.SetValue(
                         priorOffsets[shard] + position, slot);
-                    const int32_t token = inputMissTokens.GetValue(
-                        missOffsets[shard] + localMiss);
+                    const int32_t token = inputMissTokens.GetValue(expanded
+                        ? priorOffsets[shard] + position : missOffsets[shard] + localMiss);
                     outputMissTokens.SetValue(globalMiss, token);
                     if constexpr (Circular) {
                         targetSlots.SetValue(globalMiss, ringBase + slot);
@@ -2361,9 +2468,8 @@ private:
             missCounts_.SetValue(header + kRingCursor, static_cast<int32_t>(cursor));
             missCounts_.SetValue(header + kRingBaseBlock, blockTable.GetValue(0));
             missCounts_.SetValue(header + kRingBlockSize, static_cast<int32_t>(blockSize_));
-            const uint32_t populated = totalOldCount + totalMissCount;
-            const uint32_t keep = ringSlots_ - capacity_;
-            missCounts_.SetValue(header + kRingExpiredCount, populated > keep ? populated - keep : 0);
+            const uint32_t oldSpan = RingOldSpan(ringSlots_, totalMissCount, capacity_);
+            missCounts_.SetValue(header + kRingExpiredCount, totalOldCount > oldSpan ? totalOldCount - oldSpan : 0);
         }
         WriteGlobalScalarVisible(missCounts_, header, static_cast<int32_t>(totalMissCount));
     }
@@ -2480,7 +2586,7 @@ public:
         uint32_t capacity,
         uint32_t shardCountStride,
         uint32_t shardCountRequestStride,
-        uint32_t generationStride, uint32_t stateStride = 0)
+        uint32_t generationStride, uint32_t stateStride = 0, bool circular = false)
     {
         requestCount_ = requestCount;
         stateRowCount_ = stateRowCount;
@@ -2504,7 +2610,7 @@ public:
             * shardCount_ * stateStride_;
         topkIndices_.SetGlobalBuffer(topkIndices, requestElements);
         shardPacked_.SetGlobalBuffer(
-            shardPacked, requestShardElements);
+            shardPacked, circular ? requestElements : requestShardElements);
         shardMapping_.SetGlobalBuffer(
             shardMapping,
             static_cast<uint64_t>(requestCount_) * shardCount_
@@ -2865,19 +2971,28 @@ public:
         uint32_t expiredCount = 0;
         uint32_t skipMiss = 0;
         uint32_t firstSlot = 0;
+        uint32_t readableBegin = 0;
+        uint64_t tokenOffset = requestShardOffset;
         if (ringHeaderStride_ != 0) {
             const uint64_t header = static_cast<uint64_t>(request) * ringHeaderStride_;
             const uint32_t added = static_cast<uint32_t>(ReadGlobalScalarFresh(ringHeader_, header));
             const uint32_t cursor = ringHeader_.GetValue(header + kRingCursor);
-            const uint32_t keep = ringSlots_ - capacity_;
+            const uint32_t keep = ringSlots_ - kRingFirstWindow;
             nextCursor = RingWrap(cursor + added, ringSlots_);
             currentCount = static_cast<uint32_t>(shardCounts_.GetValue(requestCountOffset + kShardMissCount));
             firstSlot = static_cast<uint32_t>(shardCounts_.GetValue(requestCountOffset + kShardRingFirstSlot));
-            if (added >= keep) oldCount = 0;
+            // Old hits must lie strictly before the original cursor. Testing
+            // against the new cursor would keep overwritten IDs as well.
+            ringOldSpan_ = RingOldSpan(ringSlots_, added, capacity_);
+            readableBegin = RingWrap(cursor + ringSlots_ - ringOldSpan_, ringSlots_);
+            if (!ringOldSpan_) oldCount = 0;
+            const uint32_t ordinal = RingWrap(firstSlot + ringSlots_ - cursor, ringSlots_);
+            // The final list includes promoted hits in shard order. Read it
+            // directly instead of writing another per-shard copy on expansion.
+            tokenOffset = static_cast<uint64_t>(request) * capacity_ + ordinal;
             if (added > keep) {
                 // Attention uses all current slots. Only the last 'keep' misses
                 // survive to the next replay, possibly cutting through one shard.
-                const uint32_t ordinal = RingWrap(firstSlot + ringSlots_ - cursor, ringSlots_);
                 const uint32_t drop = added - keep;
                 if (ordinal < drop) {
                     skipMiss = drop - ordinal < currentCount ? drop - ordinal : currentCount;
@@ -2923,8 +3038,8 @@ public:
         if (currentCount > 0) {
             CopyGlobalToLocalExact(
                 currentTokens,
-                shardPacked_[requestShardOffset + skipMiss],
-                currentCount, skipMiss % (kDataBlockBytes / sizeof(int32_t)) == 0);
+                shardPacked_[tokenOffset + skipMiss],
+                currentCount, (tokenOffset + skipMiss) % kInt32PerDataBlock == 0);
             if (ringHeaderStride_ != 0) {
                 // The union already produced sorted, disjoint misses. The finalizer appended
                 // this shard consecutively; no current hits need to be merged a second time.
@@ -2957,9 +3072,8 @@ public:
         uint32_t evictableIndex = 0;
         uint32_t mergedCount = 0;
         if (ringHeaderStride_ != 0) {
-            const uint32_t begin = RingWrap(nextCursor + capacity_, ringSlots_);
-            mergedCount = wide ? MergeWideRing(oldStateOffset, oldCount, currentCount, begin) :
-                                 MergeRingState(oldCount, currentCount, begin, expiredCount);
+            mergedCount = wide ? MergeWideRing(oldStateOffset, oldCount, currentCount, readableBegin) :
+                                 MergeRingState(oldCount, currentCount, readableBegin, expiredCount);
         } else
 #if RESIDENT_EXPERIMENT_VECTOR_STATE
         if (VectorStateCapacity() && oldCount + currentCount <= kStateWidth) {
@@ -3267,7 +3381,7 @@ private:
             Sync<AscendC::HardEvent::MTE2_S>();
             for (uint32_t j = 0; j < w && start + j < oldCount; ++j) {
                 const int16_t slot = oldSlots[bank].GetValue(j);
-                if (RingWrap(slot + ringSlots_ - begin, ringSlots_) >= ringSlots_ - w) continue;
+                if (RingWrap(slot + ringSlots_ - begin, ringSlots_) >= ringOldSpan_) continue;
                 const int32_t id = oldIds[bank].GetValue(j);
                 while (miss < missCount && newIds.GetValue(miss) < id) {
                     AppendWideRing(out, newIds.GetValue(miss), newSlots.GetValue(miss));
@@ -3324,7 +3438,7 @@ private:
             }
             int16_t slot = oldSlots.GetValue(pos);
             if constexpr (!IndexedRingSlots) {
-                if (expiredCount && RingWrap(slot + ringSlots_ - readableBegin, ringSlots_) >= ringSlots_ - capacity_) slot = -1;
+                if (expiredCount && RingWrap(slot + ringSlots_ - readableBegin, ringSlots_) >= ringOldSpan_) slot = -1;
                 if (slot == -1) continue;
             }
             const int32_t oldId = oldIds.GetValue(pos);
@@ -3383,9 +3497,9 @@ private:
         auto positions = mergedTokenBuf_.Get<int32_t>();
         auto physicalOffsets = survivorTokenBuf_.Get<int32_t>();
         auto keep = selectedMaskBuf_.Get<uint8_t>();
-        if (ringSlots_ == 2 * capacity_) {
+        if (ringSlots_ == 2 * ringOldSpan_ && (ringOldSpan_ & (ringOldSpan_ - 1)) == 0) {
             AscendC::Adds(distance, oldSlotBuf_.Get<int16_t>(), static_cast<int16_t>(-static_cast<int32_t>(begin)), width);
-            AscendC::Duplicate(halfBit, static_cast<int16_t>(capacity_), width);
+            AscendC::Duplicate(halfBit, static_cast<int16_t>(ringOldSpan_), width);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::And(distance, distance, halfBit, width);
             AscendC::PipeBarrier<PIPE_V>();
@@ -3395,7 +3509,7 @@ private:
             AscendC::Compare(keep, physicalOffsets.ReinterpretCast<float>(), positions.ReinterpretCast<float>(),
                 AscendC::CMPMODE::EQ, width);
         } else {
-            const uint32_t end = RingWrap(begin + ringSlots_ - capacity_, ringSlots_);
+            const uint32_t end = RingWrap(begin + ringOldSpan_, ringSlots_);
             auto slots = physicalOffsets.ReinterpretCast<float>();
             auto limit = positions.ReinterpretCast<float>();
             auto second = halfBit.ReinterpretCast<uint8_t>();
@@ -3903,6 +4017,7 @@ private:
     uint32_t stateStride_ = 0;
     uint32_t ringHeaderStride_ = 0;
     uint32_t ringSlots_ = 0;
+    uint32_t ringOldSpan_ = 0;
     AscendC::TPipe pipe_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> oldTokenBuf_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> oldSlotBuf_;
@@ -4329,7 +4444,7 @@ dsa_resident_sorted_update_kernel(
         requestCount, stateRowCount,
         dummyStateBase, rowsPerRequest, rowWidth, shardCount,
         capacity, shardCountStride, shardCountRequestStride,
-        generationStride, stateStride);
+        generationStride, stateStride, ringHeader != nullptr);
     if (ringHeader != nullptr) op.InitRing(ringHeader, headerStride, ringSlots);
     op.Process();
 }
@@ -4372,7 +4487,7 @@ dsa_resident_sorted_membership_update_kernel(
         stateTokens, stateSlots, stateCounts, stateGenerations,
         requestCount, stateRowCount, dummyStateBase, rowsPerRequest,
         rowWidth, shardCount, capacity, shardCountStride,
-        shardCountRequestStride, generationStride, stateStride);
+        shardCountRequestStride, generationStride, stateStride, ringHeader != nullptr);
 #ifdef RESIDENT_DCP_SHARDING
     op.InitDcp(dcpBits, dcpRank, liveOrigins, selectedCounts);
 #endif
@@ -4596,7 +4711,7 @@ void dsa_resident_sorted_plan_impl(
         ResidentPhysicalBlockCount(logicalBlockCount, coreCount),
         nullptr, stream>>>(
         static_cast<int32_t*>(topkIndices),
-        static_cast<int32_t*>(circular ? shardMissTokens : shardPacked),
+        static_cast<int32_t*>(circular ? missTokens : shardPacked),
         static_cast<int16_t*>(shardMapping),
         static_cast<int32_t*>(shardCounts),
         static_cast<int16_t*>(priorSlots),

@@ -19,6 +19,9 @@ import torch
 RESIDENT_COUNT_CACHELINE_INTS = 16
 RESIDENT_GENERATION_CACHELINE_LONGS = 8
 INDEX_TOPK = 2048
+# Per request, keep all but the first write window searchable between replays.
+# The finalizer promotes conflicting hits only when this window overflows.
+RING_FIRST_WINDOW = 1024
 MAX_INT16_SCRATCH_CAPACITY = 1 << 15
 MAX_RESIDENT_SHARDS = 8
 RESIDENT_READ_PROBE_DEBUG_INTS = 4 + 7 * MAX_RESIDENT_SHARDS
@@ -401,7 +404,7 @@ def allocate_sorted_resident_state(
     # A single shard may own every retained ID. The current miss payload
     # remains query-sized, independently of the searchable history.
     slots = _ring_slots(scratch_capacity) if ring else 0
-    history = slots - scratch_capacity if ring else scratch_capacity
+    history = slots - RING_FIRST_WINDOW if ring else scratch_capacity
     # Different AIVs own adjacent shards. Align both ID and int16 slot planes to a cache line.
     state_stride = max(32, (history + 31) // 32 * 32)
     state_shape = (state_rows, shard_count, state_stride)
