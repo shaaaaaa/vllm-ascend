@@ -151,6 +151,48 @@ def packed_job(bench, rows=3423):
     return packed
 
 
+@pytest.mark.parametrize("api", ["single", "adaptive", "device", "host"])
+def test_type2_source_table_abis(bench, monkeypatch, capsys, api):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(bench.os, "sched_getaffinity", lambda pid: range(4), raising=False)
+    args = SimpleNamespace(rows=20, requests=2, history=2048, threads=4, cores=20)
+    job = Mock()
+    ops = SimpleNamespace(HostDmaArena=Mock(), HostDmaJob=Mock(return_value=job))
+    if api == "host":
+        ops.HostDmaSourceTable = Mock()
+    if api == "adaptive":
+        ops.HostDmaPackTeam = lambda n: (n, True)
+    elif api != "single":
+        ops.HostDmaPackTeam = lambda n, adaptive: (n, adaptive)
+    packed = bench.Packed(torch, ops, args, "cpu")
+    init = ops.HostDmaJob.call_args.args
+    if api == "single":
+        assert len(init) == 5
+    else:
+        assert init[-1] == (4, api == "adaptive")
+    log = capsys.readouterr().out
+    assert ("source_table=host" if api == "host" else "extra_D2H_bytes=16") in log
+    for turn in range(2):
+        plan = bench.make_plan("contiguous", args.rows, args.requests, args.history, 47, turn)
+        ids, counts, slots = map(torch.from_numpy, (plan.ids, plan.counts, plan.slots))
+        packed.bind(torch, plan, 0x100000000, ids, counts, slots, (None, None))
+        packed()
+        pointers = job.begin.call_args.args[-1]
+        if api == "host":
+            assert pointers == []
+            handles = packed.table.publish.call_args.args[0]
+        else:
+            assert pointers == [packed.handles.data_ptr()]
+            handles = packed.handles
+        assert handles.tolist() == [[row.ctypes.data for row in packed.desc]]
+        assert packed.desc[0, 2] == 0x100000000 + turn * args.rows * bench.PLANES[0]
+    job.last_sample.return_value = [1, 2, 3, 4, args.rows, bench.packet_size(args.rows)]
+    if api != "single":
+        job.last_sample.return_value.append(3)
+    job.h2d_time_us.return_value = [90]
+    assert packed.breakdown(synchronize_device=Mock())[-1] == (1 if api == "single" else 3)
+
+
 def test_type2_waits_for_dma_timestamps_outside_measurement(bench, capsys):
     packed = packed_job(bench)
     order = []

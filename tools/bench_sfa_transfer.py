@@ -246,26 +246,49 @@ class Packed:
         stage = torch.empty((1, packet_size(lanes * WIDTH)), dtype=torch.uint8, device=dev)
         ready = torch.zeros(1, dtype=torch.int64, device=dev)
         self.arena = ops.HostDmaArena(lanes, WIDTH, 1, *PLANES, stage, ready)
-        threads = min(args.threads, len(os.sched_getaffinity(0)))
-        team = ops.HostDmaPackTeam(threads, False) if threads > 1 else None
-        self.job = ops.HostDmaJob(self.arena, lanes, WIDTH, 1, True, team)
-        self.table = ops.HostDmaSourceTable(1, lanes)
-        self.job.set_source_table(self.table, [0])
+        threads = min(args.threads, len(os.sched_getaffinity(0))) if hasattr(ops, "HostDmaPackTeam") else 1
+        job_args = (self.arena, lanes, WIDTH, 1, True)
+        if threads > 1:
+            try:
+                team = ops.HostDmaPackTeam(threads, False)
+            except TypeError:
+                # Initial parallel pack binding always chose the active team size.
+                team = ops.HostDmaPackTeam(threads)
+            self.job = ops.HostDmaJob(*job_args, team)
+        else:
+            self.job = ops.HostDmaJob(*job_args)
+        self.pointers = []
+        self.table = None
+        if hasattr(ops, "HostDmaSourceTable") and hasattr(self.job, "set_source_table"):
+            self.table = ops.HostDmaSourceTable(1, lanes)
+            self.job.set_source_table(self.table, [0])
+            print(f"[type2] source_table=host pack_threads={threads}")
+        else:
+            # Older jobs download one device array of host descriptor pointers
+            # per layer. Update it outside the timed region and retain its storage.
+            self.handles = torch.empty((1, lanes), dtype=torch.int64, device=dev)
+            self.pointers = [self.handles.data_ptr()]
+            print(f"[type2] source_table=device extra_D2H_bytes={8 * lanes} pack_threads={threads}")
         self.stage = stage[0]
         self.args = args
 
     def bind(self, torch, plan, host, ids, counts, slots, dest):
         self.desc, handles = source_table(plan, host, self.args.history)
-        self.table.publish(torch.from_numpy(handles))
+        if self.table is None:
+            self.handles.copy_(torch.from_numpy(handles))
+        else:
+            self.table.publish(torch.from_numpy(handles))
         self.inputs = (ids, counts, slots, dest)
 
     def __call__(self):
         ids, counts, slots, dest = self.inputs
-        self.job.begin(ids.data_ptr(), 4, counts.data_ptr(), [])
+        self.job.begin(ids.data_ptr(), 4, counts.data_ptr(), self.pointers)
         self.job.scatter(0, self.args.cores, self.stage, slots, *dest)
 
     def breakdown(self, *, synchronize_device):
-        wake, select, pack, submit, rows, wire, workers = self.job.last_sample()
+        sample = self.job.last_sample()
+        # The original single-worker implementation reports six fields.
+        wake, select, pack, submit, rows, wire, workers = (*sample, 1) if len(sample) == 6 else sample
         if rows != self.args.rows or wire != packet_size(self.args.rows):
             raise RuntimeError(f"wrong type2 packet: rows={rows}, bytes={wire}")
         # Runtime.time has already stopped the consumer timer. The worker's
@@ -510,10 +533,11 @@ def run(args):
         )
         packed = None
         if not args.no_type2:
-            if hasattr(c_ops, "HostDmaSourceTable"):
-                packed = Packed(torch, c_ops, args, dev)
+            missing = [name for name in ("HostDmaArena", "HostDmaJob") if not hasattr(c_ops, name)]
+            if missing:
+                print(f"[skip] type2: missing {', '.join(missing)} in {getattr(c_ops, '__file__', 'LMCache-Ascend')}")
             else:
-                print("[skip] type2: missing HostDmaSourceTable in installed LMCache-Ascend")
+                packed = Packed(torch, c_ops, args, dev)
         for layout in LAYOUTS:
             run_layout(torch, torch_npu, rt, args, folder, raw, host, mapped, mirror, dest, packed, layout)
 
