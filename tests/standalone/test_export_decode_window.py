@@ -91,6 +91,23 @@ def test_records_and_complete_replays(window, tmp_path, monkeypatch, capture):
     assert {p: p.read_bytes() for p in raw.rglob("*") if p.is_file()} == original
 
 
+def test_fastest_counts_inter_replay_gaps_and_keeps_full_group(window, tmp_path):
+    file = tmp_path / "msprof.json"
+    events = list(replay_events(26, broken=(4,)))
+    for event in events[1:]:
+        t, fraction = event["ts"].split(".")
+        step, offset = divmod(int(t) - 1797390000000000, 100000)
+        # Fastest complete ten begin at step 14. Faster isolated steps before
+        # the broken replay must never be spliced into the selected range.
+        start = 10000 * min(step, 5) + 100000 * min(max(0, step - 5), 9) + 50000 * max(0, step - 14)
+        event["ts"] = f"{1797390000000000 + start + offset}.{fraction}"
+    file.write_text(json.dumps(events))
+    left, right = window.select_window([file], 10, 78, fastest=True)
+    assert left == window.Decimal("1797390000950000.180")
+    assert right - left == 500000
+    assert window.select_window([file], 10, 78)[0] < left
+
+
 def test_no_consecutive_run(window, tmp_path):
     file = tmp_path / "msprof.json"
     file.write_text(json.dumps(list(replay_events(14, broken=(6,)))))

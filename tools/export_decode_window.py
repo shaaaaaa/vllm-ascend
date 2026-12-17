@@ -160,7 +160,7 @@ def stage(raw, work, start, end):
     return staged
 
 
-def select_window(files, count, layers):
+def select_window(files, count, layers, *, fastest=False):
     tracks = defaultdict(lambda: defaultdict(list))
     hardware = set()
     source = itertools.chain.from_iterable(map(trace.events, files))
@@ -188,7 +188,13 @@ def select_window(files, count, layers):
                 r.complete and not r.parallel and (r.stream, r.model) == key and len(r.main) == widths[key]
                 for r in selected
             ):
-                candidates.append((abs(2 * i + count - len(reps)), selected, reps[i + count].start))
+                end = reps[i + count].start
+                if fastest and (end < selected[-1].end or end <= selected[0].start):
+                    continue
+                # Measure full decode cadence, including the gap after the last
+                # selected replay, without splicing together unrelated forwards.
+                score = end - selected[0].start if fastest else abs(2 * i + count - len(reps))
+                candidates.append((score, selected, end))
     if not candidates:
         raise ValueError(f"No {count} consecutive complete {layers}-layer replays. Candidate/complete counts: {stats}")
     _, selected, end = min(candidates, key=lambda x: x[0])
@@ -200,14 +206,14 @@ def select_window(files, count, layers):
     return Decimal(start) / 1000, Decimal(end) / 1000
 
 
-def export(raw, work, start, end, count, layers):
+def export(raw, work, start, end, count, layers, *, fastest=False):
     staged = stage(raw, work, start, end)
     print(f"[window] exporting {staged}", flush=True)
     subprocess.run(["msprof", "--export=on", f"--output={staged}"], check=True)
     files = sorted(staged.rglob("msprof_*.json"))
     if not files:
         raise ValueError(f"No msprof timeline exported under {staged}")
-    left, right = select_window(files, count, layers)
+    left, right = select_window(files, count, layers, fastest=fastest)
     out = work / "trace_view.json"
     with out.with_suffix(".part").open("w", encoding="utf-8") as fp:
         fp.write("[")
@@ -229,6 +235,8 @@ def main():
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
     parser.add_argument("--forwards", type=int, default=10)
+    parser.add_argument("--fastest", action="store_true",
+                        help="Select consecutive complete forwards with minimum start-to-start time in this interval.")
     parser.add_argument("--layers", type=int, default=78)
     args = parser.parse_args()
     worker = args.worker.resolve()
@@ -244,7 +252,7 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="decode-window-", dir=worker.parent))
     print(f"[window] {start:.3f}..{end:.3f}s, original capture preserved, work={work}", flush=True)
     try:
-        export(raw[0], work, start, end, args.forwards, args.layers)
+        export(raw[0], work, start, end, args.forwards, args.layers, fastest=args.fastest)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         for path in work.rglob("*.log"):
             with path.open(errors="replace") as fp:
