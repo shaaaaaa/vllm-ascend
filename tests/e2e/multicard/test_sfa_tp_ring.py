@@ -83,6 +83,11 @@ def _capture_method(method, layers, planes, transfers, inputs, pool):
 
 def _payload(case, trial, rank):
     ids, header = _inputs(case if case in ("uniform", "skew", "wrap") else "wrap", trial)
+    if case == "whole":
+        header[:, 0] = 0
+        for lane, rows in enumerate((700, 300, 180, 100)):
+            header[lane, 0] = rows
+            ids[lane, :rows] = np.arange(rows) + lane
     if case in ("one", "zero"):
         header[:, 0] = 0
         header[1, 0] = int(case == "one")
@@ -93,6 +98,29 @@ def _payload(case, trial, rank):
     # Physical placement is deliberately rank-local, even when IDs agree.
     header[:, 2] = np.roll(header[:, 2], rank)
     return ids, header, _slot_map(header)
+
+
+def _check_sender(tp, depth, ids, header):
+    # Independent reference. Inspect the indexer packet for I and the last
+    # CPU-packed packet for IABC, outside timed trials.
+    loads = [0] * tp.world
+    tags = []
+    for lane in sorted(range(len(header)), key=lambda i: -int(header[i, 0])):
+        count = int(header[lane, 0])
+        if not count:
+            break
+        owner = loads.index(min(loads))
+        loads[owner] += count
+        if owner == tp.rank:
+            tags.extend(1 + ((depth - 1) * LANES + lane) * HISTORY + ids[lane, :count])
+    if tags:
+        n = len(tags)
+        data = tp.send[: n * (K_BYTES + PE_BYTES)].view(torch.int32).cpu().numpy()
+        expected = np.asarray(tags, dtype=np.int32)[:, None]
+        split = n * K_BYTES // 4
+        assert np.all(data[:split].reshape(n, -1) == expected), (tp.rank, depth, "K")
+        assert np.all(data[split:].reshape(n, -1) == -expected), (tp.rank, depth, "PE")
+    return loads
 
 
 def _run(tp, storage, mapped, device):
@@ -124,14 +152,15 @@ def _run(tp, storage, mapped, device):
     if rank == 0:
         print(
             f"[TP_RING] TP={tp.world_size} DCP=1 requests={LANES} rows/layer=1280 "
-            f"rows/rank={1280 // tp.world_size} DMA_streams=1; timings include AllGather and ring writes"
+            "whole requests, DMA_streams=1; timings include the collective and ring writes"
         )
 
     for depth in (1, 4):
         graphs = {m: _capture_method(m, depth, planes, transfers, inputs, pools.get(m)) for m in METHODS}
-        for case in ("zero", "one", "uneven", "uniform", "skew", "wrap", "divergent"):
+        for case in ("zero", "one", "uneven", "whole", "uniform", "skew", "wrap", "divergent"):
             measure = case in ("uniform", "skew", "wrap")
             fallbacks = exchange.fallback_groups
+            loads = None
             times = []
             for trial in range(1 + 3 * len(ORDERS) if measure else 1):
                 arrays = _payload(case, trial, rank)
@@ -155,6 +184,10 @@ def _run(tp, storage, mapped, device):
                             assert all(not dst.cpu().count_nonzero() for plane in planes for dst in plane[:depth])
                         else:
                             _check_planes([group[:depth] for group in planes], *arrays[:2])
+                        if method == "type4" and case != "divergent":
+                            loads = _check_sender(pools["type4"].tp, depth, *arrays[:2])
+                            if case == "whole":
+                                assert loads == [700, 300, 180, 100]
                 if trial:
                     times.append([elapsed[m] for m in METHODS])
             assert exchange.fallback_groups - fallbacks == int(case == "divergent"), (rank, case)
@@ -169,6 +202,7 @@ def _run(tp, storage, mapped, device):
                     "[TP_RING]",
                     "IABC" if depth == 4 else "I",
                     case,
+                    f"rows_by_rank={loads}",
                     "rank_max_us p50/p95",
                     *(
                         f"{m}={np.median(x):.2f}/{np.percentile(x, 95):.2f}"
