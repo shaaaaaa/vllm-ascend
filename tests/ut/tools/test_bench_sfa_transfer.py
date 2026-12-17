@@ -20,6 +20,56 @@ def bench(monkeypatch):
     return bench_sfa_transfer
 
 
+@pytest.fixture
+def ring(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "e2e" / "singlecard"))
+    import test_sfa_dma_streams
+
+    return test_sfa_dma_streams
+
+
+def test_sfa_and_host_read_same_registered_chunks(ring):
+    lanes, chunks = 2, 3
+    size = 3 * lanes * chunks * ring.CHUNK * (ring.K_BYTES + ring.PE_BYTES)
+    buf = (C.c_ubyte * size)()
+    memory, desc, handles = ring.source_tables(lanes, chunks * ring.CHUNK, buffer=buf)
+    assert memory.ctypes.data == C.addressof(buf)
+    mapped = (1 << 63) + 4096
+    table = ring._device_tables(memory, desc, mapped)
+    assert table.shape == (3, 2, lanes * chunks) and table.flags.c_contiguous
+    for layer in range(3):
+        for lane in range(lanes):
+            row = C.cast(int(handles[layer, lane]), C.POINTER(C.c_int64))
+            for chunk in range(chunks):
+                for plane in range(2):
+                    pointer = int(table.view(np.uint64)[layer, plane, lane * chunks + chunk])
+                    assert pointer - mapped == row[2 + chunk * 2 + plane] - memory.ctypes.data
+
+
+@pytest.mark.parametrize("case", ("uniform", "skew", "wrap"))
+def test_sfa_slots_follow_intact_dma_runs(ring, case):
+    ids, header = ring._inputs(case, 5)
+    slots = ring._slot_map(header)
+    assert slots.dtype == np.int64 and slots.shape == ids.shape
+    assert np.all(slots[ids == -1] == -1)
+    assert np.unique(slots[ids >= 0]).size == (ids >= 0).sum() == 1280
+    for lane, (count, cursor, base, page, _, capacity, *_) in enumerate(header.tolist()):
+        tail = min(count, capacity - cursor)
+        first = base * page
+        np.testing.assert_array_equal(slots[lane, :tail], first + cursor + np.arange(tail))
+        np.testing.assert_array_equal(slots[lane, tail:count], first + np.arange(count - tail))
+
+
+def test_dma_savings_are_paired_and_order_balanced(ring, capsys):
+    for position in zip(*ring.ORDERS, strict=True):
+        assert all(position.count(m) == 2 for m in ring.METHODS)
+    ring._report("skew", 3, {"sfa_copy": [100, 200, 400], "dma1": [150, 210, 240], "dma4": [130, 170, 180]})
+    line = capsys.readouterr().out
+    assert "sfa_copy-dma1=-10.00 (1/3)" in line
+    assert "sfa_copy-dma4=+30.00 (2/3)" in line
+    assert "dma1-dma4=+40.00 (3/3)" in line
+
+
 @pytest.mark.parametrize("layout", ("contiguous", "per_request", "gather", "scattered"))
 @pytest.mark.parametrize("rows", (1, 3423, 65536))
 def test_dma_matches_device_tables(bench, layout, rows):

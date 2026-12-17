@@ -40,12 +40,12 @@ def inputs(lanes, history, misses, trial):
     return ids, header
 
 
-def source_tables(lanes, history):
+def source_tables(lanes, history, *, buffer=None):
     chunks = (history + CHUNK - 1) // CHUNK
     k_words, pe_words = K_BYTES // 4, PE_BYTES // 4
     # Independent per-layer KV. Spread each request's logical chunks across the
     # allocation, as with a populated host block pool. First-touch on this rank.
-    memory = np.empty((chunks, lanes, 3, CHUNK * (k_words + pe_words)), dtype=np.int32)
+    memory = np.ndarray((chunks, lanes, 3, CHUNK * (k_words + pe_words)), dtype=np.int32, buffer=buffer)
     desc = np.empty((3, lanes, 2 + 2 * chunks), dtype=np.int64)
     handles = np.empty((3, lanes), dtype=np.int64)
     tokens = np.arange(chunks * CHUNK, dtype=np.int32).reshape(chunks, CHUNK, 1)
