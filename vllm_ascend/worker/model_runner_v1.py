@@ -620,6 +620,7 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 prefetch_pieces, prefetch_low_priority, main_gate=prefetch_main_gate, multi_layer=prefetch_multi_layer,
                 host_dma=host_dma, ring_dma=prefetch_type == 3, dummy_shared=prefetch_type == 1,
                 pack_threads=envs_ascend.VLLM_ASCEND_SFA_HOST_PACK_THREADS if host_dma else 1,
+                dma_streams=envs_ascend.VLLM_ASCEND_SFA_HOST_DMA_STREAMS if prefetch_type == 3 else 1,
                 local_tp4=(self.parallel_config.tensor_parallel_size == 4
                            and self.parallel_config.nnodes_within_dp == 1
                            and self.parallel_config.distributed_executor_backend == "mp"),

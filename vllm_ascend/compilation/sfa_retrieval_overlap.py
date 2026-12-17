@@ -463,11 +463,12 @@ class CaptureProbe:
 
 
 class SharedRetrievalOverlap:
-    """One stream per worker, immutable per-key edges after startup setup."""
+    """One graph-side stream per worker, with independent host DMA queues."""
 
     def __init__(self, pieces: int = 1, low_priority: bool = False, *, main_gate: bool = False,
                  multi_layer: bool = False, local_tp4: bool = False, host_dma: bool = False,
-                 pack_threads: int = 4, ring_dma: bool = False, dummy_shared: bool = False) -> None:
+                 pack_threads: int = 4, ring_dma: bool = False, dummy_shared: bool = False,
+                 dma_streams: int = 1) -> None:
         self.pieces = pieces
         self.low_priority = low_priority
         self.main_gate = main_gate
@@ -480,7 +481,9 @@ class SharedRetrievalOverlap:
                 raise ValueError("host DMA requires MULTI_LAYER=1, MAIN_GATE=0, LOW_PRIORITY=0 and PIECES=1")
             from lmcache_ascend.v1.npu_connector.host_dma import HostDmaPool
 
-            self.dma_pool = HostDmaPool(pack_threads, ring=True) if ring_dma else HostDmaPool(pack_threads)
+            self.dma_pool = (
+                HostDmaPool(pack_threads, ring=True, dma_streams=dma_streams) if ring_dma else HostDmaPool(pack_threads)
+            )
         self.local_tp4 = local_tp4
         if self.pieces < 1:
             raise ValueError("VLLM_ASCEND_SFA_PREFETCH_PIECES must be positive")
@@ -611,7 +614,7 @@ class SharedRetrievalOverlap:
         logging.getLogger("vllm.sfa_retrieval_overlap").info(
             "SFA %s captured for %s: edges=%d vup=%d router=%d pieces_per_transfer=%d "
             "indexer_groups=%d max_consumers_per_indexer=%d qkv_windows=%d "
-            "copy_aiv_limit=%s soc=%s cann=%s windows=%s indexer_copy=sfa_copy shared_copy=%s",
+            "copy_aiv_limit=%s soc=%s cann=%s windows=%s indexer_copy=sfa_copy shared_copy=%s dma_streams=%d",
             ("host DMA" if self.dma_pool is not None else
              "main-path gate" if self.main_gate else "shared-group prefetch"),
             key, len(edges),
@@ -621,6 +624,7 @@ class SharedRetrievalOverlap:
             gate.soc if gate else "", gate.cann if gate else "", dict(gate.counts) if gate else {},
             "host_dma_ring" if self.ring_dma else "host_dma_scatter" if self.dma_pool is not None
             else "dummy" if self.dummy_shared else "sfa_copy",
+            self.dma_pool.dma_streams if self.ring_dma and self.dma_pool is not None else int(self.dma_pool is not None),
         )
 
     def begin_priority_capture(self, key):

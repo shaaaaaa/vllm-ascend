@@ -80,6 +80,16 @@ def _sfa_host_pack_threads() -> int:
     return int(os.getenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS", str(default)))
 
 
+def _sfa_host_dma_streams() -> int:
+    if _sfa_prefetch_type() != 3:
+        return 1
+    name = "VLLM_ASCEND_SFA_HOST_DMA_STREAMS"
+    value = os.getenv(name, "4")
+    if value not in ("1", "2", "4", "8"):
+        raise ValueError(f"{name} must be 1, 2, 4 or 8, got {value!r}")
+    return int(value)
+
+
 def _sfa_copy_max_aiv_cores() -> int:
     name = "VLLM_ASCEND_SFA_COPY_MAX_AIV_CORES"
     try:
@@ -278,6 +288,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # D only, non-sensitive. Per rank including the DMA submitter. Positive integer,
     # capped by CPU affinity and candidate rows. Types 2/3 default to 16, legacy DMA to 4.
     "VLLM_ASCEND_SFA_HOST_PACK_THREADS": _sfa_host_pack_threads,
+    # D only, non-sensitive. Type 3 distributes intact KV ring ranges across
+    # 1, 2, 4 (default) or 8 H2D streams per arena. Other modes ignore this.
+    "VLLM_ASCEND_SFA_HOST_DMA_STREAMS": _sfa_host_dma_streams,
     # Typed paths use one transfer. Legacy gated copies default to 8 pieces.
     "VLLM_ASCEND_SFA_PREFETCH_PIECES": _sfa_prefetch_pieces,
     # D only. Admit the queued FIFO during qualified decode windows and drain through the current KV consumer.

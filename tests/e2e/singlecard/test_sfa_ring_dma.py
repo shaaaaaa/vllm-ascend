@@ -405,7 +405,9 @@ def test_ring_graph_kv_parity(world, rank, monkeypatch):
         counts = torch.zeros((lanes * mtp, 16), dtype=torch.int32, device=d)
         layout = ResidentDcpLayout(world, rank, torch.full_like(states, cap), counts) if world > 1 else None
         edges = tuple(RetrievalEdge(w.stream, w.transfers[i], w.caches[i]) for i in range(1, 4))
-        group = SharedPrefetchGroup(edges, width, dma_pool=HostDmaPool(2), ring_dma=True, diagnostics=True)
+        pool = HostDmaPool(2, ring=True, dma_streams=4)
+        group = SharedPrefetchGroup(edges, width, dma_pool=pool, ring_dma=True, diagnostics=True)
+        assert len(set(group.host_dma.storage[2].stream_ids())) == 4
         for i, transfer in enumerate(w.transfers):
             transfer.bind_batch(w.sources, i)
 

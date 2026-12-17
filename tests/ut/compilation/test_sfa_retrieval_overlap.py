@@ -459,7 +459,7 @@ def test_host_dma_loads_only_shared_consumers_and_keeps_indexers_inline(runtime,
                   begin_ring=lambda payload, header: received.append(header.clone()),
                   complete_layer=lambda index, edge: received.append((index, edge.destinations[0].data_ptr())))
 
-    owner.dma_pool = NS(group=make_job, register_sources=register)
+    owner.dma_pool = NS(group=make_job, register_sources=register, dma_streams=4 if ring else 1)
     key = Key()
     # The runner only passes shared groups; g1l0 is a real unshared indexer.
     owner.configure(tuple(impls.items()), groups[:1], caches)
@@ -541,12 +541,23 @@ def test_decode_type_controls_only_transfer_settings(monkeypatch, mode, old_laun
             monkeypatch.setenv("VLLM_ASCEND_" + key, val)
         else:
             monkeypatch.delenv("VLLM_ASCEND_" + key, raising=False)
-    for name in ("SFA_COPY_MAX_AIV_CORES", "SFA_HOST_PACK_THREADS"):
+    for name in ("SFA_COPY_MAX_AIV_CORES", "SFA_HOST_PACK_THREADS", "SFA_HOST_DMA_STREAMS"):
         monkeypatch.delenv("VLLM_ASCEND_" + name, raising=False)
     original_graph = [getattr(env, "VLLM_ASCEND_" + name) for name in graph]
     monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", str(mode))
     assert [getattr(env, "VLLM_ASCEND_" + name) for name in graph] == original_graph
     assert mode == env.VLLM_ASCEND_SFA_PREFETCH_TYPE
+    assert env.VLLM_ASCEND_SFA_HOST_DMA_STREAMS == (4 if mode == 3 else 1)
+    for streams in (1, 2, 4, 8):
+        monkeypatch.setenv("VLLM_ASCEND_SFA_HOST_DMA_STREAMS", str(streams))
+        assert env.VLLM_ASCEND_SFA_HOST_DMA_STREAMS == (streams if mode == 3 else 1)
+    for bad in ("0", "3", "16", "abc"):
+        monkeypatch.setenv("VLLM_ASCEND_SFA_HOST_DMA_STREAMS", bad)
+        if mode == 3:
+            with pytest.raises(ValueError, match="SFA_HOST_DMA_STREAMS"):
+                _ = env.VLLM_ASCEND_SFA_HOST_DMA_STREAMS
+        else:
+            assert env.VLLM_ASCEND_SFA_HOST_DMA_STREAMS == 1
     assert all(getattr(env, "VLLM_ASCEND_" + name) is dma for name in shared)
     assert not env.VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE and not env.VLLM_ASCEND_SFA_PREFETCH_MOE_GATE
     assert not env.VLLM_ASCEND_SFA_PREFETCH_LOW_PRIORITY
