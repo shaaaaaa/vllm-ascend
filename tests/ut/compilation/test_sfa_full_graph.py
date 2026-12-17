@@ -116,6 +116,47 @@ def test_miss_counts_attach_to_real_replay_and_skip_startup(graph_module):
     assert timestamp > 0 and captures[0][0].replay.call_count == 2
 
 
+def test_tp_miss_replay_is_per_graph_and_includes_idle_steps(graph_module):
+    module, context, _, _ = graph_module
+    wrapper = module.SFAFullGraph()
+    writer = wrapper.miss_writer = Mock(path=None)
+
+    @dataclass(frozen=True)
+    class Key:
+        shape: str
+        request_capacity: int = 2
+
+    keys = (Key("spec_fixed"), Key("decode_bounded"))
+    context.staged_sfa_graph_key = keys[0]
+    xfer = SimpleNamespace(k_bytes=1024, pe_bytes=128, bind_batch=Mock())
+    groups = {key: {"I": SimpleNamespace(transfers=(SimpleNamespace(transfer=xfer),),
+                                        host_dma=SimpleNamespace(job=Mock()))} for key in keys}
+    wrapper.retrieval_overlap = SimpleNamespace(
+        transfer_tp=object(), indexer_groups=groups, dma_pool=None, multi_layer=True, finish_capture=Mock()
+    )
+    wrapper.register_transfers(2, (xfer,))
+    wrapper.bind_sources((), ())
+
+    def target():
+        context.sfa_miss_capture.observe(0, None, xfer, None, "tp_sfa_copy")
+
+    for key in keys:
+        context.staged_sfa_graph_key = key
+        wrapper.run(target)
+        groups[key]["I"].host_dma.job.enable_tp_row_log.assert_called_once()
+    wrapper.run(target)  # Idle replay advances just the second graph.
+    writer.submit.assert_not_called()
+    wrapper.seal(keys)
+    context.staged_sfa_graph_dummy_run = False
+    wrapper.bind_sources((None,), ("req",))
+    for key, expected in ((keys[0], 1), (keys[1], 2), (keys[0], 2)):
+        context.staged_sfa_graph_key = key
+        wrapper.run(target)
+        counts = writer.submit.call_args.args[0]
+        assert counts.tp_replay == expected and counts.table is None
+        assert counts.tp_jobs == [(groups[key]["I"].host_dma.job, (0,))]
+
+
 def test_shared_plan_bindings_allow_contents_but_reject_storage_replacement(graph_module):
     module, context, _, _ = graph_module
     manager = module.SFAFullGraph()

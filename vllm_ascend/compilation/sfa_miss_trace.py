@@ -28,16 +28,26 @@ def selected_topk_per_layer(positions, topk):
 
 
 class CapturedMissCounts:
-    def __init__(self, capacity):
+    def __init__(self, capacity, *, tp_summary_only=False):
         self.capacity = capacity
         self.layers = {}
         self.counts = []
         self.resident_rows = {}
-        self.transfers = set()
+        self.transfers = {}
+        self.tp_summary_only = tp_summary_only
+        self.tp_jobs = []
+        self.tp_replay = 0
+        self.table = None
 
     def observe(self, layer, counts, transfer, header, path, *, miss_id_d2h_bytes=0):
         if layer in self.layers or id(transfer) in self.transfers:
             raise ValueError(f"Duplicate SFA miss counter for layer {layer}")
+        self.transfers[id(transfer)] = layer
+        if self.tp_summary_only:
+            # The native packer already has the logical and rank-local counts.
+            # Console-only type 4 needs no graph-side clones, stack or D2H.
+            self.layers[layer] = (None, transfer.k_bytes + transfer.pe_bytes, path, miss_id_d2h_bytes)
+            return
         if counts.ndim != 1 or counts.shape[0] < self.capacity or counts.dtype != torch.int32:
             raise ValueError(f"Invalid SFA miss counts for layer {layer}: {counts.shape}, {counts.dtype}")
         counts = counts[: self.capacity]
@@ -52,7 +62,6 @@ class CapturedMissCounts:
             if stable:
                 self.resident_rows[id(header)] = row
         self.layers[layer] = (row, transfer.k_bytes + transfer.pe_bytes, path, miss_id_d2h_bytes)
-        self.transfers.add(id(transfer))
 
     def observe_native(self, layer, counts, planes, dummy):
         if layer in self.layers:
@@ -73,12 +82,52 @@ class CapturedMissCounts:
         self.layers[layer] = (row, width, "dummy" if dummy else "sfa_copy", 0)
 
     def finish(self, transfers):
-        if not self.counts or self.transfers != {id(transfer) for transfer in transfers}:
+        if not self.layers or self.transfers.keys() != {id(transfer) for transfer in transfers}:
             raise RuntimeError("SFA miss trace did not observe every registered target layer")
         # This operation is captured once at the end of the real target graph.
-        self.table = torch.stack(self.counts)
+        if not self.tp_summary_only:
+            self.table = torch.stack(self.counts)
 
-    def record(self, host_table, request_ids):
+    def bind_tp(self, groups):
+        """Each graph owns one persistent job per indexer, including singletons."""
+        seen = set()
+        for group in groups:
+            layers = tuple(self.transfers[id(edge.transfer)] for edge in group.transfers)
+            if not layers or len(set(layers)) != len(layers) or seen.intersection(layers):
+                raise RuntimeError("Invalid TP transfer group in SFA miss trace")
+            seen.update(layers)
+            job = group.host_dma.job
+            if not hasattr(job, "enable_tp_row_log"):
+                raise RuntimeError("Rebuild LMCache-Ascend for per-rank type 4 transfer counts")
+            job.enable_tp_row_log()
+            self.tp_jobs.append((job, layers))
+        if seen != self.layers.keys():
+            raise RuntimeError("Missing TP transfer group in SFA miss trace")
+
+    def tp_rows(self, replay, fields, *, detail):
+        logical = indexer = shared = retries = extra = 0
+        by_layer = {} if detail else None
+        for job, layers in self.tp_jobs:
+            total, assigned, fallback = job.tp_rows(replay)
+            logical += total * len(layers)
+            # On a mismatch only the indexer has already fetched a shard.
+            # Every layer then reloads the full local plan.
+            rows = total if fallback else assigned
+            indexer_rows = assigned + total if fallback else assigned
+            indexer += indexer_rows
+            shared += rows * (len(layers) - 1)
+            if fallback:
+                retries += 1
+                extra += assigned
+            if detail:
+                for layer in layers:
+                    by_layer[layer] = (indexer_rows if layer == layers[0] else rows, total, fallback)
+        fields.update(logical_miss_topk=logical, indexer_rows=indexer, shared_rows=shared,
+                      tp_fallback_groups=retries, extra_indexer_rows=extra,
+                      local_miss_topk=indexer + shared, miss_topk=indexer + shared)
+        return by_layer
+
+    def record(self, host_table, request_ids, tp_rows=None):
         all_lanes = host_table.tolist()
         per_request = [counts[: len(request_ids)] for counts in all_lanes]
         padding = [sum(counts[len(request_ids) :]) for counts in all_lanes]
@@ -86,6 +135,8 @@ class CapturedMissCounts:
         layers = []
         for layer, (row, width, path, miss_id_bytes) in self.layers.items():
             count = totals[row]
+            if tp_rows is not None:
+                count, logical, fallback = tp_rows[layer]
             layers.append(
                 {
                     "layer": layer,
@@ -98,6 +149,8 @@ class CapturedMissCounts:
                     "padding_miss_topk": padding[row],
                 }
             )
+            if tp_rows is not None:
+                layers[-1].update(logical_miss_topk=logical, tp_fallback=fallback)
         return {
             "request_ids": request_ids,
             "plan_misses_per_request": per_request,
@@ -135,10 +188,11 @@ class SFAMissWriter:
     def prepare(self, table):
         # Preallocate pinned slots during startup, outside capture. Captures of
         # the same shape share slots. A slot returns only after its write finishes.
-        shape = tuple(table.shape)
+        shape = None if table is None else tuple(table.shape)
         if shape not in self.free:
             self.free[shape] = [
-                (torch.empty_like(table, device="cpu", pin_memory=not table.is_cpu), torch.npu.Event())
+                (None if table is None else torch.empty_like(table, device="cpu", pin_memory=not table.is_cpu),
+                 torch.npu.Event())
                 for _ in range(self._depth)
             ]
 
@@ -159,10 +213,11 @@ class SFAMissWriter:
         # Backpressure only if the opt-in logger falls four forwards behind.
         while self.pending and (self.pending[0][0].done() or len(self.pending) >= self._depth):
             self._reclaim()
-        slots = self.free[tuple(captured.table.shape)]
+        slots = self.free[None if captured.table is None else tuple(captured.table.shape)]
         slot = slots.pop()
         host, event = slot
-        host.copy_(captured.table, non_blocking=True)
+        if host is not None:
+            host.copy_(captured.table, non_blocking=True)
         event.record(stream)
         self.forward += 1
         fields = dict(
@@ -176,6 +231,8 @@ class SFAMissWriter:
         )
         if self.selected_topk is not None:
             fields["total_topk"] = self.selected_topk(len(request_ids)) * len(captured.layers)
+        if captured.tp_jobs:
+            fields["tp_replay"] = captured.tp_replay
         task = self.executor.submit(self._write, captured, request_ids, host, event, fields)
         self.pending.append((task, slots, slot))
 
@@ -188,10 +245,23 @@ class SFAMissWriter:
 
     def _write(self, captured, request_ids, host, event, fields):
         event.synchronize()
+        tp_rows = None
+        if captured.tp_jobs:
+            try:
+                tp_rows = captured.tp_rows(fields["tp_replay"], fields, detail=self.output is not None)
+            except RuntimeError as error:
+                # A burst of unlogged idle replays can retire a pending sample.
+                # Never substitute a newer graph's counts or abort serving for diagnostics.
+                logger.warning("Skipping SFA statistics tp=%d forward=%d replay=%d: %s",
+                               fields["tp_rank"], fields["forward"], fields["tp_replay"], error)
+                return
         if "total_topk" in fields:
-            # Count a shared plan once per consuming layer. Ignore padded requests.
-            per_plan = host.numpy()[:, : len(request_ids)].sum(axis=1)
-            misses = sum(int(per_plan[row]) for row, *_ in captured.layers.values())
+            if captured.tp_jobs:
+                misses = fields["local_miss_topk"]
+            else:
+                # Count a shared plan once per consuming layer. Ignore padded requests.
+                per_plan = host.numpy()[:, : len(request_ids)].sum(axis=1)
+                misses = sum(int(per_plan[row]) for row, *_ in captured.layers.values())
             total = fields["total_topk"]
             fields["local_miss_topk"] = misses
             group_misses = misses
@@ -208,13 +278,16 @@ class SFAMissWriter:
             if group_misses is not None:
                 ratio = 100.0 * group_misses / total if total else 0.0
                 logger.info(
-                    "[SFA_MISS] dp=%d tp=%d dcp_size=%d forward=%d miss_topk=%d total_topk=%d load_pct=%.3f",
+                    "[SFA_MISS] dp=%d tp=%d dcp_size=%d forward=%d miss_topk=%d total_topk=%d load_pct=%.3f%s",
                     fields["dp_rank"], fields["tp_rank"], fields["dcp_size"], fields["forward"],
                     group_misses, total, ratio,
+                    (" type=4 logical_miss_topk={logical_miss_topk} indexer_rows={indexer_rows}"
+                     " shared_rows={shared_rows} tp_fallback_groups={tp_fallback_groups}"
+                     " extra_indexer_rows={extra_indexer_rows}").format(**fields) if captured.tp_jobs else "",
                 )
                 fields.update(miss_topk=group_misses, load_pct=ratio)
         if self.output is not None:
-            fields.update(captured.record(host, request_ids))
+            fields.update(captured.record(host, request_ids, tp_rows))
             self.output.write(json.dumps(fields, separators=(",", ":")) + "\n")
 
     def clear(self):

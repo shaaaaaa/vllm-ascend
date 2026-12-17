@@ -157,6 +157,9 @@ def _run(tp, storage, mapped, device):
 
     for depth in (1, 4):
         graphs = {m: _capture_method(m, depth, planes, transfers, inputs, pools.get(m)) for m in METHODS}
+        metered_job = graphs["type4"][1].host_dma.job
+        metered_job.enable_tp_row_log()
+        replay = 0
         for case in ("zero", "one", "uneven", "whole", "uniform", "skew", "wrap", "divergent"):
             measure = case in ("uniform", "skew", "wrap")
             fallbacks = exchange.fallback_groups
@@ -179,6 +182,8 @@ def _run(tp, storage, mapped, device):
                     end.record()
                     end.synchronize()
                     elapsed[method] = start.elapsed_time(end) * 1000
+                    if method == "type4":
+                        replay += 1
                     if trial == 0:
                         if case == "zero":
                             assert all(not dst.cpu().count_nonzero() for plane in planes for dst in plane[:depth])
@@ -188,6 +193,11 @@ def _run(tp, storage, mapped, device):
                             loads = _check_sender(pools["type4"].tp, depth, *arrays[:2])
                             if case == "whole":
                                 assert loads == [700, 300, 180, 100]
+                        if method == "type4":
+                            logical, local, retry = metered_job.tp_rows(replay)
+                            assert logical == int(arrays[1][:, 0].sum()) and retry == (case == "divergent")
+                            if not retry:
+                                assert local == loads[rank]
                 if trial:
                     times.append([elapsed[m] for m in METHODS])
             assert exchange.fallback_groups - fallbacks == int(case == "divergent"), (rank, case)

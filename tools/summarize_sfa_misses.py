@@ -31,9 +31,8 @@ def read_rank(source, dp, tp, forward):
                     f"{source.name} forward={forward} DCP={rec['dcp_size']} type={rec['prefetch_type']} "
                     f"requests={len(rec['request_ids'])} total_KV_bytes={rec['total_kv_bytes']}"
                 )
-                print(
-                    "layer  path           miss_topk       KV_bytes   ID_D2H_bytes  padding_misses  misses_per_request"
-                )
+                lanes_label = ("logical_misses_per_request" if "logical_miss_topk" in rec else "misses_per_request")
+                print("layer  path           miss_topk       KV_bytes   ID_D2H_bytes  padding_misses ", lanes_label)
                 for layer in layers:
                     lanes = rec["plan_misses_per_request"][layer["plan"]]
                     print(

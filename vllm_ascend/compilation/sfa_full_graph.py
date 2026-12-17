@@ -449,7 +449,12 @@ class SFAFullGraph:
             gated = getattr(owner, "main_gate", False)
             previous_router_edges = getattr(context, "sfa_router_copy_edges", None)
             previous_gate = getattr(context, "sfa_copy_gate", None)
-            miss_counts = CapturedMissCounts(key.request_capacity) if self.miss_writer is not None else None
+            miss_counts = None
+            if self.miss_writer is not None:
+                tp_misses = getattr(owner, "transfer_tp", None) is not None
+                miss_counts = CapturedMissCounts(
+                    key.request_capacity, tp_summary_only=tp_misses and self.miss_writer.path is None
+                )
             previous_miss_counts = getattr(context, "sfa_miss_capture", None)
             context.sfa_full_graph_active = True
             context.capturing = True
@@ -468,6 +473,8 @@ class SFAFullGraph:
                     if miss_counts is not None:
                         miss_counts.finish(self.get_transfers(key.request_capacity))
                 if miss_counts is not None:
+                    if tp_misses:
+                        miss_counts.bind_tp(owner.indexer_groups[key].values())
                     self.miss_writer.prepare(miss_counts.table)
                 if gated or getattr(owner, "multi_layer", False):
                     owner.finish_capture(key)
@@ -502,6 +509,10 @@ class SFAFullGraph:
                 submit_ns = time_ns()
             with torch.profiler.record_function("sfa_full_graph::target_replay"):
                 entry.graph.replay()
+            if entry.miss_counts is not None and entry.miss_counts.tp_jobs:
+                # The native counters are per captured job. Dummy replays
+                # advance them too, even when this step has no log output.
+                entry.miss_counts.tp_replay += 1
             if binding is not None:
                 # Re-recording covers the latest use of this immutable snapshot.
                 # No query, CPU wait or per-layer work on the warm replay path.

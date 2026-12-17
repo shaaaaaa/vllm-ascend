@@ -16,6 +16,104 @@ def transfer(k=1024, pe=128):
     return SimpleNamespace(k_bytes=k, pe_bytes=pe)
 
 
+class TPJob:
+    def __init__(self, transfers, samples):
+        self.transfers = tuple(SimpleNamespace(transfer=t) for t in transfers)
+        self.host_dma = SimpleNamespace(job=self)
+        self.samples = samples
+        self.enabled = False
+
+    def enable_tp_row_log(self):
+        assert not self.enabled
+        self.enabled = True
+
+    def tp_rows(self, replay):
+        assert self.enabled
+        return self.samples[replay]
+
+
+def test_tp_summary_tracks_whole_requests_and_skips_npu_table(monkeypatch, caplog):
+    import logging
+
+    class Event:
+        def record(self, stream):
+            assert stream == "main"
+
+        def synchronize(self):
+            assert current_thread().name.startswith("sfa-miss")
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=Event, set_device=lambda device: None), raising=False)
+    caplog.set_level(logging.INFO, logger="vllm.sfa_miss")
+    key = SimpleNamespace(token_capacity=32, request_capacity=16, query_profile="spec_fixed", max_query_len=2)
+    totals = []
+    for rank, assigned in enumerate([800, 160, 160, 160]):
+        writer = SFAMissWriter(None, "cpu", dp_rank=0, tp_rank=rank, dcp_rank=0, dcp_size=1,
+                               prefetch_type=4, selected_topk=lambda n: 4096 * n)
+        capture = CapturedMissCounts(16, tp_summary_only=True)
+        transfers = [transfer() for _ in range(4)]
+        for i, xfer in enumerate(transfers):
+            capture.observe(i, None, xfer, None, "tp_ring_dma" if i else "tp_sfa_copy")
+        capture.finish(transfers)
+        assert capture.table is None and not capture.counts
+        capture.bind_tp([TPJob(transfers, {2: (1280, assigned, False), 3: (0, 0, False)})])
+        writer.prepare(capture.table)
+        for replay in (2, 3):  # Replay one was a dummy. The writer may lag behind.
+            capture.tp_replay = replay
+            writer.submit(capture, key, tuple(range(16)), "main", 100)
+        writer.clear()
+        first, last = [rec.message for rec in caplog.records if f" tp={rank} " in rec.message]
+        total = 16 * 4096 * 4
+        assert f"forward=1 miss_topk={assigned * 4} total_topk={total} load_pct={400 * assigned / total:.3f}" in first
+        assert f"logical_miss_topk=5120 indexer_rows={assigned} shared_rows={3 * assigned}" in first
+        assert "forward=2 miss_topk=0" in last
+        totals.append(int(first.split(" miss_topk=")[1].split()[0]))
+    assert sum(totals) == 5120
+
+
+def test_tp_log_does_not_substitute_overwritten_replay(caplog):
+    xfer = transfer()
+    group = TPJob([xfer], {})
+
+    def expired(replay):
+        raise RuntimeError("expired")
+
+    group.tp_rows = expired
+    capture = CapturedMissCounts(1, tp_summary_only=True)
+    capture.observe(0, None, xfer, None, "tp_sfa_copy")
+    capture.finish([xfer])
+    capture.bind_tp([group])
+    writer = SFAMissWriter(None, "cpu", dp_rank=0, tp_rank=2, dcp_rank=0, dcp_size=1, prefetch_type=4)
+    writer._write(capture, ("a",), None, SimpleNamespace(synchronize=lambda: None),
+                  dict(writer.config, forward=3, tp_replay=7, total_topk=4096))
+    assert "tp=2 forward=3 replay=7" in caplog.text and "[SFA_MISS]" not in caplog.text
+
+
+def test_tp_json_uses_local_bytes_and_counts_retried_indexer(tmp_path):
+    import io
+
+    capture = CapturedMissCounts(2)
+    transfers = [transfer() for _ in range(6)]
+    groups = [TPJob(transfers[:1], {1: (10, 0, False)}), TPJob(transfers[1:5], {1: (12, 5, False)}),
+              TPJob(transfers[5:], {1: (6, 4, True)})]
+    for i, xfer in enumerate(transfers):
+        n = (10, 12, 12, 12, 12, 6)[i]
+        capture.observe(i, torch.tensor([n, 0], dtype=torch.int32), xfer, None,
+                        "tp_sfa_copy" if i in (0, 1, 5) else "tp_ring_dma")
+    capture.finish(transfers)
+    capture.bind_tp(groups[::-1])
+    writer = SFAMissWriter(tmp_path, "cpu", dp_rank=0, tp_rank=2, dcp_rank=0, dcp_size=1, prefetch_type=4)
+    writer.output = io.StringIO()
+    writer._write(capture, ("req",), capture.table, SimpleNamespace(synchronize=lambda: None),
+                  dict(writer.config, forward=3, tp_replay=1))
+    rec = json.loads(writer.output.getvalue())
+    assert [layer["miss_topk"] for layer in rec["layers"]] == [0, 5, 5, 5, 5, 10]
+    assert rec["local_miss_topk"] == rec["miss_topk"] == 30
+    assert rec["total_kv_bytes"] == 30 * 1152
+    assert rec["logical_miss_topk"] == sum(layer["logical_miss_topk"] for layer in rec["layers"]) == 64
+    assert rec["indexer_rows"] == rec["shared_rows"] == 15
+    assert rec["tp_fallback_groups"] == 1 and rec["extra_indexer_rows"] == 4
+
+
 def test_capture_uses_live_payloads_and_freezes_reused_builder_scratch():
     sources = [transfer(), transfer(), transfer(), transfer(64, 32)]
     header = torch.zeros(3, 16, dtype=torch.int32)
