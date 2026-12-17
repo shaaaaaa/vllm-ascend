@@ -1199,7 +1199,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
 
         max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.scratch_capacity = self.decode_threshold * self.index_topk
-        self.decode_ring_scratch = envs.VLLM_ASCEND_SFA_PREFETCH_TYPE == 3
+        self.decode_ring_scratch = envs.VLLM_ASCEND_SFA_PREFETCH_TYPE in (3, 4)
         self.decode_scratch_capacity = dsa_scratch_tokens(self.scratch_capacity)
         if self.dsa_shrink_latent:
             max_num_rows = vllm_config.scheduler_config.max_num_batched_tokens
@@ -3584,7 +3584,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 self.decode_threshold,
                 device=state_device,
                 shard_count=resident_shards,
-                ring=self.sfa_prefetch_type == 3,
+                ring=self.sfa_prefetch_type in (3, 4),
             )
             self._sorted_resident_workspace = (
                 allocate_sorted_resident_workspace(
@@ -3592,7 +3592,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     self.decode_threshold,
                     device=state_device,
                     shard_count=resident_shards,
-                    ring=self.sfa_prefetch_type == 3,
+                    ring=self.sfa_prefetch_type in (3, 4),
                 )
             )
 
@@ -4806,6 +4806,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             path = "sfa_copy"
             if self._dummy_shared_kv:
                 path = "dummy"
+            elif getattr(getattr(self, "_retrieval_overlap", None), "transfer_tp", None) is not None:
+                path = "tp_ring_dma" if edge is not None else "tp_sfa_copy"
             elif edge is not None and edge.from_indexer and self._retrieval_overlap.dma_pool is not None:
                 path = "ring_dma" if self._retrieval_overlap.ring_dma else "staged_dma"
             workspace = self._sorted_resident_workspace
@@ -4832,7 +4834,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             # bindings; these buffers are not payloads of the full operator.
             self._ensure_staged_sfa_bridge_buffers(hidden_states)
         if use_host_dma:
-            if not prefetch_group.edges[0].pending_join:
+            if not prefetch_group.transfers[0].pending_join:
                 # Planners without a publication callback return the complete payload here.
                 prefetch_group.launch_from_plan(*outputs[3:])
         elif prefetch_group is not None:
@@ -4899,6 +4901,9 @@ class AscendSFAImpl(MLAAttentionImpl):
                     incoming, _ = self._shared_retrieval_edges()
                     if layer_name in incoming:
                         return  # Joined before this consumer's current-KV writes.
+                    if getattr(owner, "transfer_tp", None) is not None:
+                        owner.indexer_groups[graph_key][layer_name].indexer_edge.join()
+                        return
                 capacity = graph_key.request_capacity
                 self._full_graph_transfer.load(
                     selected_packed[:capacity], selected_counts[:capacity], target_slots[:capacity],

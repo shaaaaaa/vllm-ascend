@@ -521,14 +521,14 @@ def test_dummy_skips_only_shared_transfers(runtime):
     owner.finish_capture(key)
 
 
-@pytest.mark.parametrize("mode", range(4))
+@pytest.mark.parametrize("mode", range(5))
 @pytest.mark.parametrize("old_launcher", [False, True])
 def test_decode_type_controls_only_transfer_settings(monkeypatch, mode, old_launcher):
     vllm_root = Path(next(iter(PathFinder.find_spec("vllm").submodule_search_locations)))
     load_module(vllm_root / "v1/core/dsa_shared_pool.py", "vllm.v1.core.dsa_shared_pool", monkeypatch)
     env = load_module(ROOT / "vllm_ascend/envs.py", "sfa_transfer_type_envs", monkeypatch)
     monkeypatch.delenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", raising=False)
-    dma = mode in (2, 3)
+    dma = mode in (2, 3, 4)
     shared = ("SFA_SHARED_RESIDENT_PLAN", "SFA_SHARED_RETRIEVAL_OVERLAP",
               "SFA_PREFETCH_MULTI_LAYER", "SFA_PREFETCH_HOST_DMA")
     legacy = dict.fromkeys(shared, str(int(not dma)))
@@ -547,7 +547,7 @@ def test_decode_type_controls_only_transfer_settings(monkeypatch, mode, old_laun
     monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", str(mode))
     assert [getattr(env, "VLLM_ASCEND_" + name) for name in graph] == original_graph
     assert mode == env.VLLM_ASCEND_SFA_PREFETCH_TYPE
-    assert env.VLLM_ASCEND_SFA_HOST_DMA_STREAMS == (4 if mode == 3 else 1)
+    assert env.VLLM_ASCEND_SFA_HOST_DMA_STREAMS == 1
     for streams in (1, 2, 4, 8):
         monkeypatch.setenv("VLLM_ASCEND_SFA_HOST_DMA_STREAMS", str(streams))
         assert env.VLLM_ASCEND_SFA_HOST_DMA_STREAMS == (streams if mode == 3 else 1)
@@ -589,6 +589,58 @@ def test_layer_local_types_load_inline_and_compute_every_layer(mode, expected_co
         step(data, False, data, name, "", [], [])
     assert copies == expected_copies
     assert compute == [(name, None) for name in ("indexer", "A", "B", "C")]
+
+
+def test_tp_miss_packets_include_indexers_and_have_one_publication_per_group(runtime):
+    module, _ = runtime
+    groups, impls, caches = topology((4, 1, 1), max_aiv_cores=20)
+    tp = NS(world=4, rank=2)
+    records = []
+    owner = module.SharedRetrievalOverlap(multi_layer=True, ring_dma=True)
+    owner.transfer_tp = tp
+    register = Mock()
+
+    def make_job(edges, width, **kwargs):
+        assert kwargs["direct"] and width == 4
+        return NS(tp=tp, begin_ring=lambda payload, header: records.append("ids"),
+                  complete_layer=lambda i, edge: records.append(i))
+
+    for impl in impls.values():
+        impl._full_graph_transfers[2].load_tp_shard = Mock(side_effect=lambda *args: records.append("indexer"))
+    owner.dma_pool = NS(group=make_job, register_sources=register, dma_streams=1)
+    key = Key()
+    owner.configure(tuple(impls.items()), groups[:1], caches)
+    owner.prepare(key, tuple(impls.items()), groups[:1], max_cube_tokens=1)
+    assert set(owner.indexer_groups[key]) == {"g0l0", "g1l0", "g2l0"}
+    assert set(owner.incoming[key]) == {"g0l1", "g0l2", "g0l3"}
+    register.assert_called_once_with(
+        2, tuple((i, impl._full_graph_transfers[2]) for i, impl in enumerate(impls.values()))
+    )
+    ids = torch.arange(8, dtype=torch.int32).reshape(2, 4)
+    slots = ids.long()
+    header = torch.zeros(2, 16, dtype=torch.int32)
+    counts = header[:, 0]
+    ctx = NS(sfa_full_graph_active=True, staged_sfa_graph_key=key)
+    retrieve = extract(SOURCE, "cross_layer_lmcache_retrieve", {"_staged_sfa_profile_scope": lambda _: nullcontext()})
+    for g in groups:
+        name = g.members[0]
+        group = owner.indexer_groups[key][name]
+        group.launch_from_plan(ids, counts, slots, ring_header=header)
+        impl = impls[name]
+        impl._shared_retrieval_edges = lambda: owner.edges(key)
+        retrieve(impl, name, "", ids, counts, slots, object(), ctx)
+        assert not group.indexer_edge.pending_join
+        assert all(edge.pending_join for edge in group.edges)
+        for edge in group.edges:
+            edge.join()
+        first = group.indexer_edge.transfer
+        first.load_tp_shard.assert_called_once()
+        payload, exchange, cores = first.load_tp_shard.call_args.args
+        assert exchange is tp and cores == 20 and payload[1].stride() == (16,)
+        for edge in group.transfers:
+            edge.transfer.load.assert_not_called()
+    owner.finish_capture(key)
+    assert records == ["indexer", "ids", 0, 1, 2, 3, "indexer", "ids", 0, "indexer", "ids", 0]
 
 
 def test_ring_capture_has_no_cold_host_pages():

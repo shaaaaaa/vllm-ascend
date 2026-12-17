@@ -605,8 +605,15 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
         prefetch_main_gate = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_MAIN_GATE
         prefetch_multi_layer = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_MULTI_LAYER
         prefetch_type = envs_ascend.VLLM_ASCEND_SFA_PREFETCH_TYPE
-        self._sfa_ring_scratch = prefetch_type == 3
-        host_dma = prefetch_type in (2, 3)
+        self._sfa_ring_scratch = prefetch_type in (3, 4)
+        host_dma = prefetch_type in (2, 3, 4)
+        transfer_tp = None
+        if prefetch_type == 4:
+            if (self.parallel_config.decode_context_parallel_size != 1
+                    or self.parallel_config.nnodes_within_dp != 1
+                    or self.parallel_config.tensor_parallel_size < 2):
+                raise ValueError("SFA type 4 needs local TP >= 2 and decode_context_parallel_size=1")
+            transfer_tp = get_tp_group()
         if host_dma and "VLLM_ASCEND_SFA_PREFETCH_TYPE" in os.environ:
             prefetch_multi_layer, prefetch_main_gate, prefetch_low_priority, prefetch_pieces = True, False, False, 1
         self._sfa_single_agreement = None
@@ -618,7 +625,8 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
 
             self._sfa_full_graph.retrieval_overlap = SharedRetrievalOverlap(
                 prefetch_pieces, prefetch_low_priority, main_gate=prefetch_main_gate, multi_layer=prefetch_multi_layer,
-                host_dma=host_dma, ring_dma=prefetch_type == 3, dummy_shared=prefetch_type == 1,
+                host_dma=host_dma, ring_dma=self._sfa_ring_scratch, dummy_shared=prefetch_type == 1,
+                transfer_tp=transfer_tp,
                 pack_threads=envs_ascend.VLLM_ASCEND_SFA_HOST_PACK_THREADS if host_dma else 1,
                 dma_streams=envs_ascend.VLLM_ASCEND_SFA_HOST_DMA_STREAMS if prefetch_type == 3 else 1,
                 local_tp4=(self.parallel_config.tensor_parallel_size == 4
@@ -833,6 +841,15 @@ class NPUModelRunner(ServingPerfMixin, GPUModelRunner):
                 and max(self.compilation_config.cudagraph_capture_sizes or (0,)) > get_mc2_tokens_capacity()):
             raise ValueError("Graph padding exceeds the bounded MC2 allocation")
         self.decode_threshold = 1 + (self.speculative_config.num_speculative_tokens if self.speculative_config else 0)
+        if transfer_tp is not None:
+            # Account for the exchange and its communicator before profiling the free KV budget.
+            if not self.dsa_index_topk or not self._staged_sfa_graph_capture_sizes:
+                raise ValueError("SFA type 4 requires sparse attention with decode graph sizes")
+            transfer_lanes = self._staged_sfa_graph_capture_sizes[-1] // self.decode_threshold
+            self._sfa_full_graph.retrieval_overlap.dma_pool.enable_tp(
+                transfer_tp, transfer_lanes, self.decode_threshold * self.dsa_index_topk,
+                2 * self.sparse_head_dim[0], 2 * self.sparse_head_dim[1], self.device,
+            )
         if self.decode_threshold in (1, 2):
             (
                 self._fixed_decode_req_indices,

@@ -286,6 +286,11 @@ def _submit_transfers(edges, copy_plan=None, host_dma=None, ring_header=None) ->
         # Zero selects the native automatic grid, which may use all 40 AIVs.
         first.gate.free_aiv = max(0, 40 - max(edge.max_aiv_cores or 40 for edge in edges))
     first.start.record(main)
+    tp = getattr(host_dma, "tp", None)
+    if tp is not None:
+        # The main stream reads its share of the indexer while the side
+        # stream downloads the shared IDs. The worker waits for both.
+        first.transfer.load_tp_shard(first.payload, tp, first.max_aiv_cores)
     tracker = first.capture_priority
     before = tracker.before_first_fork(main) if tracker is not None and tracker.side is None else None
     with torch.npu.stream(first.stream):
@@ -468,13 +473,17 @@ class SharedRetrievalOverlap:
     def __init__(self, pieces: int = 1, low_priority: bool = False, *, main_gate: bool = False,
                  multi_layer: bool = False, local_tp4: bool = False, host_dma: bool = False,
                  pack_threads: int = 4, ring_dma: bool = False, dummy_shared: bool = False,
-                 dma_streams: int = 1) -> None:
+                 dma_streams: int = 1, transfer_tp=None) -> None:
         self.pieces = pieces
         self.low_priority = low_priority
         self.main_gate = main_gate
         self.multi_layer = multi_layer
         self.ring_dma = ring_dma
         self.dummy_shared = dummy_shared
+        self.transfer_tp = transfer_tp
+        self.indexer_destinations = {}
+        if transfer_tp is not None and not (ring_dma and host_dma and dma_streams == 1):
+            raise ValueError("TP miss exchange requires a single ordered ring DMA queue")
         self.dma_pool = None
         if host_dma:
             if not multi_layer or main_gate or low_priority or pieces != 1:
@@ -516,8 +525,16 @@ class SharedRetrievalOverlap:
                 if self.dma_pool is None and not hasattr(torch_npu, "npu_transpose_batchmatmul"):
                     continue
                 pairs[current] = (following, tuple(kv_caches[following][:2]))
-        if pairs:
-            validate_destinations(kv_caches, {name for name, _ in pairs.values()}, resident_layout=resident_layout)
+        targets = {name for name, _ in pairs.values()}
+        if self.transfer_tp is not None:
+            self.indexer_destinations = {
+                name: tuple(kv_caches[name][:2]) for name, impl in impls if not impl.skip_topk
+            }
+            targets.update(self.indexer_destinations)
+            if targets != set(by_name):
+                raise ValueError("TP ring exchange requires a transfer for every SFA layer")
+        if targets:
+            validate_destinations(kv_caches, targets, resident_layout=resident_layout)
         self.pairs = pairs
         for name, impl in impls:
             impl._retrieval_overlap = self
@@ -536,7 +553,9 @@ class SharedRetrievalOverlap:
         self.incoming[key], self.outgoing[key] = incoming, outgoing
         self.indexer_groups[key] = indexer_groups
         # The AIV overlap schedule is qualified for Cube-sized queries. Host DMA works at either size.
-        if self.pairs and (self.dma_pool is not None or key.token_capacity <= max_cube_tokens):
+        if (self.pairs or self.indexer_destinations) and (
+            self.dma_pool is not None or key.token_capacity <= max_cube_tokens
+        ):
             try:
                 for current, (following, destinations) in self.pairs.items():
                     before = by_name[current]._full_graph_transfers.get(key.request_capacity)
@@ -566,23 +585,39 @@ class SharedRetrievalOverlap:
                     incoming[following] = outgoing[current] = edge
                 if self.multi_layer:
                     layout = groups
+                    indexers = {}
+                    for name, destinations in self.indexer_destinations.items():
+                        impl = by_name[name]
+                        actual = impl._staged_sfa_capture_state.runtime[1][:2]
+                        if tuple(t.data_ptr() for t in actual) != tuple(t.data_ptr() for t in destinations):
+                            raise RuntimeError("TP indexer destination changed after startup")
+                        if self.stream is None:
+                            self.stream = torch.npu.Stream(device=destinations[0].device)
+                        indexers[name] = RetrievalEdge(
+                            self.stream, impl._full_graph_transfers[key.request_capacity], destinations,
+                            max_aiv_cores=impl.sfa_copy_max_aiv_cores,
+                        )
                     # A larger staging arena can serve shorter groups at the same capture size.
                     if self.dma_pool is not None:
                         # HostDmaJob captures row addresses when each group is built.
                         # Reuse the same contiguous table for all keys of this capacity.
+                        sources = {**incoming, **indexers}
                         entries = tuple(
-                            (i, incoming[name].transfer) for i, (name, _) in enumerate(impls) if name in incoming
+                            (i, sources[name].transfer) for i, (name, _) in enumerate(impls) if name in sources
                         )
                         if entries:
                             self.dma_pool.register_sources(key.request_capacity, entries)
                         layout = sorted(groups, key=lambda group: len(group.members), reverse=True)
-                    for group in layout:
-                        name, *consumers = group.members
+                    cohorts = [group.members for group in layout]
+                    # Adjacent indexers have no SharedResidentPlan but still have their own misses.
+                    producers = {members[0] for members in cohorts}
+                    cohorts.extend((name,) for name in indexers if name not in producers)
+                    for name, *consumers in cohorts:
                         if self.dma_pool is not None:
                             consumers = [layer for layer in consumers if layer in incoming]
                         elif not all(layer in incoming for layer in consumers):
                             continue
-                        if not consumers:
+                        if not consumers and name not in indexers:
                             continue
                         edges = tuple(incoming[layer] for layer in consumers)
                         # Consumers can receive KV before their dummy forward zero-fill.
@@ -600,6 +635,7 @@ class SharedRetrievalOverlap:
                         width = by_name[name]._staged_sfa_bridge_buffers[3].shape[1] if gate or self.dma_pool else None
                         indexer_groups[name] = SharedPrefetchGroup(
                             edges, width, dma_pool=self.dma_pool, direct_scratch=False, ring_dma=self.ring_dma,
+                            indexer_edge=indexers.get(name),
                         )
             except BaseException:
                 self.failed = True
@@ -608,13 +644,17 @@ class SharedRetrievalOverlap:
     def finish_capture(self, key) -> None:
         groups = self.indexer_groups[key].values()
         edges = self.outgoing[key].values()
+        if self.transfer_tp is not None:
+            if set(self.indexer_groups[key]) != set(self.indexer_destinations):
+                raise RuntimeError("TP capture missed an indexer KV group")
+            edges = tuple(edge for group in groups for edge in group.transfers)
         if any(edge.payload is None or edge.pending_join for edge in edges):
             raise RuntimeError("target graph is missing a prefetch launch or consumer wait")
         gate = next((e.gate for e in edges if e.gate is not None), None)
         logging.getLogger("vllm.sfa_retrieval_overlap").info(
             "SFA %s captured for %s: edges=%d vup=%d router=%d pieces_per_transfer=%d "
             "indexer_groups=%d max_consumers_per_indexer=%d qkv_windows=%d "
-            "copy_aiv_limit=%s soc=%s cann=%s windows=%s indexer_copy=sfa_copy shared_copy=%s dma_streams=%d",
+            "copy_aiv_limit=%s soc=%s cann=%s windows=%s indexer_copy=%s shared_copy=%s dma_streams=%d",
             ("host DMA" if self.dma_pool is not None else
              "main-path gate" if self.main_gate else "shared-group prefetch"),
             key, len(edges),
@@ -622,7 +662,9 @@ class SharedRetrievalOverlap:
             self.pieces, len(groups), max((len(g.edges) for g in groups), default=0),
             gate.counts["qkv"] if gate else 0, next((e.max_aiv_cores for e in edges), None),
             gate.soc if gate else "", gate.cann if gate else "", dict(gate.counts) if gate else {},
-            "host_dma_ring" if self.ring_dma else "host_dma_scatter" if self.dma_pool is not None
+            "tp_sfa_copy" if self.transfer_tp is not None else "sfa_copy",
+            "tp_ring_dma" if self.transfer_tp is not None else "host_dma_ring" if self.ring_dma
+            else "host_dma_scatter" if self.dma_pool is not None
             else "dummy" if self.dummy_shared else "sfa_copy",
             self.dma_pool.dma_streams if self.ring_dma and self.dma_pool is not None else int(self.dma_pool is not None),
         )
@@ -669,3 +711,4 @@ class SharedRetrievalOverlap:
             if getattr(impl, "_retrieval_overlap", None) is self:
                 impl._retrieval_overlap = None
         self.pairs.clear()
+        self.indexer_destinations.clear()

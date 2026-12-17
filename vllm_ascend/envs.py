@@ -51,7 +51,7 @@ def _strict_binary_env(name: str) -> bool:
 
 def _sfa_dma_prefetch_flag(name: str, *, strict: bool = False) -> bool:
     if "VLLM_ASCEND_SFA_PREFETCH_TYPE" in os.environ:
-        return _sfa_prefetch_type() in (2, 3)
+        return _sfa_prefetch_type() in (2, 3, 4)
     return _strict_binary_env(name) if strict else bool(int(os.getenv(name, "0")))
 
 
@@ -76,7 +76,7 @@ def _sfa_prefetch_pieces() -> int:
 
 
 def _sfa_host_pack_threads() -> int:
-    default = 16 if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") in ("2", "3") else 4
+    default = 16 if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") in ("2", "3", "4") else 4
     return int(os.getenv("VLLM_ASCEND_SFA_HOST_PACK_THREADS", str(default)))
 
 
@@ -84,7 +84,7 @@ def _sfa_host_dma_streams() -> int:
     if _sfa_prefetch_type() != 3:
         return 1
     name = "VLLM_ASCEND_SFA_HOST_DMA_STREAMS"
-    value = os.getenv(name, "4")
+    value = os.getenv(name, "1")
     if value not in ("1", "2", "4", "8"):
         raise ValueError(f"{name} must be 1, 2, 4 or 8, got {value!r}")
     return int(value)
@@ -276,7 +276,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     ),
     # D only, non-sensitive. 0 original copy, 1 skip shared consumer copies (timing only),
     # 2 staged host DMA + scatter, 3 direct host DMA into circular scratch.
-    # Types 0/1 disable shared planning and prefetch. Types 2/3 queue shared
+    # 4 splits ring transfers (including indexer) across local TP ranks, DCP=1.
+    # Types 0/1 disable shared planning and prefetch. Types 2/3/4 queue shared
     # consumers at the indexer. Explicit selection overrides legacy transfer flags.
     "VLLM_ASCEND_SFA_PREFETCH_TYPE": _sfa_prefetch_type,
     # D-node diagnostics. Optional output directory, unset/empty disables recording.
@@ -286,10 +287,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # D target forward. Sum new KV rows across the DCP group and report their share of valid top-k entries.
     "VLLM_ASCEND_SFA_LOG_MISS_RATIO": lambda: bool(int(os.getenv("VLLM_ASCEND_SFA_LOG_MISS_RATIO", "0"))),
     # D only, non-sensitive. Per rank including the DMA submitter. Positive integer,
-    # capped by CPU affinity and candidate rows. Types 2/3 default to 16, legacy DMA to 4.
+    # capped by CPU affinity and candidate rows. Types 2/3/4 default to 16, legacy DMA to 4.
     "VLLM_ASCEND_SFA_HOST_PACK_THREADS": _sfa_host_pack_threads,
     # D only, non-sensitive. Type 3 distributes intact KV ring ranges across
-    # 1, 2, 4 (default) or 8 H2D streams per arena. Other modes ignore this.
+    # 1 (default), 2, 4 or 8 H2D streams. Type 4 uses one ordered TP queue.
     "VLLM_ASCEND_SFA_HOST_DMA_STREAMS": _sfa_host_dma_streams,
     # Typed paths use one transfer. Legacy gated copies default to 8 pieces.
     "VLLM_ASCEND_SFA_PREFETCH_PIECES": _sfa_prefetch_pieces,
